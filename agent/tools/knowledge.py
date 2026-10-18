@@ -1,0 +1,110 @@
+"""记忆与检索工具。
+
+这些工具用于确保 Agent 基于事实作答。`search_knowledge` 返回带来源标签的文本块，
+系统提示词要求 Agent 在陈述代码库或文档事实时引用该标签。无法引用的内容必须通过
+`read_file` 验证，或者明确承认不了解。
+"""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+from agent.errors import ToolError
+from agent.tools.registry import ToolContext, registry
+
+
+class SearchKnowledgeArgs(BaseModel):
+    query: str = Field(description="What you want to know, phrased as a question or a topic")
+    k: int = Field(default=5, ge=1, le=12, description="How many chunks to return")
+
+
+@registry.register(SearchKnowledgeArgs)
+def search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> str:
+    """对已索引的文档和源文件执行语义搜索。
+
+    每条结果都带有 `[来源]` 前缀，使用结果时必须引用该来源。如果没有结果超过相关性
+    下限，应明确说明，而不是凭记忆填补空白。
+    """
+    if ctx.retriever is None:
+        raise ToolError("no knowledge index is attached to this run")
+    chunks = ctx.retriever.search(args.query, k=args.k)
+    if not chunks:
+        return (
+            f"nothing in the index passed the relevance floor for {args.query!r}. "
+            "Do not guess - read the files directly or tell the user it is unknown."
+        )
+    blocks = [f"[{c.citation()}] (score {c.score:.2f})\n{c.text.strip()}" for c in chunks]
+    return "\n\n---\n\n".join(blocks)
+
+
+class RecallArgs(BaseModel):
+    query: str = Field(description="What to look for in past runs")
+    k: int = Field(default=5, ge=1, le=10, description="How many memories to return")
+
+
+@registry.register(RecallArgs)
+def recall(ctx: ToolContext, args: RecallArgs) -> str:
+    """在长期记忆中搜索以往运行中发生的事情。
+
+    遇到似曾相识的任务时值得优先调用，例如需要特殊参数的构建命令、不稳定的测试，
+    或此前已经梳理过的目录结构。
+    """
+    if ctx.memory is None:
+        raise ToolError("long-term memory is not available on this run")
+    records = ctx.memory.search(args.query, k=args.k)
+    if not records:
+        return f"no memories matched {args.query!r}"
+    return "\n\n".join(f"[{r.kind} - {r.score:.2f}] {r.text.strip()}" for r in records)
+
+
+class RememberArgs(BaseModel):
+    text: str = Field(description="The lesson, stated so it is useful without this run's context")
+    kind: str = Field(default="lesson", description="One of: lesson, fact, preference, failure")
+
+
+@registry.register(RememberArgs, mutating=True)
+def remember(ctx: ToolContext, args: RememberArgs) -> str:
+    """保存值得带入未来运行的信息。
+
+    只记录持久且可复用的内容。“测试套件需要 `-p no:randomly`”有价值，
+    而“我运行了测试”没有价值。
+    """
+    if ctx.memory is None:
+        raise ToolError("long-term memory is not available on this run")
+    if len(args.text.strip()) < 12:
+        raise ToolError("that memory is too thin to be useful later; be specific")
+    record_id = ctx.memory.write(
+        text=args.text.strip(), kind=args.kind, metadata={"run_id": ctx.run_id}
+    )
+    return f"stored memory {record_id}"
+
+
+class SubmitArgs(BaseModel):
+    summary: str = Field(description="What you did and how you verified it")
+    artifacts: list[str] = Field(
+        default_factory=list, description="Workspace-relative paths you created or changed"
+    )
+    confidence: float = Field(
+        default=0.8, ge=0.0, le=1.0, description="How sure you are the task is actually done"
+    )
+
+
+@registry.register(SubmitArgs)
+def submit_result(ctx: ToolContext, args: SubmitArgs) -> str:
+    """声明任务已经完成。
+
+    只有验证步骤真正通过后才能调用。需要说明运行了什么以及输出了什么；
+    “应该可以工作”不属于结果。
+    """
+    missing = [p for p in args.artifacts if not ctx.workspace.exists(p)]
+    if missing:
+        raise ToolError(
+            f"these artifacts do not exist in the workspace: {', '.join(missing)}. "
+            "Fix the paths or create the files before submitting."
+        )
+    ctx.scratch["submitted"] = {
+        "summary": args.summary,
+        "artifacts": args.artifacts,
+        "confidence": args.confidence,
+    }
+    return "result recorded"

@@ -1,0 +1,104 @@
+"""事件总线。
+
+每次运行都有一条类型化事件流。追踪写入器、指标收集器以及为仪表盘提供数据的
+WebSocket 都只是订阅者，因此循环本身既不知道也不关心谁在观察。
+
+订阅者会被同步调用，其异常将被捕获并记录。仪表盘连接故障不能导致运行中断。
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+log = logging.getLogger(__name__)
+
+
+class EventType(str, Enum):
+    RUN_STARTED = "run.started"
+    RUN_FINISHED = "run.finished"
+    PLAN_CREATED = "plan.created"
+    PLAN_REVISED = "plan.revised"
+    STEP_STARTED = "step.started"
+    STEP_FINISHED = "step.finished"
+    THOUGHT = "agent.thought"
+    TOOL_CALLED = "tool.called"
+    TOOL_RESULT = "tool.result"
+    OBSERVATION = "agent.observation"
+    RETRIEVAL = "memory.retrieval"
+    MEMORY_WRITE = "memory.write"
+    LLM_CALL = "llm.call"
+    BUDGET = "run.budget"
+    WARNING = "run.warning"
+
+
+class Event(BaseModel):
+    type: EventType
+    run_id: str
+    ts: float = Field(default_factory=time.time)
+    seq: int = 0
+    data: dict[str, Any] = Field(default_factory=dict)
+
+    def line(self) -> str:
+        return self.model_dump_json()
+
+
+Subscriber = Callable[[Event], None]
+
+
+class EventBus:
+    def __init__(self, run_id: str = "") -> None:
+        self.run_id = run_id
+        self._subscribers: list[Subscriber] = []
+        self._history: list[Event] = []
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    def subscribe(self, fn: Subscriber, *, replay: bool = False) -> Callable[[], None]:
+        with self._lock:
+            self._subscribers.append(fn)
+            backlog = list(self._history) if replay else []
+        for event in backlog:
+            _safe_call(fn, event)
+
+        def unsubscribe() -> None:
+            with self._lock:
+                if fn in self._subscribers:
+                    self._subscribers.remove(fn)
+
+        return unsubscribe
+
+    def emit(self, type: EventType, **data: Any) -> Event:
+        with self._lock:
+            self._seq += 1
+            event = Event(type=type, run_id=self.run_id, seq=self._seq, data=data)
+            self._history.append(event)
+            listeners = list(self._subscribers)
+        for fn in listeners:
+            _safe_call(fn, event)
+        return event
+
+    def history(self, since_seq: int = 0) -> list[Event]:
+        with self._lock:
+            return [e for e in self._history if e.seq > since_seq]
+
+    def __len__(self) -> int:
+        return len(self._history)
+
+    def __bool__(self) -> bool:
+        # 如果没有此方法，空总线会被视为假值，`bus or EventBus()` 将悄悄丢弃调用方
+        # 传入的总线。这个问题曾经耗费了一个下午。
+        return True
+
+
+def _safe_call(fn: Subscriber, event: Event) -> None:
+    try:
+        fn(event)
+    except Exception:  # noqa: BLE001 - 订阅者绝不能中断运行
+        log.exception("event subscriber failed on %s", event.type)

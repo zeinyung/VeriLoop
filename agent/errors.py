@@ -1,0 +1,29 @@
+"""异常层次结构。Agent 主动抛出的所有异常都继承自 AcaError。"""
+
+
+class AcaError(Exception):
+    """Agent 所有异常的基类。"""
+
+
+class ConfigError(AcaError):
+    """配置缺失或相互矛盾。"""
+
+
+class BudgetExceeded(AcaError):
+    """运行达到迭代、时间或费用上限。"""
+
+
+class ToolError(AcaError):
+    """工具以模型可见且可恢复的方式执行失败。"""
+
+
+class SandboxViolation(ToolError):
+    """工具尝试访问工作区之外的内容。"""
+
+
+class LLMError(AcaError):
+    """模型供应商调用在重试后仍然失败。"""
+
+
+class StoreError(AcaError):
+    """向量存储不可访问，或返回了无法使用的结果。"""
