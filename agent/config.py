@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     embedding_provider: Literal["voyage", "hashing", "tei"] = "tei"
     embedding_base_url: str = "http://localhost:8081/v1"
     embedding_model: str = "bge-large-zh-v1.5"
-    embedding_dim: int = 1024
+    embedding_dim: int = Field(default=1024, gt=0)
     voyage_api_key: str = Field(default="", alias="VOYAGE_API_KEY")
 
     # --- 存储 --------------------------------------------------------------

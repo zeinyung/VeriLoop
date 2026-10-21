@@ -50,15 +50,55 @@ def is_available(url: str) -> bool:
 
 
 def migrate(url: str, dim: int) -> list[str]:
-    """应用 schema.sql。所有语句都是 CREATE ... IF NOT EXISTS，因此可重复执行。"""
-    sql = SCHEMA_PATH.read_text(encoding="utf-8").format(dim=dim)
+    """按 embedder 维度幂等建表；已有列不匹配时先失败，不改动现存数据。"""
     applied: list[str] = []
     with connect(url) as conn:
+        _validate_dimensions(conn, dim, require_tables=False)
+        sql = SCHEMA_PATH.read_text(encoding="utf-8").format(dim=dim)
         for statement in _split(sql):
             conn.execute(statement)
             applied.append(_label(statement))
+        _validate_dimensions(conn, dim, require_tables=True)
     log.info("migration applied %d statements", len(applied))
     return applied
+
+
+def validate_dimensions(url: str, dim: int) -> None:
+    """运行前核对记忆和代码块的向量列，阻止不匹配的模型写入。"""
+    with connect(url) as conn:
+        _validate_dimensions(conn, dim, require_tables=True)
+
+
+def _validate_dimensions(conn: Any, dim: int, *, require_tables: bool) -> None:
+    if type(dim) is not int or dim <= 0:
+        raise StoreError("Embedding dimension must be a positive integer")
+    rows = conn.execute(
+        """
+        SELECT expected.table_name, c.oid, a.atttypmod, t.typname
+        FROM (VALUES ('memories'), ('chunks')) AS expected(table_name)
+        LEFT JOIN pg_catalog.pg_class c ON c.oid = to_regclass(expected.table_name)
+        LEFT JOIN pg_catalog.pg_attribute a
+          ON a.attrelid = c.oid AND a.attname = 'embedding' AND NOT a.attisdropped
+        LEFT JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+        ORDER BY expected.table_name
+        """
+    ).fetchall()
+    for table, table_oid, actual_dim, type_name in rows:
+        if table_oid is None and not require_tables:
+            continue
+        if table_oid is None or type_name != "vector":
+            raise StoreError(
+                f"Missing vector column {table}.embedding; run aca migrate against "
+                "the project database, separate from the Mem0 collection database."
+            )
+        if actual_dim != dim:
+            raise StoreError(
+                f"Vector dimension mismatch for {table}.embedding: "
+                f"database={actual_dim}, embedder={dim}. "
+                "Select a matching ACA_EMBEDDING_DIM/model, or back up data and "
+                "re-embed existing rows before an explicit ALTER TABLE and index rebuild. "
+                "No automatic dimension conversion is performed."
+            )
 
 
 def _split(sql: str) -> list[str]:

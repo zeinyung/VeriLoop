@@ -1,5 +1,6 @@
 -- 长期记忆和 RAG 索引的数据库结构。
 -- 向量列的维度不能作为绑定参数传入，因此由 agent.memory.db.migrate() 填入模板。
+-- CLI 使用 build_embedder(settings).dim；已有列只校验，不自动改维度或重建表。
 
 CREATE EXTENSION IF NOT EXISTS vector;
 

@@ -120,10 +120,17 @@ def run(
     settings = get_settings()
 
     from agent.loop import Agent
+    from agent.memory import db
+    from agent.memory.embeddings import build_embedder
     from agent.memory.store import build_memory_store
     from agent.rag.retriever import build_retriever
 
-    memory = None if no_memory else build_memory_store(settings)
+    if not no_memory or not no_retrieval:
+        embedder = build_embedder(settings)
+        if db.is_available(settings.database_url):
+            db.validate_dimensions(settings.database_url, embedder.dim)
+
+    memory = None if no_memory else build_memory_store(settings, embedder)
     retriever = None if no_retrieval else build_retriever(settings)
 
     bus = EventBus()
@@ -271,9 +278,10 @@ def trace(run_id: str = typer.Argument(..., help="Run id, or a path to a .jsonl 
 def migrate() -> None:
     """创建 Postgres 数据库结构，可安全地重复执行。"""
     from agent.memory import db
+    from agent.memory.embeddings import build_embedder
 
     settings = get_settings()
-    applied = db.migrate(settings.database_url, settings.embedding_dim)
+    applied = db.migrate(settings.database_url, build_embedder(settings).dim)
     console.print(f"applied [green]{len(applied)}[/] statement(s)")
 
 
