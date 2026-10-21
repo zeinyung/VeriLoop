@@ -1,0 +1,137 @@
+"""独立观察本轮全部结果。工具失败、无有效判断时都不能推进步骤。"""
+
+from agent import prompts
+from agent.graph.nodes.common import ModelNode
+from agent.graph.state import (
+    AgentState,
+    merge_usage,
+    note,
+    step_requires_submission,
+)
+from agent.llm.base import LLMResponse
+from agent.observability.events import EventType
+from agent.types import Observation, Plan, RunStatus, StepStatus, ToolResult, Verdict
+from agent.utils import parse_json_object, truncate
+
+VERIFICATION_TOOLS = {"run_tests", "run_python", "run_command"}
+
+
+class ObserveNode(ModelNode):
+    def __call__(self, state: AgentState) -> AgentState:
+        results = state.get("last_results", [])
+        if not results:
+            return AgentState(status=RunStatus.ACTING)
+        plan = state["plan"].model_copy(deep=True)
+        step = plan.current
+        all_ok = all(result.ok for result in results)
+        submitted = any(r.tool == "submit_result" and r.ok for r in results)
+        prior_verified = [f"{item.check_id}: {item.status}" for item in state.get("evidence", [])
+                          if not item.agent_initiated]
+        output = "\n\n".join(
+            f"TOOL {r.tool} ({'succeeded' if r.ok else 'failed'})\n{r.truncated(3000)}"
+            for r in results
+        )
+        response = self._call(
+            system=prompts.OBSERVER,
+            user=prompts.observer_user(
+                step.description if step else state["task"],
+                ", ".join(r.tool for r in results),
+                all_ok,
+                output,
+                prior_verified,
+            ),
+            label="observe",
+        )
+        observation = self._parse(response, step.id if step else None, results)
+        # 此处只识别实际提交步骤；是否通过可信检查、是否完成由 gate 决定。
+        submission_ready = (
+            submitted
+            and all_ok
+            and self._prior_steps_complete(plan, step.id if step else None)
+        )
+        if submitted:
+            observation.step_satisfied = submission_ready
+            observation.verdict = Verdict.FINISH if submission_ready else Verdict.CONTINUE
+            if submission_ready:
+                observation.evidence = prior_verified[-6:]
+                observation.concerns = []
+        elif step is not None and step_requires_submission(
+            step.description, step.expected_tool
+        ):
+            # 最终步骤明确要求提交时，额外测试再成功也不能冒充提交动作。
+            observation.step_satisfied = False
+            observation.verdict = Verdict.CONTINUE
+        if step is not None:
+            if observation.step_satisfied:
+                step.status = StepStatus.DONE
+                step.notes = truncate(observation.summary, 160)
+                # Actor 可能在“创建”步骤中直接运行产物。若紧邻的下一步明确要求
+                # 同一种验证工具，这一份已被 Observer 接受的结果也覆盖该步骤，
+                # 不应强迫模型为了推进游标再重复执行一次。
+                successful_tools = {r.tool for r in results if r.ok}
+                next_step = plan.current
+                if (
+                    next_step is not None
+                    and next_step.expected_tool in VERIFICATION_TOOLS
+                    and next_step.expected_tool in successful_tools
+                ):
+                    next_step.status = StepStatus.DONE
+                    next_step.notes = "covered by the preceding verified tool result"
+            elif not all_ok and step.attempts >= 3:
+                step.status = StepStatus.FAILED
+                step.notes = "failed three times"
+        self.d.bus.emit(
+            EventType.OBSERVATION,
+            summary=observation.summary,
+            verdict=observation.verdict.value,
+            step_satisfied=observation.step_satisfied,
+            concerns=observation.concerns,
+        )
+        return AgentState(
+            plan=plan,
+            last_observation=observation,
+            usage=merge_usage(state, response.usage),
+            status=RunStatus.OBSERVING,
+            history=note(state, f"observed: {truncate(observation.summary, 160)}"),
+        )
+
+    @staticmethod
+    def _prior_steps_complete(plan: Plan, current_step_id: str | None) -> bool:
+        """除当前提交步骤外，计划中的所有步骤都必须已经完成。"""
+        if current_step_id is None:
+            return plan.complete
+        found = False
+        for step in plan.steps:
+            if step.id == current_step_id:
+                found = True
+            elif step.status not in (StepStatus.DONE, StepStatus.SKIPPED):
+                return False
+        return found
+
+    def _parse(
+        self, response: LLMResponse, step_id: str | None, results: list[ToolResult]
+    ) -> Observation:
+        payload = parse_json_object(response.text)
+        if not payload:
+            return Observation(
+                step_id=step_id,
+                summary=truncate(response.text or "observer returned nothing", 300),
+                step_satisfied=False,
+                concerns=["observer did not return usable JSON; completion is unverified"],
+            )
+        try:
+            verdict = Verdict(str(payload.get("verdict", "continue")).lower())
+        except ValueError:
+            verdict = Verdict.CONTINUE
+        satisfied = payload.get("step_satisfied") is True and all(r.ok for r in results)
+        # 模型声称结束也不能越过工具失败或缺少证据的代码级约束。
+        if verdict is Verdict.FINISH and not satisfied:
+            verdict = Verdict.CONTINUE
+        return Observation(
+            step_id=step_id,
+            summary=str(payload.get("summary", "")).strip() or "(no summary)",
+            step_satisfied=satisfied,
+            verdict=verdict,
+            evidence=[str(e) for e in payload.get("evidence", [])][:6],
+            concerns=[str(c) for c in payload.get("concerns", [])][:6],
+        )

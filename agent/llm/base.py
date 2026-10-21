@@ -1,57 +1,53 @@
-"""与模型供应商无关的聊天接口。
-
-代码库其余部分只了解 `LLMClient`、`Message` 和 `LLMResponse`。
-更换供应商或在测试中换入脚本化客户端时，都不需要修改循环逻辑。
-"""
+"""模型接口与响应。图内统一使用 LangChain 消息，保留供应商附加字段。"""
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypeAlias, runtime_checkable
 
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field
 
 from agent.types import ToolCall, Usage
 
-
-class Message(BaseModel):
-    role: str
-    content: Any
-
-    @classmethod
-    def user(cls, text: str) -> Message:
-        return cls(role="user", content=text)
-
-    @classmethod
-    def assistant(cls, content: Any) -> Message:
-        return cls(role="assistant", content=content)
-
-    @classmethod
-    def tool_results(cls, blocks: list[dict[str, Any]]) -> Message:
-        return cls(role="user", content=blocks)
+Message: TypeAlias = BaseMessage
 
 
 class LLMResponse(BaseModel):
+    """统一计费结果；message 保留完整 AIMessage，测试可直接构造响应。"""
+
     text: str = ""
     tool_calls: list[ToolCall] = Field(default_factory=list)
-    stop_reason: str = "end_turn"
+    stop_reason: str = "stop"
     usage: Usage = Field(default_factory=Usage)
-    raw_content: list[dict[str, Any]] = Field(default_factory=list)
+    message: AIMessage | None = None
 
     @property
     def wants_tools(self) -> bool:
         return bool(self.tool_calls)
 
+    def as_message(self) -> AIMessage:
+        if self.message is not None:
+            return self.message
+        return AIMessage(
+            content=self.text,
+            tool_calls=[
+                {"id": c.id, "name": c.name, "args": c.arguments, "type": "tool_call"}
+                for c in self.tool_calls
+            ],
+        )
+
 
 @runtime_checkable
 class LLMClient(Protocol):
-    """Agent 使用聊天模型所需的最小接口。"""
+    """节点共用模型调用契约；工具执行由 ToolNode 单独负责。"""
 
     def complete(
         self,
         *,
         system: str,
-        messages: list[Message],
-        tools: list[dict[str, Any]] | None = None,
+        messages: list[BaseMessage],
+        tools: list[BaseTool] | None = None,
         model: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
@@ -59,19 +55,14 @@ class LLMClient(Protocol):
 
 
 def build_client(settings: Any | None = None) -> LLMClient:
-    """根据配置选择客户端。
-
-    没有 API Key 时回退到脚本化客户端，确保全新检出的代码也能运行仪表盘、
-    测试和 `aca demo`。
-    """
+    """配置 DeepSeek Key 时使用真实模型，否则保留离线演示。"""
     from agent.config import get_settings
 
     settings = settings or get_settings()
     if settings.has_llm_credentials:
-        from agent.llm.anthropic_client import AnthropicClient
+        from agent.llm.deepseek_client import DeepSeekClient
 
-        return AnthropicClient(settings)
-
+        return DeepSeekClient(settings)
     from agent.llm.scripted import ScriptedClient
 
     return ScriptedClient.demo()

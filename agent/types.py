@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 import uuid
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -169,6 +169,7 @@ class RunResult(BaseModel):
     run_id: str
     task: str
     status: RunStatus
+    completion_status: Literal["verified", "executed_only", "unverified"] = "unverified"
     summary: str = ""
     iterations: int = 0
     plan: Plan | None = None

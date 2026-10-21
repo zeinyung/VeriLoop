@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,12 +20,19 @@ class Settings(BaseSettings):
     )
 
     # --- 大语言模型 --------------------------------------------------------
-    anthropic_api_key: str = Field(default="", alias="ANTHROPIC_API_KEY")
-    model: str = "claude-sonnet-5"
-    planner_model: str = "claude-opus-5"
-    max_tokens: int = 4096
+    deepseek_api_key: str = Field(default="", alias="DEEPSEEK_API_KEY")
+    deepseek_base_url: str = "https://api.deepseek.com"
+    model: str = "deepseek-v4-flash"
+    planner_model: str = "deepseek-v4-flash"
+    thinking: bool = False
+    llm_timeout: int = Field(default=60, gt=0)
+    max_tokens: int = Field(default=4096, gt=0)
     temperature: float = 0.0
-    llm_max_retries: int = 4
+    llm_max_retries: int = Field(default=4, ge=0)
+    # 自定义计费时三个单价必须同时配置，单位为美元/百万 token。
+    input_price: float | None = Field(default=None, ge=0)
+    output_price: float | None = Field(default=None, ge=0)
+    cache_price: float | None = Field(default=None, ge=0)
 
     # --- 向量嵌入 ----------------------------------------------------------
     embedding_provider: Literal["voyage", "hashing", "tei"] = "tei"
@@ -41,14 +48,14 @@ class Settings(BaseSettings):
     mem0_collection: str = "memories"
 
     # --- 预算 --------------------------------------------------------------
-    max_iterations: int = 24
-    max_replans: int = 3
+    max_iterations: int = Field(default=24, gt=0)
+    max_replans: int = Field(default=3, ge=0)
     step_timeout: int = 120
     task_timeout: int = 900
     max_judgements: int = 6
     no_progress_rounds: int = 4
     oscillation_rounds: int = 3
-    usd_budget: float = 1.50
+    usd_budget: float = Field(default=1.50, ge=0)
 
     # --- 沙箱 --------------------------------------------------------------
     workspace_root: Path = Path("./workspaces")
@@ -78,7 +85,16 @@ class Settings(BaseSettings):
 
     @property
     def has_llm_credentials(self) -> bool:
-        return bool(self.anthropic_api_key)
+        return bool(self.deepseek_api_key.strip())
+
+    @model_validator(mode="after")
+    def _complete_prices(self) -> Settings:
+        prices = (self.input_price, self.output_price, self.cache_price)
+        if any(p is not None for p in prices) and not all(p is not None for p in prices):
+            raise ValueError(
+                "ACA_INPUT_PRICE, ACA_OUTPUT_PRICE and ACA_CACHE_PRICE must be set together"
+            )
+        return self
 
 
 @lru_cache(maxsize=1)

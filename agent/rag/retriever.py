@@ -11,12 +11,17 @@ Agent 改为直接读取文件。
 
 from __future__ import annotations
 
+import hashlib
 import logging
+from pathlib import Path
 from typing import Any
 
+from agent.errors import ToolError
 from agent.memory.embeddings import Embedder
 from agent.rag.store import ChunkStore
 from agent.types import RetrievedChunk
+from agent.workspace.protected import ProtectedPaths
+from agent.workspace.watcher import WorkspaceChange, WorkspaceWatcher
 
 log = logging.getLogger(__name__)
 
@@ -43,14 +48,50 @@ class Retriever:
         top_k: int = 6,
         min_score: float = 0.25,
         hybrid: bool = True,
+        workspace: Path | None = None,
+        watcher: WorkspaceWatcher | None = None,
     ) -> None:
         self.store = store
         self.embedder = embedder
         self.top_k = top_k
         self.min_score = min_score
         self.hybrid = hybrid
+        self.workspace = workspace.resolve() if workspace is not None else None
+        self.watcher = watcher
+
+    def for_workspace(self, root: Path, watcher: WorkspaceWatcher) -> Retriever:
+        """共享索引和嵌入器，但每次运行独立持有根目录与 Watcher。"""
+        return Retriever(
+            self.store,
+            self.embedder,
+            top_k=self.top_k,
+            min_score=self.min_score,
+            hybrid=self.hybrid,
+            workspace=root,
+            watcher=watcher,
+        )
+
+    def on_files_changed(self, change: WorkspaceChange) -> None:
+        """同一份受保护内容 diff 驱动索引失效；删除来源直接清理。"""
+        if not change.changed_paths or self.workspace is None:
+            return
+        changed = set(change.changed_paths)
+        for doc in self.store.documents():
+            if (
+                doc["kind"] != "file"
+                or doc["source"] not in changed
+                or doc["metadata"].get("source_root") != str(self.workspace)
+            ):
+                continue
+            if doc["source"] in change.snapshot.digests:
+                if doc["source_digest"] != change.snapshot.digests[doc["source"]]:
+                    self.store.mark_stale(doc["source"])
+            else:
+                self.store.delete(doc["source"])
 
     def search(self, query: str, k: int | None = None) -> list[RetrievedChunk]:
+        if self.watcher is not None:
+            self.on_files_changed(self.watcher.scan(full=True))
         k = k or self.top_k
         pool = k * 4
 
@@ -74,10 +115,57 @@ class Retriever:
                 chunk.score = TEXT_WEIGHT * norm
                 blended[chunk.id] = chunk
 
-        ranked = sorted(blended.values(), key=lambda c: c.score, reverse=True)
+        # 返回前逐来源读取当前原始字节，不复用 path/size/mtime 缓存。
+        # 在排序/配额之前排除旧来源，避免旧块消耗有效结果名额。
+        fresh: list[RetrievedChunk] = []
+        stale: set[str] = set()
+        verified: dict[tuple[str, str | None], bool] = {}
+        for chunk in blended.values():
+            key = (chunk.source, chunk.metadata.get("source_digest"))
+            if key not in verified:
+                verified[key] = self._source_is_fresh(chunk)
+            if verified[key]:
+                fresh.append(chunk)
+            else:
+                stale.add(chunk.source)
+        if stale:
+            message = (
+                f"该来源自索引后已变更或缺少来源摘要：{', '.join(sorted(stale))}；"
+                "请重新索引或直接 read_file。"
+            )
+            if not fresh:
+                raise ToolError(message)
+            log.warning(message)
+        ranked = sorted(fresh, key=lambda c: c.score, reverse=True)
         kept = self._diversify([c for c in ranked if c.score >= self.min_score], k)
         log.debug("retrieved %d/%d chunks above floor for %r", len(kept), len(ranked), query)
         return kept
+
+    def _source_is_fresh(self, chunk: RetrievedChunk) -> bool:
+        metadata = chunk.metadata
+        if not metadata.get("source_digest") or metadata.get("stale_at") is not None:
+            return False
+        if metadata.get("source_kind") != "file":
+            return True  # index_text 的不可变文档不代表工作区文件。
+        origin = metadata.get("source_root")
+        if not origin:
+            return False
+        if self.workspace is not None and origin != str(self.workspace):
+            return False  # 当前任务不读取其它工作区的同名来源。
+        try:
+            path = ProtectedPaths(origin).require_protected(chunk.source)
+            content = path.read_bytes()
+        except (OSError, ToolError) as exc:
+            log.warning(
+                "cannot verify indexed source %s: %s; reindex or read_file", chunk.source, exc
+            )
+            self.store.mark_stale(chunk.source)
+            return False
+        current = hashlib.sha256(content).hexdigest()
+        if current != metadata["source_digest"]:
+            self.store.mark_stale(chunk.source)
+            return False
+        return True
 
     def _diversify(self, chunks: list[RetrievedChunk], k: int) -> list[RetrievedChunk]:
         """限制单个文件在结果集中可以占据的数量。"""

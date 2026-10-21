@@ -12,7 +12,7 @@ from agent.tools.sandbox import Workspace
 @pytest.fixture
 def settings(tmp_path) -> Settings:
     return Settings(
-        anthropic_api_key="",
+        DEEPSEEK_API_KEY="",
         workspace_root=tmp_path / "workspaces",
         trace_dir=tmp_path / "traces",
         database_url="postgresql://nobody@127.0.0.1:1/none",

@@ -9,6 +9,9 @@
 
 from __future__ import annotations
 
+import os
+from urllib.parse import urlsplit
+
 import pytest
 
 from agent.memory import db
@@ -20,10 +23,19 @@ from agent.rag.retriever import Retriever
 from agent.rag.store import PgChunkStore, checksum
 
 DIM = 256
-URL = "postgresql://aca:aca@localhost:5433/aca"
+URL = os.environ.get(
+    "ACA_TEST_DATABASE_URL", "postgresql://aca:aca@localhost:5433/aca_test"
+)
+# 这些测试会清空表；必须显式使用测试库，避免清空业务记忆或建立错误的向量维度。
+if not urlsplit(URL).path.rstrip("/").endswith("_test"):
+    raise pytest.UsageError("ACA_TEST_DATABASE_URL 必须指向以 _test 结尾的独立测试数据库")
+
+AVAILABLE = db.is_available(URL)
+if os.environ.get("ACA_REQUIRE_POSTGRES") == "1" and not AVAILABLE:
+    raise pytest.UsageError("pgvector 测试数据库不可访问；本次要求真实执行，不允许跳过")
 
 pytestmark = pytest.mark.skipif(
-    not db.is_available(URL), reason="postgres is not running (make db-up)"
+    not AVAILABLE, reason="pgvector 测试库不可访问；请创建 aca_test 并启动 PostgreSQL"
 )
 
 

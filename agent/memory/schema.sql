@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS chunks (
     tsv         tsvector GENERATED ALWAYS AS (to_tsvector('english', text)) STORED
 );
 
+-- 旧来源不具备新鲜度证明，保留数据但要求重新索引。
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS source_digest TEXT;
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS stale_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS documents_stale_idx ON documents (stale_at);
+UPDATE documents SET stale_at = COALESCE(stale_at, now()) WHERE source_digest IS NULL;
+
 CREATE INDEX IF NOT EXISTS chunks_embedding_idx
     ON chunks USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS chunks_tsv_idx ON chunks USING gin (tsv);

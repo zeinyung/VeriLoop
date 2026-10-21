@@ -63,9 +63,12 @@ class Workspace:
 
     def relative(self, path: Path) -> str:
         try:
-            return str(path.relative_to(self.root)) or "."
+            # 工具结果会进入提示词、追踪和评测，因此无论宿主系统是什么，
+            # 都使用模型更稳定地理解的 POSIX 分隔符。
+            relative = path.relative_to(self.root)
+            return relative.as_posix() or "."
         except ValueError:  # pragma: no cover - 只有上面的逻辑存在缺陷时才会触发
-            return str(path)
+            return path.as_posix()
 
     # -- 输入输出 -----------------------------------------------------------
 

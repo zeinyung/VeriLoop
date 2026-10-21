@@ -26,7 +26,14 @@ def test_rejects_escapes(workspace: Workspace, path: str):
 def test_rejects_symlink_pointing_outside(workspace: Workspace, tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text("password")
-    (workspace.root / "link.txt").symlink_to(secret)
+    try:
+        (workspace.root / "link.txt").symlink_to(secret)
+    except OSError as exc:
+        # 未开启开发者模式且未提权时，Windows 会拒绝创建符号链接。
+        # 这属于测试宿主缺少能力，而不是沙箱没有拒绝越界链接。
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows 需要开发者模式或管理员权限才能创建符号链接")
+        raise
 
     with pytest.raises(SandboxViolation):
         workspace.read("link.txt")

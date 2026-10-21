@@ -96,6 +96,8 @@ def submit_result(ctx: ToolContext, args: SubmitArgs) -> str:
     只有验证步骤真正通过后才能调用。需要说明运行了什么以及输出了什么；
     “应该可以工作”不属于结果。
     """
+    if ctx.scratch.get("submitted") is not None:
+        raise ToolError("result has already been submitted; do not submit it again")
     missing = [p for p in args.artifacts if not ctx.workspace.exists(p)]
     if missing:
         raise ToolError(

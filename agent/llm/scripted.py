@@ -11,6 +11,8 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
+from langchain_core.tools import BaseTool
+
 from agent.llm.base import LLMResponse, Message
 from agent.types import ToolCall, Usage
 
@@ -34,7 +36,7 @@ class ScriptedClient:
         *,
         system: str,
         messages: list[Message],
-        tools: list[dict[str, Any]] | None = None,
+        tools: list[BaseTool] | None = None,
         model: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
@@ -88,6 +90,11 @@ def _demo_responder() -> Responder:
                         "description": "Run the tests and confirm they pass",
                         "rationale": "A change is not done until it is verified.",
                         "expected_tool": "run_python",
+                    },
+                    {
+                        "description": "Submit the verified result",
+                        "rationale": "Record the evidence and changed artifact.",
+                        "expected_tool": "submit_result",
                     },
                 ],
             }

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,11 +16,26 @@ from server.app import app
 
 
 @pytest.fixture
+def checked_workspace(tmp_path: Path) -> str:
+    """补真实仓库验收输入，不改变 API 的 succeeded 断言。"""
+    root = tmp_path / "checked_workspace"
+    root.mkdir()
+    (root / "test_required.py").write_text(
+        "def test_fizzbuzz():\n"
+        "    from solution import fizzbuzz\n"
+        "    assert [fizzbuzz(n) for n in (3, 5, 15, 2)] == ['Fizz', 'Buzz', 'FizzBuzz', '2']\n",
+        encoding="utf-8",
+    )
+    return str(root)
+
+
+@pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ACA_WORKSPACE_ROOT", str(tmp_path / "workspaces"))
     monkeypatch.setenv("ACA_TRACE_DIR", str(tmp_path / "traces"))
     monkeypatch.setenv("ACA_DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none")
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "")
+    monkeypatch.setenv("ACA_EMBEDDING_PROVIDER", "hashing")
 
     from agent.config import get_settings
 
@@ -54,9 +70,10 @@ def test_a_short_task_is_rejected(client):
     assert client.post("/api/runs", json={"task": "hi"}).status_code == 422
 
 
-def test_a_run_starts_and_finishes(client):
+def test_a_run_starts_and_finishes(client, checked_workspace):
     started = client.post(
-        "/api/runs", json={"task": "Write a fizzbuzz helper and verify it"}
+        "/api/runs", json={"task": "Write a fizzbuzz helper and verify it",
+                           "workspace": checked_workspace}
     )
     assert started.status_code == 202
     run_id = started.json()["id"]
@@ -113,9 +130,10 @@ def test_indexing_a_missing_path_is_rejected(client):
     assert response.status_code == 400
 
 
-def test_the_websocket_replays_the_whole_run(client):
+def test_the_websocket_replays_the_whole_run(client, checked_workspace):
     run_id = client.post(
-        "/api/runs", json={"task": "Write a fizzbuzz helper and verify it"}
+        "/api/runs", json={"task": "Write a fizzbuzz helper and verify it",
+                           "workspace": checked_workspace}
     ).json()["id"]
 
     types: list[str] = []

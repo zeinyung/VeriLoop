@@ -13,6 +13,7 @@ import logging
 import uuid
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
 from agent.memory import db
@@ -31,11 +32,20 @@ def checksum(text: str) -> str:
 class ChunkWriter(Protocol):
     """只在一次事务上下文中使用的索引写入接口。"""
 
-    def upsert_document(self, source: str, title: str, kind: str, digest: str,
-                        metadata: dict[str, Any] | None = None) -> tuple[str, bool]: ...
+    def upsert_document(
+        self,
+        source: str,
+        title: str,
+        kind: str,
+        digest: str,
+        metadata: dict[str, Any] | None = None,
+        *,
+        source_digest: str | None = None,
+    ) -> tuple[str, bool]: ...
 
-    def replace_chunks(self, document_id: str, source: str,
-                       chunks: list[Chunk], vectors: list[list[float]]) -> int: ...
+    def replace_chunks(
+        self, document_id: str, source: str, chunks: list[Chunk], vectors: list[list[float]]
+    ) -> int: ...
 
 
 @runtime_checkable
@@ -51,6 +61,8 @@ class ChunkStore(Protocol):
     def stats(self) -> dict[str, Any]: ...
 
     def delete(self, source: str) -> bool: ...
+
+    def mark_stale(self, source: str) -> bool: ...
 
 
 class InMemoryChunkStore:
@@ -69,11 +81,9 @@ class InMemoryChunkStore:
         self._docs, self._chunks = docs, chunks
 
     def vector_search(self, vector: list[float], k: int) -> list[RetrievedChunk]:
-        scored = [
-            (cosine(vector, row["embedding"]), row) for row in self._chunks.values()
-        ]
+        scored = [(cosine(vector, row["embedding"]), row) for row in self._chunks.values()]
         scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [_to_chunk(row, score) for score, row in scored[:k]]
+        return [_to_chunk(row, score, self._docs[row["document_id"]]) for score, row in scored[:k]]
 
     def text_search(self, query: str, k: int) -> list[RetrievedChunk]:
         terms = {t for t in query.lower().split() if len(t) > 2}
@@ -86,21 +96,27 @@ class InMemoryChunkStore:
             if hits:
                 scored.append((hits / len(terms), row))
         scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [_to_chunk(row, score) for score, row in scored[:k]]
+        return [_to_chunk(row, score, self._docs[row["document_id"]]) for score, row in scored[:k]]
 
     def documents(self) -> list[dict[str, Any]]:
         counts: dict[str, int] = {}
         for row in self._chunks.values():
             counts[row["document_id"]] = counts.get(row["document_id"], 0) + 1
         return [
-            {"source": d["source"], "title": d["title"], "kind": d["kind"],
-             "chunks": counts.get(d["id"], 0)}
+            {
+                "source": d["source"],
+                "title": d["title"],
+                "kind": d["kind"],
+                "chunks": counts.get(d["id"], 0),
+                "metadata": d["metadata"].copy(),
+                "source_digest": d.get("source_digest"),
+                "stale_at": d.get("stale_at"),
+            }
             for d in self._docs.values()
         ]
 
     def stats(self) -> dict[str, Any]:
-        return {"backend": self.backend, "documents": len(self._docs),
-                "chunks": len(self._chunks)}
+        return {"backend": self.backend, "documents": len(self._docs), "chunks": len(self._chunks)}
 
     def delete(self, source: str) -> bool:
         doc_id = next((i for i, d in self._docs.items() if d["source"] == source), None)
@@ -111,38 +127,74 @@ class InMemoryChunkStore:
             self._chunks.pop(cid)
         return True
 
+    def mark_stale(self, source: str) -> bool:
+        for doc in self._docs.values():
+            if doc["source"] == source:
+                doc["stale_at"] = doc.get("stale_at") or datetime.now(UTC)
+                return True
+        return False
+
 
 class _InMemoryChunkWriter:
-    def __init__(
-        self, docs: dict[str, dict[str, Any]], chunks: dict[str, dict[str, Any]]
-    ) -> None:
+    def __init__(self, docs: dict[str, dict[str, Any]], chunks: dict[str, dict[str, Any]]) -> None:
         self._docs = docs
         self._chunks = chunks
 
-    def upsert_document(self, source: str, title: str, kind: str, digest: str,
-                        metadata: dict[str, Any] | None = None) -> tuple[str, bool]:
+    def upsert_document(
+        self,
+        source: str,
+        title: str,
+        kind: str,
+        digest: str,
+        metadata: dict[str, Any] | None = None,
+        *,
+        source_digest: str | None = None,
+    ) -> tuple[str, bool]:
         for doc_id, doc in self._docs.items():
             if doc["source"] == source:
-                if doc["checksum"] == digest:
+                if (
+                    doc["checksum"] == digest
+                    and doc.get("source_digest") == source_digest
+                    and doc.get("stale_at") is None
+                    and doc["metadata"] == (metadata or {})
+                ):
                     return doc_id, False
-                doc.update(title=title, kind=kind, checksum=digest, metadata=metadata or {})
+                doc.update(
+                    title=title,
+                    kind=kind,
+                    checksum=digest,
+                    metadata=metadata or {},
+                    source_digest=source_digest,
+                    stale_at=None,
+                )
                 return doc_id, True
         doc_id = f"doc_{uuid.uuid4().hex[:12]}"
         self._docs[doc_id] = {
-            "id": doc_id, "source": source, "title": title, "kind": kind,
-            "checksum": digest, "metadata": metadata or {},
+            "id": doc_id,
+            "source": source,
+            "title": title,
+            "kind": kind,
+            "checksum": digest,
+            "metadata": metadata or {},
+            "source_digest": source_digest,
+            "stale_at": None,
         }
         return doc_id, True
 
-    def replace_chunks(self, document_id: str, source: str,
-                       chunks: list[Chunk], vectors: list[list[float]]) -> int:
+    def replace_chunks(
+        self, document_id: str, source: str, chunks: list[Chunk], vectors: list[list[float]]
+    ) -> int:
         for cid in [c for c, v in self._chunks.items() if v["document_id"] == document_id]:
             self._chunks.pop(cid)
         for chunk, vector in zip(chunks, vectors, strict=True):
             cid = f"chk_{uuid.uuid4().hex[:12]}"
             self._chunks[cid] = {
-                "id": cid, "document_id": document_id, "source": source,
-                "text": chunk.text, "ordinal": chunk.ordinal, "embedding": vector,
+                "id": cid,
+                "document_id": document_id,
+                "source": source,
+                "text": chunk.text,
+                "ordinal": chunk.ordinal,
+                "embedding": vector,
                 "metadata": {"lines": chunk.lines, **chunk.metadata},
             }
         return len(chunks)
@@ -166,25 +218,23 @@ class PgChunkStore:
             rows = conn.execute(
                 """
                 SELECT c.id, d.source, c.text, c.metadata,
-                       1 - (c.embedding <=> %s::vector) AS score
+                       1 - (c.embedding <=> %s::vector) AS score,
+                       d.kind, d.source_digest, d.stale_at, d.metadata
                 FROM chunks c JOIN documents d ON d.id = c.document_id
                 ORDER BY c.embedding <=> %s::vector
                 LIMIT %s
                 """,
                 (literal, literal, k),
             ).fetchall()
-        return [
-            RetrievedChunk(id=r[0], source=r[1], text=r[2], metadata=r[3] or {},
-                           score=float(r[4]))
-            for r in rows
-        ]
+        return [_pg_chunk(r) for r in rows]
 
     def text_search(self, query: str, k: int) -> list[RetrievedChunk]:
         with db.connect(self.url) as conn:
             rows = conn.execute(
                 """
                 SELECT c.id, d.source, c.text, c.metadata,
-                       ts_rank(c.tsv, plainto_tsquery('english', %s)) AS score
+                       ts_rank(c.tsv, plainto_tsquery('english', %s)) AS score,
+                       d.kind, d.source_digest, d.stale_at, d.metadata
                 FROM chunks c JOIN documents d ON d.id = c.document_id
                 WHERE c.tsv @@ plainto_tsquery('english', %s)
                 ORDER BY score DESC
@@ -192,21 +242,27 @@ class PgChunkStore:
                 """,
                 (query, query, k),
             ).fetchall()
-        return [
-            RetrievedChunk(id=r[0], source=r[1], text=r[2], metadata=r[3] or {},
-                           score=float(r[4]))
-            for r in rows
-        ]
+        return [_pg_chunk(r) for r in rows]
 
     def documents(self) -> list[dict[str, Any]]:
         with db.connect(self.url) as conn:
             rows = conn.execute(
-                "SELECT d.source, d.title, d.kind, count(c.id) "
+                "SELECT d.source, d.title, d.kind, count(c.id), "
+                "d.metadata, d.source_digest, d.stale_at "
                 "FROM documents d LEFT JOIN chunks c ON c.document_id = d.id "
                 "GROUP BY d.id ORDER BY d.source"
             ).fetchall()
         return [
-            {"source": r[0], "title": r[1], "kind": r[2], "chunks": int(r[3])} for r in rows
+            {
+                "source": r[0],
+                "title": r[1],
+                "kind": r[2],
+                "chunks": int(r[3]),
+                "metadata": r[4] or {},
+                "source_digest": r[5],
+                "stale_at": r[6],
+            }
+            for r in rows
         ]
 
     def stats(self) -> dict[str, Any]:
@@ -220,35 +276,60 @@ class PgChunkStore:
             result = conn.execute("DELETE FROM documents WHERE source = %s", (source,))
         return bool(getattr(result, "rowcount", 0))
 
+    def mark_stale(self, source: str) -> bool:
+        with db.connect(self.url) as conn:
+            result = conn.execute(
+                "UPDATE documents SET stale_at=COALESCE(stale_at, now()) WHERE source=%s",
+                (source,),
+            )
+        return bool(result.rowcount)
+
 
 class _PgChunkWriter:
     def __init__(self, conn: Any) -> None:
         self._conn = conn
 
-    def upsert_document(self, source: str, title: str, kind: str, digest: str,
-                        metadata: dict[str, Any] | None = None) -> tuple[str, bool]:
+    def upsert_document(
+        self,
+        source: str,
+        title: str,
+        kind: str,
+        digest: str,
+        metadata: dict[str, Any] | None = None,
+        *,
+        source_digest: str | None = None,
+    ) -> tuple[str, bool]:
         row = self._conn.execute(
-            "SELECT id, checksum FROM documents WHERE source = %s FOR UPDATE", (source,)
+            "SELECT id, checksum, source_digest, stale_at, metadata FROM documents "
+            "WHERE source = %s FOR UPDATE",
+            (source,),
         ).fetchone()
-        if row and row[1] == digest:
+        if (
+            row
+            and row[1] == digest
+            and row[2] == source_digest
+            and row[3] is None
+            and (row[4] or {}) == (metadata or {})
+        ):
             return row[0], False
         if row:
             self._conn.execute(
                 "UPDATE documents SET title=%s, kind=%s, checksum=%s, metadata=%s::jsonb, "
-                "indexed_at=now() WHERE id=%s",
-                (title, kind, digest, json.dumps(metadata or {}), row[0]),
+                "source_digest=%s, stale_at=NULL, indexed_at=now() WHERE id=%s",
+                (title, kind, digest, json.dumps(metadata or {}), source_digest, row[0]),
             )
             return row[0], True
         doc_id = f"doc_{uuid.uuid4().hex[:12]}"
         self._conn.execute(
-            "INSERT INTO documents (id, source, title, kind, checksum, metadata) "
-            "VALUES (%s, %s, %s, %s, %s, %s::jsonb)",
-            (doc_id, source, title, kind, digest, json.dumps(metadata or {})),
+            "INSERT INTO documents (id, source, title, kind, checksum, metadata, source_digest) "
+            "VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)",
+            (doc_id, source, title, kind, digest, json.dumps(metadata or {}), source_digest),
         )
         return doc_id, True
 
-    def replace_chunks(self, document_id: str, source: str,
-                       chunks: list[Chunk], vectors: list[list[float]]) -> int:
+    def replace_chunks(
+        self, document_id: str, source: str, chunks: list[Chunk], vectors: list[list[float]]
+    ) -> int:
         self._conn.execute("DELETE FROM chunks WHERE document_id = %s", (document_id,))
         for chunk, vector in zip(chunks, vectors, strict=True):
             self._conn.execute(
@@ -266,10 +347,27 @@ class _PgChunkWriter:
         return len(chunks)
 
 
-def _to_chunk(row: dict[str, Any], score: float) -> RetrievedChunk:
+def _to_chunk(row: dict[str, Any], score: float, doc: dict[str, Any]) -> RetrievedChunk:
     return RetrievedChunk(
-        id=row["id"], source=row["source"], text=row["text"],
-        score=float(score), metadata=row["metadata"],
+        id=row["id"],
+        source=row["source"],
+        text=row["text"],
+        score=float(score),
+        metadata={
+            **row["metadata"],
+            "source_kind": doc["kind"],
+            "source_digest": doc.get("source_digest"),
+            "stale_at": doc.get("stale_at"),
+            "source_root": doc["metadata"].get("source_root"),
+        },
+    )
+
+
+def _pg_chunk(row: Any) -> RetrievedChunk:
+    return _to_chunk(
+        {"id": row[0], "source": row[1], "text": row[2], "metadata": row[3] or {}},
+        row[4],
+        {"kind": row[5], "source_digest": row[6], "stale_at": row[7], "metadata": row[8] or {}},
     )
 
 

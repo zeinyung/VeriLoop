@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+
+import pytest
 
 from agent.llm.base import LLMResponse
 from agent.llm.scripted import ScriptedClient
@@ -10,6 +13,44 @@ from agent.loop import Agent
 from agent.observability.events import EventBus, EventType
 from agent.types import RunStatus, ToolCall, Usage
 from agent.utils import parse_json_object
+
+
+@pytest.fixture(autouse=True)
+def required_check_input(tmp_path: Path, request: pytest.FixtureRequest) -> None:
+    """补真实 repo_config 验收输入；原成功断言和模型交互次数不变。"""
+    root = tmp_path / "ws"
+    root.mkdir(exist_ok=True)
+    name = request.node.name
+    if name in {
+        "test_a_scripted_run_completes_and_writes_the_file",
+        "test_events_are_emitted_on_the_caller_supplied_bus",
+        "test_the_trace_file_is_written",
+    }:
+        source = (
+            "def test_fizzbuzz():\n"
+            "    from solution import fizzbuzz\n"
+            "    assert [fizzbuzz(n) for n in (3, 5, 15, 2)] == ['Fizz', 'Buzz', 'FizzBuzz', '2']\n"
+        )
+    elif name in {
+        "test_submission_step_requires_submit_result_tool",
+        "test_one_verified_tool_can_cover_the_adjacent_verification_step",
+    }:
+        source = (
+            "from pathlib import Path\n"
+            "def test_recorded_execution():\n"
+            "    assert Path('printed.txt').read_text() == '42'\n"
+        )
+    else:
+        # 这些任务创建的文件内容各异；确实检查交付存在且每个模块语法可解析。
+        source = (
+            "import ast\nfrom pathlib import Path\n"
+            "def test_delivered_python():\n"
+            "    files = [p for p in Path('.').glob('*.py') if p.name != 'test_required.py']\n"
+            "    assert files, 'a delivered Python module is required'\n"
+            "    for path in files:\n"
+            "        ast.parse(path.read_text())\n"
+        )
+    (root / "test_required.py").write_text(source, encoding="utf-8")
 
 
 def plan_response(*descriptions: str) -> LLMResponse:
@@ -228,3 +269,163 @@ def test_json_is_recovered_from_fences_and_prose():
     assert parse_json_object('Sure! {"a": 3} hope that helps') == {"a": 3}
     assert parse_json_object("no json here") is None
     assert parse_json_object("") is None
+
+
+def test_observer_checks_all_results_and_failed_batch_cannot_finish(settings, tmp_path):
+    failed_batch = LLMResponse(tool_calls=[
+        ToolCall(id="write", name="write_file", arguments={"path": "a.py", "content": "1"}),
+        ToolCall(
+            id="edit", name="edit_file",
+            arguments={"path": "missing.py", "find": "a", "replace": "b"},
+        ),
+    ])
+    llm = ScriptedClient(queue=[
+        plan_response("write a file"),
+        failed_batch,
+        observation(satisfied=True, verdict="finish"),
+        tool_response("write_file", path="ok.py", content="1"),
+        observation(satisfied=True, verdict="finish"),
+        LLMResponse(text="verified"),
+    ])
+    result = Agent(settings=settings, llm=llm).run(
+        "write files", workspace=tmp_path / "ws"
+    )
+    assert result.status is RunStatus.SUCCEEDED
+    assert result.iterations == 2
+    observer_calls = [c for c in llm.calls if "OBSERVER" in c["system"]]
+    first_evidence = observer_calls[0]["messages"][0].content
+    assert "write_file" in first_evidence
+    assert "edit_file" in first_evidence
+    actor_calls = [c for c in llm.calls if c["tools"]]
+    history = actor_calls[1]["messages"]
+    tool_ids = [m.tool_call_id for m in history if m.type == "tool"]
+    assert tool_ids == ["write", "edit"]
+    assert len(history) == 4
+
+
+def test_submission_is_observed_instead_of_bypassing_validation(settings, tmp_path):
+    llm = ScriptedClient(queue=[
+        plan_response("write the file", "verify it"),
+        tool_response("submit_result", summary="done", artifacts=[]),
+        observation(satisfied=False),
+        tool_response("write_file", path="ok.py", content="value = 1"),
+        observation(),
+        tool_response("run_python", code="from ok import value; assert value == 1"),
+        observation(satisfied=True, verdict="finish"),
+        LLMResponse(text="done and checked"),
+    ])
+    result = Agent(settings=settings, llm=llm).run(
+        "write and verify", workspace=tmp_path / "ws"
+    )
+    assert result.status is RunStatus.SUCCEEDED
+    assert result.iterations == 3
+    assert sum("OBSERVER" in c["system"] for c in llm.calls) == 3
+
+
+def test_submission_uses_prior_verified_evidence(settings, tmp_path):
+    llm = ScriptedClient(queue=[
+        plan_response("write the file", "verify it", "submit the verified result"),
+        tool_response("write_file", path="ok.py", content="value = 42\n"),
+        observation(),
+        tool_response("run_python", code="from ok import value; print(value)"),
+        observation(satisfied=True),
+        tool_response(
+            "submit_result",
+            summary="ok.py printed 42 with exit code 0",
+            artifacts=["ok.py"],
+        ),
+        # Observer 对当前 submit_result 过度谨慎时，代码级证据门仍应正确完成任务。
+        observation(satisfied=False),
+        LLMResponse(text="created ok.py and verified that it printed 42"),
+    ])
+    result = Agent(settings=settings, llm=llm).run(
+        "write and verify", workspace=tmp_path / "ws"
+    )
+
+    assert result.status is RunStatus.SUCCEEDED
+    assert result.iterations == 3
+    assert result.artifacts == ["ok.py"]
+
+
+def test_submission_step_requires_submit_result_tool(settings, tmp_path):
+    llm = ScriptedClient(queue=[
+        plan_response("verify it", "record it with submit_result"),
+        tool_response("run_python", code="from pathlib import Path; "
+                      "Path('printed.txt').write_text('42'); print(42)"),
+        observation(satisfied=True),
+        # 即使观察模型误判为满足，也不能用额外执行冒充 submit_result。
+        tool_response("run_python", code="print('still 42')"),
+        observation(satisfied=True, verdict="finish"),
+        tool_response(
+            "submit_result",
+            summary="printed 42 with exit code 0",
+            artifacts=[],
+        ),
+        observation(satisfied=False),
+        LLMResponse(text="verified and submitted"),
+    ])
+    result = Agent(settings=settings, llm=llm).run(
+        "verify and submit", workspace=tmp_path / "ws"
+    )
+
+    assert result.status is RunStatus.SUCCEEDED
+    assert result.iterations == 3
+
+
+def test_one_verified_tool_can_cover_the_adjacent_verification_step(settings, tmp_path):
+    plan = LLMResponse(text=json.dumps({
+        "assumptions": [],
+        "steps": [
+            {"description": "create and run it", "expected_tool": "run_python"},
+            {"description": "verify its output", "expected_tool": "run_python"},
+            {"description": "record it with submit_result", "expected_tool": "submit_result"},
+        ],
+    }))
+    llm = ScriptedClient(queue=[
+        plan,
+        tool_response("run_python", code="from pathlib import Path; "
+                      "Path('printed.txt').write_text('42'); print(42)"),
+        observation(satisfied=True),
+        tool_response(
+            "submit_result",
+            summary="printed 42 with exit code 0",
+            artifacts=[],
+        ),
+        observation(satisfied=False),
+        LLMResponse(text="verified and submitted"),
+    ])
+    result = Agent(settings=settings, llm=llm).run(
+        "run, verify, and submit", workspace=tmp_path / "ws"
+    )
+
+    assert result.status is RunStatus.SUCCEEDED
+    assert result.iterations == 2
+
+
+def test_unparseable_observer_cannot_satisfy_a_step(settings, tmp_path):
+    llm = ScriptedClient(queue=[
+        plan_response("write a file"),
+        tool_response("list_dir", path="."),
+        LLMResponse(text="it probably worked"),
+        tool_response("write_file", path="ok.py", content="1"),
+        observation(satisfied=True, verdict="finish"),
+        LLMResponse(text="verified"),
+    ])
+    result = Agent(settings=settings, llm=llm).run(
+        "write a file", workspace=tmp_path / "ws"
+    )
+    assert result.status is RunStatus.SUCCEEDED
+    assert result.iterations == 2
+
+
+def test_planning_cost_is_checked_before_starting_actor(settings, tmp_path):
+    settings.usd_budget = 0.01
+    plan = plan_response("write a file")
+    plan.usage = Usage(requests=1, usd=0.02)
+    llm = ScriptedClient(queue=[plan])
+    result = Agent(settings=settings, llm=llm).run(
+        "write a file", workspace=tmp_path / "ws"
+    )
+    assert result.status is RunStatus.ABORTED
+    assert result.iterations == 0
+    assert len(llm.calls) == 1

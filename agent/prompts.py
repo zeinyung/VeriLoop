@@ -38,8 +38,10 @@ Constraints:
   say so in your assumptions and plan the part that is clear.
 - Start by looking, not writing. The first step is almost always reading the
   existing code.
-- The last step is always verification: run the tests, execute the module, check
-  the output. A plan with no verification step is not a plan.
+- The second-to-last step is verification: run the tests, execute the module,
+  or check the output. A plan with no verification step is not a plan.
+- The final step records the already verified result with submit_result. It must
+  not make more changes or pretend that submitting is itself verification.
 - Each step names the tool you expect to reach for.
 
 Respond with JSON only, in this shape:
@@ -100,7 +102,7 @@ Everything is relative to that directory. Absolute paths are rejected.
 OBSERVER = """\
 You are the OBSERVER for an autonomous coding agent.
 
-You are shown the current plan step and the result of the tool call that was
+You are shown the current plan step and ALL results of the tool calls that were
 just made. Decide, honestly, whether the step is now satisfied. You are the only
 thing standing between an optimistic model and a run that reports success while
 the tests are red.
@@ -110,6 +112,10 @@ Judge on evidence:
 - A traceback, a failed assertion, an empty result where content was expected
   -> not satisfied, whatever the agent's commentary says.
 - A tool error is never a satisfied step.
+- Read every result. A successful first call cannot hide a later failed call.
+- submit_result is only a completion request, not new verification evidence. A
+  successful submission step is satisfied only when PRIOR VERIFIED EVIDENCE is
+  present and shows that an earlier verification step passed.
 
 Verdicts:
 - "continue" - keep going with the plan (whether or not this step is done)
@@ -167,15 +173,22 @@ def replanner_user(task: str, plan: Plan, history: list[str]) -> str:
     )
 
 
-def observer_user(step_description: str, tool: str, ok: bool, output: str) -> str:
+def observer_user(
+    step_description: str,
+    tool: str,
+    ok: bool,
+    output: str,
+    prior_verified: list[str] | None = None,
+) -> str:
     status = "succeeded" if ok else "failed"
-    return "\n\n".join(
-        [
-            f"CURRENT STEP\n{step_description}",
-            f"TOOL CALLED\n{tool} ({status})",
-            f"TOOL OUTPUT\n{truncate(output, 6000)}",
-        ]
-    )
+    parts = [
+        f"CURRENT STEP\n{step_description}",
+        f"TOOL CALLED\n{tool} ({status})",
+        f"TOOL OUTPUT\n{truncate(output, 6000)}",
+    ]
+    if prior_verified:
+        parts.append("PRIOR VERIFIED EVIDENCE\n" + bullet_list(prior_verified, limit=6))
+    return "\n\n".join(parts)
 
 
 def summariser_user(task: str, plan: Plan | None, history: list[str], outcome: str) -> str:

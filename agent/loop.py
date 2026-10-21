@@ -18,6 +18,7 @@ from agent.config import Settings, get_settings
 from agent.graph.builder import build_graph
 from agent.graph.nodes import Deps
 from agent.graph.state import AgentState, initial_state
+from agent.graph.verification import CheckSpec, build_required_checks
 from agent.llm.base import LLMClient, build_client
 from agent.memory.store import MemoryStore
 from agent.observability.events import EventBus, EventType
@@ -29,6 +30,8 @@ from agent.tools import registry as tool_registry
 from agent.tools.registry import ToolContext, ToolRegistry
 from agent.tools.sandbox import Workspace
 from agent.types import RunResult, RunStatus, Usage, new_id
+from agent.workspace.protected import ProtectedPaths
+from agent.workspace.watcher import WorkspaceWatcher
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +63,7 @@ class Agent:
         run_id: str | None = None,
         workspace: str | Path | None = None,
         bus: EventBus | None = None,
+        task_checks: list[CheckSpec] | None = None,
     ) -> RunResult:
         run_id = run_id or new_id("run")
         started = time.time()
@@ -68,6 +72,11 @@ class Agent:
             workspace or (self.settings.workspace_root / run_id),
             max_file_bytes=self.settings.max_file_bytes,
         )
+        ProtectedPaths(ws.root).assert_no_sensitive_files()
+        watcher = WorkspaceWatcher(
+            ws.root, record_path=self.settings.trace_dir / f"{run_id}.workspace.jsonl"
+        )
+        retriever = self.retriever.for_workspace(ws.root, watcher) if self.retriever else None
         if bus is None:
             bus = EventBus(run_id)
         bus.run_id = run_id
@@ -83,8 +92,10 @@ class Agent:
             settings=self.settings,
             run_id=run_id,
             memory=self.memory,
-            retriever=self.retriever,
+            retriever=retriever,
             events=bus,
+            scratch={"workspace_watcher": watcher},
+            on_files_changed=retriever.on_files_changed if retriever else None,
         )
         deps = Deps(
             settings=self.settings,
@@ -93,7 +104,7 @@ class Agent:
             ctx=ctx,
             bus=bus,
             memory=self.memory,
-            retriever=self.retriever,
+            retriever=retriever,
             tool_names=self._enabled_tools(),
         )
 
@@ -107,9 +118,10 @@ class Agent:
         log.info("run %s started in %s", run_id, ws.root)
 
         try:
-            final = build_graph(deps).invoke(
+            graph = build_graph(deps, required_checks=build_required_checks(ws.root, task_checks))
+            final = graph.invoke(
                 initial_state(run_id, task),
-                config={"recursion_limit": self.settings.max_iterations * 4 + 20},
+                config={"recursion_limit": self.settings.max_iterations * 6 + 20},
             )
             result = self._to_result(run_id, task, final, started)
         except Exception as exc:  # noqa: BLE001 - 单次运行失败不能拖垮服务器
@@ -152,6 +164,8 @@ class Agent:
             run_id=run_id,
             task=task,
             status=state.get("status", RunStatus.FAILED),
+            completion_status=(state["completion"].status
+                               if state.get("completion") else "unverified"),
             summary=state.get("summary", ""),
             iterations=state.get("iterations", 0),
             plan=state.get("plan"),

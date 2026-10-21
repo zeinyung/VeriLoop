@@ -1,33 +1,34 @@
-"""每百万 token 的美元价格，用于预算保护和成本面板。
-
-未知模型使用中档价格回退，而不是报告零成本；与近似值相比，运行过程静默报告
-$0.00 的误导更严重。
-"""
+"""每百万 token 的美元单价。使用官网峰时价格估算预算，支持配置覆盖。"""
 
 from __future__ import annotations
 
-# 每百万 token 的（输入、输出、缓存读取）价格
+import logging
+
+log = logging.getLogger(__name__)
+
+# 2026-10-18 峰时价格：未缓存输入、输出、缓存输入；实际费用以供应商账单为准。
 PRICES: dict[str, tuple[float, float, float]] = {
-    "claude-opus-5": (5.00, 25.00, 0.50),
-    "claude-sonnet-5": (3.00, 15.00, 0.30),
-    "claude-haiku-4-5": (1.00, 5.00, 0.10),
+    "deepseek-flash": (0.30, 1.20, 0.006),
+    "deepseek-v4-flash": (0.30, 1.20, 0.006),
+    "deepseek-v4-pro": (1.32, 3.96, 0.044),
 }
-
-_FALLBACK = PRICES["claude-sonnet-5"]
-
-
-def _rates(model: str) -> tuple[float, float, float]:
-    for prefix, rates in PRICES.items():
-        if model.startswith(prefix):
-            return rates
-    return _FALLBACK
 
 
 def estimate_cost(
-    model: str, input_tokens: int, output_tokens: int, cache_read_tokens: int = 0
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+    *,
+    rates: tuple[float, ...] | None = None,
 ) -> float:
-    inp, out, cached = _rates(model)
-    total = (
-        input_tokens * inp + output_tokens * out + cache_read_tokens * cached
-    ) / 1_000_000
-    return round(total, 6)
+    if rates is None:
+        rates = PRICES.get(model)
+        if rates is None:
+            log.warning("unknown model %s; estimating with DeepSeek Pro peak rates", model)
+            rates = PRICES["deepseek-v4-pro"]
+    inp, out, cached = rates
+    return round(
+        (input_tokens * inp + output_tokens * out + cache_read_tokens * cached) / 1_000_000,
+        6,
+    )

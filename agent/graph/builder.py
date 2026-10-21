@@ -1,100 +1,112 @@
-"""将各节点连接成图。
-
-    ground -> plan -> act -> observe -> act
-                       ^        |
-                       |        +--> replan --> act
-                       |        +--> halt ----> summarise -> END
-                       +-----------------------------------+
-
-从 `act` 和 `observe` 出发的每条边都经过路由器，只有路由器可以决定停止。
-预算限制也放在路由器而非节点内部，因此“本次运行为何结束”始终只有一个明确答案。
-"""
+"""构建规划、决策、ToolNode 执行、独立观察与重规划的状态图。"""
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
+from langchain_core.messages import AIMessage
 from langgraph.graph import END, StateGraph
 
 from agent.graph.nodes import Deps, Nodes
-from agent.graph.state import AgentState
-from agent.types import RunStatus, Usage, Verdict
+from agent.graph.nodes.actor import MAX_IDLE_TURNS
+from agent.graph.nodes.common import over_budget
+from agent.graph.state import AgentState, note
+from agent.graph.verification import CheckSpec, CompletionGate, build_required_checks
+from agent.types import RunStatus, Verdict
 
-log = logging.getLogger(__name__)
-
-
-def over_budget(state: AgentState, settings: Any) -> str | None:
-    """返回人类可读的原因；如果运行可以继续，则返回 None。"""
-    if state.get("iterations", 0) >= settings.max_iterations:
-        return f"hit the iteration ceiling ({settings.max_iterations})"
-    usage: Usage = state.get("usage", Usage())
-    if settings.usd_budget and usage.usd >= settings.usd_budget:
-        return f"hit the cost ceiling (${settings.usd_budget:.2f})"
-    return None
+__all__ = ["build_graph", "over_budget"]
 
 
-def build_graph(deps: Deps) -> Any:
+def build_graph(deps: Deps, *, required_checks: list[CheckSpec] | None = None) -> Any:
     nodes = Nodes(deps)
     settings = deps.settings
+    gate = CompletionGate(deps.ctx, required_checks if required_checks is not None
+                          else build_required_checks(deps.ctx.workspace.root))
+
+    def completion(state: AgentState) -> AgentState:
+        plan = state.get("plan")
+        return gate.evaluate(state, execute=bool(plan and plan.complete)
+                             and all(result.ok for result in state.get("last_results", [])))
+
+    def finalize(state: AgentState) -> AgentState:
+        return gate.evaluate(state, final=True)
 
     def halt(state: AgentState) -> AgentState:
         reason = over_budget(state, settings) or "the run was stopped"
-        log.warning("run %s halted: %s", state.get("run_id"), reason)
         return AgentState(
-            error=reason,
-            status=RunStatus.ABORTED,
-            history=[*state.get("history", []), f"halted: {reason}"],
+            error=reason, status=RunStatus.ABORTED, history=note(state, f"halted: {reason}")
         )
 
-    def route_after_act(state: AgentState) -> str:
-        if state.get("finished"):
-            return "summarise"
-        if over_budget(state, settings):
-            return "halt"
-        return "observe" if state.get("last_result") is not None else "act"
+    def before_act(state: AgentState) -> str:
+        return "halt" if over_budget(state, settings) else "act"
 
-    def route_after_observe(state: AgentState) -> str:
+    def route_after_act(state: AgentState) -> str:
+        message = state["messages"][-1]
+        # 即使模型请求后预算耗尽，也必须先为所有调用生成失败 ToolMessage。
+        if isinstance(message, AIMessage) and message.tool_calls:
+            return "tools"
+        if over_budget(state, settings):
+            return "halt"
+        return "finalize" if state.get("idle_turns", 0) >= MAX_IDLE_TURNS else "act"
+
+    def after_tools(state: AgentState) -> str:
+        if over_budget(state, settings, check_iterations=False):
+            return "halt"
+        return "observe"
+
+    def route_after_completion(state: AgentState) -> str:
         if state.get("finished"):
             return "summarise"
         if over_budget(state, settings):
             return "halt"
+        plan = state.get("plan")
+        if plan is not None and plan.complete and not any(
+            check.required for check in gate.required_checks
+        ):
+            return "finalize"
         observation = state.get("last_observation")
-        if observation is not None:
-            if observation.verdict is Verdict.GIVE_UP:
-                return "summarise"
-            if (
-                observation.verdict is Verdict.REPLAN
-                and state.get("replans", 0) < settings.max_replans
-            ):
-                return "replan"
+        if (
+            observation is not None
+            and observation.verdict is Verdict.REPLAN
+            and state.get("replans", 0) < settings.max_replans
+        ):
+            return "replan"
         return "act"
 
     graph = StateGraph(AgentState)
-    graph.add_node("ground", nodes.ground)
-    graph.add_node("plan", nodes.plan)
-    graph.add_node("replan", nodes.replan)
-    graph.add_node("act", nodes.act)
-    graph.add_node("observe", nodes.observe)
-    graph.add_node("summarise", nodes.summarise)
-    graph.add_node("halt", halt)
-
+    for name, node in (
+        ("ground", nodes.ground),
+        ("plan", nodes.plan),
+        ("replan", nodes.replan),
+        ("act", nodes.act),
+        ("tools", nodes.tools),
+        ("collect_results", nodes.collect_results),
+        ("observe", nodes.observe),
+        ("completion", completion),
+        ("finalize", finalize),
+        ("summarise", nodes.summarise),
+        ("halt", halt),
+    ):
+        graph.add_node(name, node)
     graph.set_entry_point("ground")
     graph.add_edge("ground", "plan")
-    graph.add_edge("plan", "act")
-    graph.add_edge("replan", "act")
-    graph.add_edge("halt", "summarise")
+    graph.add_conditional_edges("plan", before_act, {"act": "act", "halt": "halt"})
+    graph.add_conditional_edges("replan", before_act, {"act": "act", "halt": "halt"})
+    graph.add_edge("tools", "collect_results")
+    graph.add_conditional_edges(
+        "collect_results", after_tools, {"observe": "observe", "halt": "halt"}
+    )
+    graph.add_edge("observe", "completion")
+    graph.add_edge("halt", "finalize")
+    graph.add_edge("finalize", "summarise")
     graph.add_edge("summarise", END)
-
     graph.add_conditional_edges(
-        "act",
-        route_after_act,
-        {"observe": "observe", "act": "act", "summarise": "summarise", "halt": "halt"},
+        "act", route_after_act,
+        {"tools": "tools", "act": "act", "finalize": "finalize", "halt": "halt"},
     )
     graph.add_conditional_edges(
-        "observe",
-        route_after_observe,
-        {"act": "act", "replan": "replan", "summarise": "summarise", "halt": "halt"},
+        "completion", route_after_completion,
+        {"act": "act", "replan": "replan", "summarise": "summarise", "halt": "halt",
+         "finalize": "finalize"},
     )
-
     return graph.compile()

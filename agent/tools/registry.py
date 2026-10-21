@@ -23,6 +23,7 @@ if TYPE_CHECKING:  # pragma: no cover - 仅用于静态类型检查
     from agent.observability.events import EventBus
     from agent.rag.retriever import Retriever
     from agent.tools.sandbox import Workspace
+    from agent.workspace.watcher import WorkspaceChange
 
 A = TypeVar("A", bound=BaseModel)
 
@@ -38,6 +39,7 @@ class ToolContext:
     retriever: Retriever | None = None
     events: EventBus | None = None
     scratch: dict[str, Any] = field(default_factory=dict)
+    on_files_changed: Callable[[WorkspaceChange], None] | None = None
 
 
 @dataclass

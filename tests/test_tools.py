@@ -125,7 +125,8 @@ def test_shell_allowlist_blocks_unknown_executables(ctx):
 
 
 def test_shell_does_not_expand_metacharacters(ctx):
-    result = registry.invoke(call("run_command", command="echo hi && rm -rf /"), ctx)
+    command = 'python -c "import sys; print(sys.argv[1:])" hi && rm -rf /'
+    result = registry.invoke(call("run_command", command=command), ctx)
     assert result.ok
     assert "&&" in result.content  # 作为字面量参数原样传递
 
@@ -164,6 +165,15 @@ def test_submit_records_the_result(ctx):
     )
     assert result.ok
     assert ctx.scratch["submitted"]["artifacts"] == ["real.py"]
+
+
+def test_submit_result_is_idempotent(ctx):
+    first = registry.invoke(call("submit_result", summary="done", artifacts=[]), ctx)
+    second = registry.invoke(call("submit_result", summary="done again", artifacts=[]), ctx)
+
+    assert first.ok
+    assert second.ok is False
+    assert "already been submitted" in second.error
 
 
 def test_remember_rejects_thin_memories(ctx):

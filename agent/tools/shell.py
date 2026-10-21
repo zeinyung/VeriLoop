@@ -109,6 +109,7 @@ def _execute(argv: list[str], ctx: ToolContext, timeout: int, label: str) -> str
     env["PYTHONPATH"] = str(ctx.workspace.root)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("ANTHROPIC_API_KEY", None)
+    env.pop("DEEPSEEK_API_KEY", None)
     env.pop("VOYAGE_API_KEY", None)
 
     try:
@@ -126,7 +127,10 @@ def _execute(argv: list[str], ctx: ToolContext, timeout: int, label: str) -> str
     except subprocess.TimeoutExpired as exc:
         raise ToolError(f"`{label}` exceeded the {timeout}s timeout and was killed") from exc
 
-    return _format(label, proc.returncode, proc.stdout, proc.stderr)
+    output = _format(label, proc.returncode, proc.stdout, proc.stderr)
+    if proc.returncode != 0:
+        raise ToolError(output)
+    return output
 
 
 def _execute_result(argv: list[str], ctx: ToolContext, timeout: float) -> ExecutionResult:

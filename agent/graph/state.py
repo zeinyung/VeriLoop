@@ -7,15 +7,18 @@ LangGraph 将同一个字典交给每个节点，并合并各节点的返回值�
 
 from __future__ import annotations
 
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
+
+from langchain_core.messages import AnyMessage
+from langgraph.graph.message import add_messages
 
 from agent.graph.verification import (
     CheckSpec,
+    CompletionDecision,
     ProgressSignal,
     RecoveryDecision,
     VerificationResult,
 )
-from agent.llm.base import Message
 from agent.types import Observation, Plan, RunStatus, ToolResult, Usage
 
 
@@ -29,9 +32,11 @@ class AgentState(TypedDict, total=False):
     citations: list[str]
 
     plan: Plan
-    messages: list[Message]
+    messages: Annotated[list[AnyMessage], add_messages]
 
-    last_result: ToolResult | None
+    last_results: list[ToolResult]
+    completion: CompletionDecision | None
+    submission_accepted: bool
     last_observation: Observation | None
     history: list[str]
 
@@ -75,7 +80,9 @@ def initial_state(run_id: str, task: str) -> AgentState:
         memories="",
         citations=[],
         messages=[],
-        last_result=None,
+        last_results=[],
+        completion=None,
+        submission_accepted=False,
         last_observation=None,
         history=[],
         workspace_version=0,
@@ -117,6 +124,21 @@ def merge_usage(state: AgentState, usage: Usage) -> Usage:
     return state.get("usage", Usage()) + usage
 
 
+def step_requires_submission(description: str, expected_tool: str | None) -> bool:
+    """识别计划中必须实际调用 submit_result 的最终交付步骤。"""
+    return expected_tool == "submit_result" or "submit_result" in description.lower()
+
+
+def plan_requires_submission(plan: Plan | None) -> bool:
+    return bool(
+        plan
+        and any(
+            step_requires_submission(step.description, step.expected_tool)
+            for step in plan.steps
+        )
+    )
+
+
 def as_dict(state: AgentState) -> dict[str, Any]:
     plan = state.get("plan")
     return {
@@ -131,6 +153,8 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "artifacts": state.get("artifacts", []),
         "usage": state.get("usage", Usage()).model_dump(),
         "error": state.get("error"),
+        "completion": (state["completion"].model_dump(mode="json")
+                       if state.get("completion") else None),
         "workspace_version": state.get("workspace_version", 0),
         "workspace_digest": state.get("workspace_digest", ""),
         "evidence": [item.model_dump(mode="json") for item in state.get("evidence", [])],

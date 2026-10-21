@@ -1,7 +1,7 @@
 """检查声明、运行证据及完成结论的数据契约。
 
 检查执行入口只接受程序持有的 CheckSpec，并从实际进程与 JUnit 报告产生证据。
-证据新鲜度与完成规则由后续完成门验证。覆盖信息只作指标，不作为完成条件。
+完成门在每次判定前全量复核文件版本。覆盖信息只作指标，不作为完成条件。
 """
 
 from __future__ import annotations
@@ -10,25 +10,32 @@ import hashlib
 import json
 import logging
 import re
+import sys
 import tempfile
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 from enum import Enum
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, Field
 
-from agent.errors import ToolError
+from agent.errors import SandboxViolation, ToolError
 from agent.tools.registry import ToolContext
 from agent.tools.shell import _execute_result
-from agent.types import new_id
+from agent.types import RunStatus, new_id
+from agent.workspace.protected import ProtectedPaths
+
+if TYPE_CHECKING:
+    from agent.graph.state import AgentState
 
 log = logging.getLogger(__name__)
 
 
 class CheckSpec(BaseModel):
-    """由 harness 持有的检查声明；planner 来源只能补充检查。"""
+    """由 harness 持有的检查声明；planner 来源只作提示，不进入完成门。"""
 
     check_id: str = Field(min_length=1)
     name: str
@@ -161,7 +168,7 @@ def run_check(
         status = "passed"
     else:
         status = "invalid" if is_pytest else "failed"
-    return VerificationResult(
+    result = VerificationResult(
         id=new_id("evidence"),
         check_id=spec.check_id,
         kind=VerificationKind.TESTS if is_pytest else VerificationKind.COMMAND,
@@ -187,6 +194,8 @@ def run_check(
         sandbox=execution.backend,
         produced_at=time.time(),
     )
+    ctx.scratch.setdefault("check_outputs", {})[result.id] = execution
+    return result
 
 
 def _parse_pytest_report(report_text: str) -> tuple[set[str], set[str], set[str]]:
@@ -220,3 +229,233 @@ def _parse_pytest_report(report_text: str) -> tuple[set[str], set[str], set[str]
         {name for name, value in outcomes.items() if value == 2},
         {name for name, value in outcomes.items() if value == 1},
     )
+
+
+def build_required_checks(
+    root: Path,
+    task_checks: list[CheckSpec] | None = None,
+) -> list[CheckSpec]:
+    """从仓库 pytest 入口和调用方任务元数据生成集合；不读取模型计划。
+
+    仓库存在 tests/、根目录测试文件或 pyproject 的 pytest 配置时，使用固定 pytest
+    argv；任务检查是显式传入的可信输入，不能覆盖或放宽同 ID 的仓库检查。
+    """
+    pytest_config = False
+    project = root / "pyproject.toml"
+    if project.is_file():
+        with project.open("rb") as stream:
+            pytest_config = "pytest" in tomllib.load(stream).get("tool", {})
+    checks: dict[str, CheckSpec] = {}
+    if (root / "tests").is_dir() or any(root.glob("test_*.py")) or pytest_config:
+        checks["required_unit_tests"] = CheckSpec(
+            check_id="required_unit_tests",
+            name="Repository pytest",
+            tool="run_tests",
+            command_template=[sys.executable, "-m", "pytest", "-q"],
+            source="repo_config",
+        )
+    for check in task_checks or []:
+        if check.source == "planner":
+            continue
+        value = check.model_copy(deep=True, update={"source": "task_meta"})
+        if value.check_id in checks:
+            raise ToolError(
+                f"task checks cannot replace repository/duplicate check {value.check_id}"
+            )
+        checks[value.check_id] = value
+    return list(checks.values())
+
+
+class CompletionGate:
+    """持有独立可信集合；只有此模块能把运行置为完成及成功。
+
+    当前落实 G1/G2/G4/G5/G6/G7/G8。G6 读取现有 submit_result 的实际成功调用；
+    G9 只读测试快照和候选提交协议分别留给 P1-4/P1-5，不声称已具备这些能力。
+    """
+
+    def __init__(self, ctx: ToolContext, checks: list[CheckSpec]) -> None:
+        self.ctx = ctx
+        self._checks = tuple(
+            check.model_copy(deep=True)
+            for check in checks
+            if check.source in {"repo_config", "task_meta"}
+        )
+        if len({check.check_id for check in self._checks}) != len(self._checks):
+            raise ToolError("duplicate required check ID")
+        self.paths = ProtectedPaths(ctx.workspace.root)
+
+    @property
+    def required_checks(self) -> list[CheckSpec]:
+        return [check.model_copy(deep=True) for check in self._checks]
+
+    def _matches(self, check: CheckSpec, result: VerificationResult) -> bool:
+        """只允许模板原 argv 或 run_check 追加的固定 pytest 报告选项。"""
+        command = list(result.command)
+        report_options = [arg for arg in command if arg.startswith("--junitxml=")]
+        if result.kind is VerificationKind.TESTS and len(report_options) == 1:
+            report_option = report_options[0]
+            report = Path(report_option.split("=", 1)[1])
+            if not report.is_absolute() or report.is_relative_to(self.paths.root):
+                return False
+            extra = ["-p", "no:cacheprovider", report_option, "-o", "junit_family=xunit1"]
+            for position in range(len(command) - len(extra) + 1):
+                if command[position : position + len(extra)] == extra:
+                    command[position : position + len(extra)] = []
+                    break
+            else:
+                return False
+        return command == check.command_template
+
+    def _latest(self, state: AgentState, check: CheckSpec) -> VerificationResult | None:
+        return next(
+            (
+                item
+                for item in reversed(state.get("evidence", []))
+                if item.check_id == check.check_id
+            ),
+            None,
+        )
+
+    def _passed(self, state: AgentState, check: CheckSpec) -> bool:
+        item = self._latest(state, check)
+        return bool(
+            item
+            and not item.agent_initiated
+            and self._matches(check, item)
+            and item.status == "passed"
+            and item.exit_code == 0
+            and item.executed_count > 0
+            and item.workspace_version == state.get("workspace_version", 0)
+            and state.get("evidence_version", 0) == state.get("workspace_version", 0)
+        )
+
+    def decide(self, state: AgentState) -> CompletionDecision:
+        """忽略计划声明和 state 中被改写的检查集合，逐条判定当前证据。"""
+        required = [check for check in self._checks if check.required]
+        passed = [check for check in required if self._passed(state, check)]
+        missing = [check.check_id for check in required if check not in passed]
+        invalid = [
+            check.check_id
+            for check in required
+            if (item := self._latest(state, check)) is not None
+            and (item.status == "invalid" or item.agent_initiated or not self._matches(check, item))
+        ]
+        reasons: list[str] = []
+        plan = state.get("plan")
+        if (
+            plan is None
+            or not plan.steps
+            or not plan.complete
+            or state.get("error")
+            or any(not result.ok for result in state.get("last_results", []))
+        ):
+            reasons.append("G1: the plan is incomplete or the run was aborted")
+        if not required:
+            reasons.append("G2: no trusted required checks declared")
+        if missing:
+            reasons.append(
+                "G2/G4/G5: missing, failed, invalid or stale checks: " + ", ".join(missing)
+            )
+        needs_submission = bool(
+            plan
+            and any(
+                step.expected_tool == "submit_result" or "submit_result" in step.description.lower()
+                for step in plan.steps
+            )
+        )
+        submitted = bool(self.ctx.scratch.get("submitted"))
+        if needs_submission and not submitted:
+            reasons.append("G6: the plan requires an actual successful submit_result call")
+        for artifact in state.get("artifacts", []):
+            try:
+                path = self.paths.require_protected(artifact)
+                if not path.is_file():
+                    raise ToolError(f"artifact is not a regular file: {artifact}")
+            except (SandboxViolation, ToolError, OSError) as exc:
+                reasons.append(f"G8: {exc}")
+        allowed, partial = not reasons, bool(passed and missing)
+        return CompletionDecision(
+            allowed=allowed,
+            status="verified" if allowed else "executed_only" if partial else "unverified",
+            reasons=reasons,
+            evidence_ids=[self._latest(state, check).id for check in passed],
+            missing_checks=missing,
+            invalid_checks=invalid,
+        )
+
+    def evaluate(
+        self, state: AgentState, *, execute: bool = False, final: bool = False
+    ) -> AgentState:
+        """在全量复核后运行检查并更新门控状态；不给模型完成权。"""
+        from agent.graph.state import AgentState
+
+        watcher = self.ctx.scratch["workspace_watcher"]
+
+        def refresh() -> AgentState:
+            change = watcher.scan(full=True)
+            if self.ctx.on_files_changed is not None:
+                self.ctx.on_files_changed(change)
+            return AgentState(
+                workspace_version=change.workspace_version,
+                workspace_digest=change.snapshot.workspace_digest,
+            )
+
+        current = AgentState(**{**state, **refresh()})
+        current["evidence"] = list(state.get("evidence", []))
+        current["required_checks"] = self.required_checks
+        feedback: list[str] = []
+        if execute:
+            for check in self._checks:
+                if not check.required or self._passed(current, check):
+                    continue
+                try:
+                    item = run_check(
+                        check,
+                        self.ctx,
+                        workspace_version=current["workspace_version"],
+                        files_digest=current["workspace_digest"],
+                    )
+                except ToolError as exc:
+                    feedback.append(f"{check.check_id}: invalid execution: {exc}")
+                    log.warning("required check %s could not run: %s", check.check_id, exc)
+                else:
+                    current["evidence"].append(item)
+                    current["evidence_version"] = item.workspace_version
+                    output = self.ctx.scratch["check_outputs"][item.id]
+                    feedback.append(
+                        f"{check.check_id}: {item.status}, exit {item.exit_code}\n"
+                        + (output.stdout + "\n" + output.stderr)[-3000:]
+                    )
+                current.update(refresh())
+        decision = self.decide(current)
+        updates = AgentState(
+            workspace_version=current["workspace_version"],
+            workspace_digest=current["workspace_digest"],
+            required_checks=self.required_checks,
+            evidence=current["evidence"],
+            evidence_version=current.get("evidence_version", 0),
+            completion=decision,
+            last_results=[],
+            finished=False,
+            submission_accepted=False,
+        )
+        if feedback:
+            updates["messages"] = [
+                HumanMessage(content="Required checks (harness):\n" + "\n".join(feedback))
+            ]
+        if decision.allowed:
+            updates.update(finished=True, status=RunStatus.SUCCEEDED)
+            updates["submission_accepted"] = any(
+                result.tool == "submit_result" and result.ok
+                for result in state.get("last_results", [])
+            ) or state.get("submission_accepted", False)
+        elif final:
+            updates["status"] = (
+                RunStatus.ABORTED if state.get("status") is RunStatus.ABORTED else RunStatus.FAILED
+            )
+            updates["error"] = state.get("error") or (
+                f"{decision.status}: missing_checks={json.dumps(decision.missing_checks)}; "
+                f"invalid_checks={json.dumps(decision.invalid_checks)}; "
+                f"reasons={'; '.join(decision.reasons)}"
+            )
+        return updates
