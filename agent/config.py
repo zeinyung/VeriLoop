@@ -28,22 +28,34 @@ class Settings(BaseSettings):
     llm_max_retries: int = 4
 
     # --- 向量嵌入 ----------------------------------------------------------
-    embedding_provider: Literal["voyage", "hashing"] = "hashing"
-    embedding_model: str = "voyage-3"
+    embedding_provider: Literal["voyage", "hashing", "tei"] = "tei"
+    embedding_base_url: str = "http://localhost:8081/v1"
+    embedding_model: str = "bge-large-zh-v1.5"
     embedding_dim: int = 1024
     voyage_api_key: str = Field(default="", alias="VOYAGE_API_KEY")
 
     # --- 存储 --------------------------------------------------------------
     database_url: str = "postgresql://aca:aca@localhost:5433/aca"
+    memory_backend: Literal["mem0", "pg"] = "mem0"
+    mem0_database_url: str = "postgresql://aca:aca@localhost:5433/aca_mem0"
+    mem0_collection: str = "memories"
 
     # --- 预算 --------------------------------------------------------------
     max_iterations: int = 24
     max_replans: int = 3
     step_timeout: int = 120
+    task_timeout: int = 900
+    max_judgements: int = 6
+    no_progress_rounds: int = 4
+    oscillation_rounds: int = 3
     usd_budget: float = 1.50
 
     # --- 沙箱 --------------------------------------------------------------
     workspace_root: Path = Path("./workspaces")
+    sandbox: Literal["docker", "local"] = "docker"
+    sandbox_image: str = "aca-sandbox:latest"
+    allowed_workspace_roots: list[Path] = Field(default_factory=lambda: [Path("./workspaces")])
+    api_token: str = ""
     shell_timeout: int = 60
     max_file_bytes: int = 512_000
 
