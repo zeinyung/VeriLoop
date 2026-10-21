@@ -82,22 +82,24 @@ class Indexer:
     ) -> IndexReport:
         report = IndexReport()
         digest = checksum(text)
-        doc_id, changed = self.store.upsert_document(
-            source=source, title=title or source, kind=kind, digest=digest, metadata=metadata
-        )
-        if not changed:
-            report.skipped += 1
-            return report
+        with self.store.transaction() as writer:
+            doc_id, changed = writer.upsert_document(
+                source=source, title=title or source, kind=kind, digest=digest, metadata=metadata
+            )
+            if not changed:
+                report.skipped += 1
+                return report
 
-        chunks = chunk_text(
-            text, target_tokens=self.chunk_tokens, overlap_tokens=self.chunk_overlap
-        )
-        if not chunks:
-            report.skipped += 1
-            return report
+            chunks = chunk_text(
+                text, target_tokens=self.chunk_tokens, overlap_tokens=self.chunk_overlap
+            )
+            if not chunks:
+                writer.replace_chunks(doc_id, source, [], [])
+                report.skipped += 1
+                return report
 
-        vectors = self.embedder.embed([c.text for c in chunks])
-        written = self.store.replace_chunks(doc_id, source, chunks, vectors)
+            vectors = self.embedder.embed([c.text for c in chunks])
+            written = writer.replace_chunks(doc_id, source, chunks, vectors)
         report.indexed += 1
         report.chunks += written
         report.sources.append(source)

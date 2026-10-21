@@ -11,6 +11,8 @@ import hashlib
 import json
 import logging
 import uuid
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from typing import Any, Protocol, runtime_checkable
 
 from agent.memory import db
@@ -26,12 +28,19 @@ def checksum(text: str) -> str:
 
 
 @runtime_checkable
-class ChunkStore(Protocol):
+class ChunkWriter(Protocol):
+    """只在一次事务上下文中使用的索引写入接口。"""
+
     def upsert_document(self, source: str, title: str, kind: str, digest: str,
                         metadata: dict[str, Any] | None = None) -> tuple[str, bool]: ...
 
     def replace_chunks(self, document_id: str, source: str,
                        chunks: list[Chunk], vectors: list[list[float]]) -> int: ...
+
+
+@runtime_checkable
+class ChunkStore(Protocol):
+    def transaction(self) -> AbstractContextManager[ChunkWriter]: ...
 
     def vector_search(self, vector: list[float], k: int) -> list[RetrievedChunk]: ...
 
@@ -51,33 +60,13 @@ class InMemoryChunkStore:
         self._docs: dict[str, dict[str, Any]] = {}
         self._chunks: dict[str, dict[str, Any]] = {}
 
-    def upsert_document(self, source: str, title: str, kind: str, digest: str,
-                        metadata: dict[str, Any] | None = None) -> tuple[str, bool]:
-        for doc_id, doc in self._docs.items():
-            if doc["source"] == source:
-                if doc["checksum"] == digest:
-                    return doc_id, False
-                doc.update(title=title, kind=kind, checksum=digest, metadata=metadata or {})
-                return doc_id, True
-        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
-        self._docs[doc_id] = {
-            "id": doc_id, "source": source, "title": title, "kind": kind,
-            "checksum": digest, "metadata": metadata or {},
-        }
-        return doc_id, True
-
-    def replace_chunks(self, document_id: str, source: str,
-                       chunks: list[Chunk], vectors: list[list[float]]) -> int:
-        for cid in [c for c, v in self._chunks.items() if v["document_id"] == document_id]:
-            self._chunks.pop(cid)
-        for chunk, vector in zip(chunks, vectors, strict=True):
-            cid = f"chk_{uuid.uuid4().hex[:12]}"
-            self._chunks[cid] = {
-                "id": cid, "document_id": document_id, "source": source,
-                "text": chunk.text, "ordinal": chunk.ordinal, "embedding": vector,
-                "metadata": {"lines": chunk.lines, **chunk.metadata},
-            }
-        return len(chunks)
+    @contextmanager
+    def transaction(self) -> Iterator[ChunkWriter]:
+        """先写副本，成功退出后才发布，避免失败写入污染原索引。"""
+        docs = {doc_id: doc.copy() for doc_id, doc in self._docs.items()}
+        chunks = self._chunks.copy()
+        yield _InMemoryChunkWriter(docs, chunks)
+        self._docs, self._chunks = docs, chunks
 
     def vector_search(self, vector: list[float], k: int) -> list[RetrievedChunk]:
         scored = [
@@ -123,53 +112,53 @@ class InMemoryChunkStore:
         return True
 
 
+class _InMemoryChunkWriter:
+    def __init__(
+        self, docs: dict[str, dict[str, Any]], chunks: dict[str, dict[str, Any]]
+    ) -> None:
+        self._docs = docs
+        self._chunks = chunks
+
+    def upsert_document(self, source: str, title: str, kind: str, digest: str,
+                        metadata: dict[str, Any] | None = None) -> tuple[str, bool]:
+        for doc_id, doc in self._docs.items():
+            if doc["source"] == source:
+                if doc["checksum"] == digest:
+                    return doc_id, False
+                doc.update(title=title, kind=kind, checksum=digest, metadata=metadata or {})
+                return doc_id, True
+        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+        self._docs[doc_id] = {
+            "id": doc_id, "source": source, "title": title, "kind": kind,
+            "checksum": digest, "metadata": metadata or {},
+        }
+        return doc_id, True
+
+    def replace_chunks(self, document_id: str, source: str,
+                       chunks: list[Chunk], vectors: list[list[float]]) -> int:
+        for cid in [c for c, v in self._chunks.items() if v["document_id"] == document_id]:
+            self._chunks.pop(cid)
+        for chunk, vector in zip(chunks, vectors, strict=True):
+            cid = f"chk_{uuid.uuid4().hex[:12]}"
+            self._chunks[cid] = {
+                "id": cid, "document_id": document_id, "source": source,
+                "text": chunk.text, "ordinal": chunk.ordinal, "embedding": vector,
+                "metadata": {"lines": chunk.lines, **chunk.metadata},
+            }
+        return len(chunks)
+
+
 class PgChunkStore:
     backend = "pgvector"
 
     def __init__(self, url: str) -> None:
         self.url = url
 
-    def upsert_document(self, source: str, title: str, kind: str, digest: str,
-                        metadata: dict[str, Any] | None = None) -> tuple[str, bool]:
-        with db.connect(self.url) as conn:
-            row = conn.execute(
-                "SELECT id, checksum FROM documents WHERE source = %s", (source,)
-            ).fetchone()
-            if row and row[1] == digest:
-                return row[0], False
-            if row:
-                conn.execute(
-                    "UPDATE documents SET title=%s, kind=%s, checksum=%s, metadata=%s::jsonb, "
-                    "indexed_at=now() WHERE id=%s",
-                    (title, kind, digest, json.dumps(metadata or {}), row[0]),
-                )
-                return row[0], True
-            doc_id = f"doc_{uuid.uuid4().hex[:12]}"
-            conn.execute(
-                "INSERT INTO documents (id, source, title, kind, checksum, metadata) "
-                "VALUES (%s, %s, %s, %s, %s, %s::jsonb)",
-                (doc_id, source, title, kind, digest, json.dumps(metadata or {})),
-            )
-            return doc_id, True
-
-    def replace_chunks(self, document_id: str, source: str,
-                       chunks: list[Chunk], vectors: list[list[float]]) -> int:
-        with db.connect(self.url) as conn:
-            conn.execute("DELETE FROM chunks WHERE document_id = %s", (document_id,))
-            for chunk, vector in zip(chunks, vectors, strict=True):
-                conn.execute(
-                    "INSERT INTO chunks (id, document_id, ordinal, text, embedding, metadata) "
-                    "VALUES (%s, %s, %s, %s, %s::vector, %s::jsonb)",
-                    (
-                        f"chk_{uuid.uuid4().hex[:12]}",
-                        document_id,
-                        chunk.ordinal,
-                        chunk.text,
-                        db.vector_literal(vector),
-                        json.dumps({"lines": chunk.lines, "source": source, **chunk.metadata}),
-                    ),
-                )
-        return len(chunks)
+    @contextmanager
+    def transaction(self) -> Iterator[ChunkWriter]:
+        """整个索引更新复用同一个数据库连接和显式事务。"""
+        with db.transaction(self.url) as conn:
+            yield _PgChunkWriter(conn)
 
     def vector_search(self, vector: list[float], k: int) -> list[RetrievedChunk]:
         literal = db.vector_literal(vector)
@@ -230,6 +219,51 @@ class PgChunkStore:
         with db.connect(self.url) as conn:
             result = conn.execute("DELETE FROM documents WHERE source = %s", (source,))
         return bool(getattr(result, "rowcount", 0))
+
+
+class _PgChunkWriter:
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def upsert_document(self, source: str, title: str, kind: str, digest: str,
+                        metadata: dict[str, Any] | None = None) -> tuple[str, bool]:
+        row = self._conn.execute(
+            "SELECT id, checksum FROM documents WHERE source = %s FOR UPDATE", (source,)
+        ).fetchone()
+        if row and row[1] == digest:
+            return row[0], False
+        if row:
+            self._conn.execute(
+                "UPDATE documents SET title=%s, kind=%s, checksum=%s, metadata=%s::jsonb, "
+                "indexed_at=now() WHERE id=%s",
+                (title, kind, digest, json.dumps(metadata or {}), row[0]),
+            )
+            return row[0], True
+        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+        self._conn.execute(
+            "INSERT INTO documents (id, source, title, kind, checksum, metadata) "
+            "VALUES (%s, %s, %s, %s, %s, %s::jsonb)",
+            (doc_id, source, title, kind, digest, json.dumps(metadata or {})),
+        )
+        return doc_id, True
+
+    def replace_chunks(self, document_id: str, source: str,
+                       chunks: list[Chunk], vectors: list[list[float]]) -> int:
+        self._conn.execute("DELETE FROM chunks WHERE document_id = %s", (document_id,))
+        for chunk, vector in zip(chunks, vectors, strict=True):
+            self._conn.execute(
+                "INSERT INTO chunks (id, document_id, ordinal, text, embedding, metadata) "
+                "VALUES (%s, %s, %s, %s, %s::vector, %s::jsonb)",
+                (
+                    f"chk_{uuid.uuid4().hex[:12]}",
+                    document_id,
+                    chunk.ordinal,
+                    chunk.text,
+                    db.vector_literal(vector),
+                    json.dumps({"lines": chunk.lines, "source": source, **chunk.metadata}),
+                ),
+            )
+        return len(chunks)
 
 
 def _to_chunk(row: dict[str, Any], score: float) -> RetrievedChunk:

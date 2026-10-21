@@ -40,6 +40,13 @@ def connect(url: str) -> Iterator[Any]:
         conn.close()
 
 
+@contextmanager
+def transaction(url: str) -> Iterator[Any]:
+    """在同一连接中显式提交或回滚一组写入，并在退出时关闭连接。"""
+    with connect(url) as conn, conn.transaction():
+        yield conn
+
+
 def is_available(url: str) -> bool:
     try:
         with connect(url) as conn:
