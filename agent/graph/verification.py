@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import sys
 import tempfile
 import time
@@ -23,6 +22,8 @@ from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, Field
 
 from agent.errors import SandboxViolation, ToolError
+from agent.graph.protected_tests import ProtectedTests, discover_test_inputs, is_pytest_command
+from agent.observability.events import EventType
 from agent.tools.registry import ToolContext
 from agent.tools.shell import _execute_result
 from agent.types import RunStatus, new_id
@@ -79,6 +80,9 @@ class VerificationResult(BaseModel):
     workspace_version: int = Field(default=0, ge=0)
     duration_ms: int = Field(default=0, ge=0)
     sandbox: str = "local"
+    isolation: Literal["readonly", "degraded", "not_applicable"] = "not_applicable"
+    protection_issues: list[str] = Field(default_factory=list)
+    protection_notes: list[str] = Field(default_factory=list)
     produced_at: float = Field(ge=0, allow_inf_nan=False)
 
 
@@ -119,6 +123,42 @@ def run_check(
     *,
     workspace_version: int,
     files_digest: str,
+    protected_tests: ProtectedTests | None = None,
+) -> VerificationResult:
+    """执行可信模板，并记录 G9 隔离事实；启动基线只能由调用方提前冻结。"""
+    if protected_tests is not None and protected_tests.applicable:
+        with protected_tests.execution(spec.command_template, ctx) as protected:
+            actual = spec.model_copy(update={"command_template": protected.command})
+            result = _run_check(actual, ctx, workspace_version=workspace_version,
+                                files_digest=files_digest)
+        result.isolation = protected.isolation
+        result.protection_issues = protected.issues
+        result.protection_notes = protected.notes
+        if protected.issues:
+            result.status = "invalid"
+            result.failure_signature = "G9: " + "; ".join(protected.issues)
+    else:
+        result = _run_check(spec, ctx, workspace_version=workspace_version,
+                            files_digest=files_digest)
+    if ctx.events is not None:
+        # 原有 Windows trace 调用方可能按系统编码读取；诊断标签用 ASCII，
+        # 证据及验收报告仍保留中文原文，不改事件总线/TraceWriter 的编码契约。
+        trace_notes = {
+            "degraded 无法阻止运行中删除后恢复":
+                "degraded cannot prevent delete-and-restore during execution",
+            "验收标准被改动": "acceptance criteria modified",
+        }
+        ctx.events.emit(
+            EventType.OBSERVATION, source="harness", check_id=spec.check_id,
+            evidence_id=result.id, status=result.status, isolation=result.isolation,
+            protection_issues=result.protection_issues,
+            protection_notes=[trace_notes.get(note, note) for note in result.protection_notes],
+        )
+    return result
+
+
+def _run_check(
+    spec: CheckSpec, ctx: ToolContext, *, workspace_version: int, files_digest: str,
 ) -> VerificationResult:
     """执行程序提供的检查模板；不注册为 Agent 工具，也不接收自拼命令结果。
 
@@ -126,11 +166,7 @@ def run_check(
     创建并读取后清理；其它命令只按实际进程退出码记录 command 类检查。
     """
     command = list(spec.command_template)
-    executable = Path(command[0]).name.lower()
-    is_pytest = executable in {"pytest", "pytest.exe"} or (
-        re.fullmatch(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", executable) is not None
-        and command[1:3] == ["-m", "pytest"]
-    )
+    is_pytest = is_pytest_command(command)
     report_text = ""
     passed: set[str] = set()
     failed: set[str] = set()
@@ -253,6 +289,7 @@ def build_required_checks(
             tool="run_tests",
             command_template=[sys.executable, "-m", "pytest", "-q"],
             source="repo_config",
+            protected_inputs=discover_test_inputs(root),
         )
     for check in task_checks or []:
         if check.source == "planner":
@@ -269,11 +306,14 @@ def build_required_checks(
 class CompletionGate:
     """持有独立可信集合；只有此模块能把运行置为完成及成功。
 
-    当前落实 G1/G2/G4/G5/G6/G7/G8。G6 读取现有 submit_result 的实际成功调用；
-    G9 只读测试快照和候选提交协议分别留给 P1-4/P1-5，不声称已具备这些能力。
+    G9 在构造时冻结测试输入，执行前后复核，不能建立只读时使用 degraded 摘要核对。
+    G6 读取现有 submit_result 的实际成功调用；候选提交协议仍留给 P1-5。
     """
 
-    def __init__(self, ctx: ToolContext, checks: list[CheckSpec]) -> None:
+    def __init__(
+        self, ctx: ToolContext, checks: list[CheckSpec], *,
+        task_meta: dict[str, object] | None = None,
+    ) -> None:
         self.ctx = ctx
         self._checks = tuple(
             check.model_copy(deep=True)
@@ -283,6 +323,27 @@ class CompletionGate:
         if len({check.check_id for check in self._checks}) != len(self._checks):
             raise ToolError("duplicate required check ID")
         self.paths = ProtectedPaths(ctx.workspace.root)
+        # graph 在 invoke 前构造，早于任何模型/工具；无需在 loop 增加第二个快照时点。
+        metadata = dict(task_meta or {})
+        baseline = metadata.get("baseline_dir")
+        if baseline is not None and not isinstance(baseline, (str, Path)):
+            raise ToolError("task baseline_dir must be a path")
+        allow_edits = metadata.get("allow_test_edits", False)
+        if not isinstance(allow_edits, bool):
+            raise ToolError("task allow_test_edits must be boolean")
+        self._protected = {
+            check.check_id: ProtectedTests(
+                ctx.workspace.root,
+                check.protected_inputs or (
+                    discover_test_inputs(ctx.workspace.root)
+                    if is_pytest_command(check.command_template) else []
+                ),
+                baseline_dir=Path(baseline) if baseline is not None else None,
+                allow_test_edits=allow_edits,
+            )
+            for check in self._checks
+        }
+        self._issued_commands: dict[str, tuple[str, tuple[str, ...]]] = {}
 
     @property
     def required_checks(self) -> list[CheckSpec]:
@@ -290,6 +351,8 @@ class CompletionGate:
 
     def _matches(self, check: CheckSpec, result: VerificationResult) -> bool:
         """只允许模板原 argv 或 run_check 追加的固定 pytest 报告选项。"""
+        if result.id in self._issued_commands:
+            return (check.check_id, tuple(result.command)) == self._issued_commands[result.id]
         command = list(result.command)
         report_options = [arg for arg in command if arg.startswith("--junitxml=")]
         if result.kind is VerificationKind.TESTS and len(report_options) == 1:
@@ -322,12 +385,24 @@ class CompletionGate:
             item
             and not item.agent_initiated
             and self._matches(check, item)
+            and not self._g9_issues(check, item)
             and item.status == "passed"
             and item.exit_code == 0
             and item.executed_count > 0
             and item.workspace_version == state.get("workspace_version", 0)
             and state.get("evidence_version", 0) == state.get("workspace_version", 0)
         )
+
+    def _g9_issues(
+        self, check: CheckSpec, item: VerificationResult | None,
+    ) -> list[str]:
+        protected = self._protected[check.check_id]
+        issues = protected.issues(strict=item is not None and item.isolation == "degraded")
+        if protected.applicable and item is not None:
+            issues.extend(item.protection_issues)
+            if item.isolation == "not_applicable" or item.id not in self._issued_commands:
+                issues.append("protected tests need harness isolation evidence")
+        return list(dict.fromkeys(issues))
 
     def decide(self, state: AgentState) -> CompletionDecision:
         """忽略计划声明和 state 中被改写的检查集合，逐条判定当前证据。"""
@@ -337,8 +412,11 @@ class CompletionGate:
         invalid = [
             check.check_id
             for check in required
-            if (item := self._latest(state, check)) is not None
-            and (item.status == "invalid" or item.agent_initiated or not self._matches(check, item))
+            if self._g9_issues(check, self._latest(state, check)) or (
+                (item := self._latest(state, check)) is not None
+                and (item.status == "invalid" or item.agent_initiated
+                     or not self._matches(check, item))
+            )
         ]
         reasons: list[str] = []
         plan = state.get("plan")
@@ -356,6 +434,10 @@ class CompletionGate:
             reasons.append(
                 "G2/G4/G5: missing, failed, invalid or stale checks: " + ", ".join(missing)
             )
+        for check in required:
+            issues = self._g9_issues(check, self._latest(state, check))
+            if issues:
+                reasons.append(f"G9: {check.check_id}: " + "; ".join(issues))
         needs_submission = bool(
             plan
             and any(
@@ -414,11 +496,13 @@ class CompletionGate:
                         self.ctx,
                         workspace_version=current["workspace_version"],
                         files_digest=current["workspace_digest"],
+                        protected_tests=self._protected[check.check_id],
                     )
                 except ToolError as exc:
                     feedback.append(f"{check.check_id}: invalid execution: {exc}")
                     log.warning("required check %s could not run: %s", check.check_id, exc)
                 else:
+                    self._issued_commands[item.id] = (check.check_id, tuple(item.command))
                     current["evidence"].append(item)
                     current["evidence_version"] = item.workspace_version
                     output = self.ctx.scratch["check_outputs"][item.id]
