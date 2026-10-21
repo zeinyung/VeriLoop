@@ -91,22 +91,13 @@ class SubmitArgs(BaseModel):
 
 @registry.register(SubmitArgs)
 def submit_result(ctx: ToolContext, args: SubmitArgs) -> str:
-    """声明任务已经完成。
+    """登记待验收的交付候选；完成与接受由程序验证门决定。
 
     只有验证步骤真正通过后才能调用。需要说明运行了什么以及输出了什么；
     “应该可以工作”不属于结果。
     """
-    if ctx.scratch.get("submitted") is not None:
-        raise ToolError("result has already been submitted; do not submit it again")
-    missing = [p for p in args.artifacts if not ctx.workspace.exists(p)]
-    if missing:
-        raise ToolError(
-            f"these artifacts do not exist in the workspace: {', '.join(missing)}. "
-            "Fix the paths or create the files before submitting."
-        )
-    ctx.scratch["submitted"] = {
-        "summary": args.summary,
-        "artifacts": args.artifacts,
-        "confidence": args.confidence,
-    }
-    return "result recorded"
+    from agent.graph.verification import record_submission_candidate
+
+    return record_submission_candidate(
+        ctx, summary=args.summary, artifacts=args.artifacts, confidence=args.confidence,
+    )

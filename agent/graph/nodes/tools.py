@@ -11,6 +11,7 @@ from langgraph.runtime import Runtime
 
 from agent.graph.nodes.common import Deps, over_budget
 from agent.graph.state import AgentState, note
+from agent.graph.verification import collect_submission_candidate, workspace_locked_tools
 from agent.observability.events import EventType
 from agent.types import ToolResult
 from agent.utils import fingerprint, truncate
@@ -23,7 +24,7 @@ class ToolExecutionNode:
 
     def __init__(self, deps: Deps) -> None:
         self.d = deps
-        self.node = ToolNode(deps.tools, handle_tool_errors=True)
+        self.node = ToolNode(workspace_locked_tools(deps.tools, deps.ctx), handle_tool_errors=True)
 
     def __call__(
         self, state: AgentState, runtime: Runtime | None = None
@@ -48,7 +49,7 @@ class ToolExecutionNode:
             )
             if reason:
                 result = self._refused(call, reason)
-            elif seen[key] > MAX_REPEATED_CALL:
+            elif seen[key] > MAX_REPEATED_CALL and call["name"] != "submit_result":
                 error = (
                     f"You have already made this identical call to {call['name']} "
                     f"{seen[key] - 1} times. Change the approach or explain what is blocking you."
@@ -114,9 +115,9 @@ class ToolExecutionNode:
 
     def collect_results(self, state: AgentState) -> AgentState:
         results = state.get("last_results", [])
-        submitted = self.d.ctx.scratch.get("submitted")
+        candidate = collect_submission_candidate(self.d.ctx, state)
         return AgentState(
-            artifacts=list(submitted["artifacts"]) if submitted else state.get("artifacts", []),
+            **candidate,
             history=note(
                 state,
                 "; ".join(

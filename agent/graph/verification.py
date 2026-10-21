@@ -6,19 +6,25 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
+import os
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_core.messages import HumanMessage
+from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
 from agent.errors import SandboxViolation, ToolError
@@ -26,13 +32,137 @@ from agent.graph.protected_tests import ProtectedTests, discover_test_inputs, is
 from agent.observability.events import EventType
 from agent.tools.registry import ToolContext
 from agent.tools.shell import _execute_result
-from agent.types import RunStatus, new_id
+from agent.types import RunStatus, StepStatus, new_id
 from agent.workspace.protected import ProtectedPaths
+from agent.workspace.watcher import WorkspaceChange, WorkspaceWatcher
 
 if TYPE_CHECKING:
     from agent.graph.state import AgentState
 
 log = logging.getLogger(__name__)
+
+
+@contextmanager
+def exclusive_workspace(ctx: ToolContext) -> Iterator[None]:
+    """同一工作区的执行与验收共用操作系统排他锁；运行内允许同线程嵌套。"""
+    root = os.path.normcase(str(ctx.workspace.root.resolve()))
+    owner = (os.getpid(), threading.get_ident(), root)
+    existing = ctx.scratch.get("workspace_lease")
+    if isinstance(existing, tuple) and existing[:3] == owner:
+        yield
+        return
+    directory = Path(tempfile.gettempdir()).resolve() / "aca-workspace-locks"
+    if directory.is_relative_to(ctx.workspace.root):
+        raise ToolError("workspace locks must be stored outside the workspace")
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / (hashlib.sha256(root.encode()).hexdigest() + ".lock")
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    acquired = False
+    try:
+        if os.fstat(descriptor).st_size == 0:
+            os.write(descriptor, b"\0")
+        deadline = time.monotonic() + max(0, ctx.settings.step_timeout)
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise ToolError(f"cannot lock workspace: {exc}") from exc
+                if time.monotonic() >= deadline:
+                    raise ToolError("timed out waiting for workspace verification lock") from exc
+                time.sleep(0.01)
+        ctx.scratch["workspace_lease"] = (*owner, descriptor)
+        yield
+    finally:
+        if ctx.scratch.get("workspace_lease") == (*owner, descriptor):
+            ctx.scratch.pop("workspace_lease", None)
+        if acquired:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+def scan_submission_workspace(ctx: ToolContext) -> WorkspaceChange:
+    """提交和验收均全量扫描，不使用 index 或 mtime 代替交付内容。"""
+    watcher = ctx.scratch.get("workspace_watcher")
+    if watcher is None:
+        watcher = WorkspaceWatcher(
+            ctx.workspace.root,
+            record_path=ctx.settings.trace_dir / f"{ctx.run_id}.submission.workspace.jsonl",
+        )
+        ctx.scratch["workspace_watcher"] = watcher
+    change = watcher.scan(full=True)
+    if ctx.on_files_changed is not None:
+        ctx.on_files_changed(change)
+    return change
+
+
+def workspace_locked_tools(tools: list[BaseTool], ctx: ToolContext) -> list[BaseTool]:
+    """在 ToolNode 实际工作线程里持锁，避免调用线程等待工作线程重入同一把锁。"""
+    def wrap(function: Callable[..., Any]) -> Callable[..., Any]:
+        def execute(*args: Any, **kwargs: Any) -> Any:
+            with exclusive_workspace(ctx):
+                return function(*args, **kwargs)
+
+        return execute
+
+    locked: list[BaseTool] = []
+    for tool in tools:
+        if not isinstance(tool, StructuredTool) or tool.func is None:
+            raise ToolError(f"workspace tool must have a synchronous executor: {tool.name}")
+        locked.append(tool.model_copy(update={"func": wrap(tool.func)}))
+    return locked
+
+
+def record_submission_candidate(
+    ctx: ToolContext, *, summary: str, artifacts: list[str], confidence: float,
+) -> str:
+    """工具只登记候选；scratch 是工具到状态图的短暂转接，不是接受锁。"""
+    with exclusive_workspace(ctx):
+        if ctx.scratch.get("submission_accepted"):
+            raise ToolError("result has already been accepted; do not submit it again")
+        if ctx.scratch.get("submitted") is not None:
+            raise ToolError("result has already been submitted and is awaiting gate verification")
+        paths = ProtectedPaths(ctx.workspace.root)
+        missing = [name for name in artifacts if not paths.require_protected(name).is_file()]
+        if missing:
+            raise ToolError("these artifacts do not exist in the workspace: " + ", ".join(missing))
+        change = scan_submission_workspace(ctx)
+        ctx.scratch["submitted"] = {
+            "summary": summary, "artifacts": list(artifacts), "confidence": confidence,
+            "snapshot_digest": change.snapshot.workspace_digest,
+            "snapshot_version": change.workspace_version,
+        }
+        return "candidate recorded; acceptance is pending verification"
+
+
+def collect_submission_candidate(ctx: ToolContext, state: AgentState) -> dict[str, object]:
+    """把本批工具登记的候选移入 state，保留拒绝时恢复计划游标所需的步骤 ID。"""
+    pending = ctx.scratch.get("submitted")
+    if pending is None or ctx.scratch.get("submission_accepted"):
+        return {}
+    candidate = {**ctx.scratch.pop("submitted"), "artifacts": list(pending["artifacts"])}
+    plan = state.get("plan")
+    candidate["step_id"] = plan.current.id if plan is not None and plan.current else None
+    return {"submission": candidate, "submission_accepted": False,
+            "artifacts": list(candidate["artifacts"])}
 
 
 class CheckSpec(BaseModel):
@@ -307,7 +437,7 @@ class CompletionGate:
     """持有独立可信集合；只有此模块能把运行置为完成及成功。
 
     G9 在构造时冻结测试输入，执行前后复核，不能建立只读时使用 degraded 摘要核对。
-    G6 读取现有 submit_result 的实际成功调用；候选提交协议仍留给 P1-5。
+    G6 绑定 submit_result 的候选快照；排他验收与接受前复核通过后才接受。
     """
 
     def __init__(
@@ -381,6 +511,7 @@ class CompletionGate:
 
     def _passed(self, state: AgentState, check: CheckSpec) -> bool:
         item = self._latest(state, check)
+        candidate = state.get("submission")
         return bool(
             item
             and not item.agent_initiated
@@ -391,6 +522,10 @@ class CompletionGate:
             and item.executed_count > 0
             and item.workspace_version == state.get("workspace_version", 0)
             and state.get("evidence_version", 0) == state.get("workspace_version", 0)
+            and (candidate is None or (
+                item.files_digest == candidate.get("snapshot_digest")
+                and item.workspace_version == candidate.get("snapshot_version")
+            ))
         )
 
     def _g9_issues(
@@ -445,7 +580,7 @@ class CompletionGate:
                 for step in plan.steps
             )
         )
-        submitted = bool(self.ctx.scratch.get("submitted"))
+        submitted = bool(state.get("submission") or self.ctx.scratch.get("submitted"))
         if needs_submission and not submitted:
             reasons.append("G6: the plan requires an actual successful submit_result call")
         for artifact in state.get("artifacts", []):
@@ -468,15 +603,102 @@ class CompletionGate:
     def evaluate(
         self, state: AgentState, *, execute: bool = False, final: bool = False
     ) -> AgentState:
+        """唯一公开验收入口；候选、检查和接受前复核始终处于同一排他锁内。"""
+        return self.finalize_verified_snapshot(state, execute=execute, final=final)
+
+    def finalize_verified_snapshot(
+        self, state: AgentState, *, execute: bool = False, final: bool = False,
+    ) -> AgentState:
+        """绑定候选提交时的内容；拒绝不持久占用候选或接受锁。"""
+        from agent.graph.state import AgentState
+
+        with exclusive_workspace(self.ctx):
+            current = AgentState(**{**state, **collect_submission_candidate(self.ctx, state)})
+            candidate = current.get("submission")
+            initial = scan_submission_workspace(self.ctx)
+
+            def snapshot_issues(change: WorkspaceChange) -> list[str]:
+                if candidate is None:
+                    return []
+                if (candidate.get("snapshot_digest") != change.snapshot.workspace_digest
+                        or candidate.get("snapshot_version") != change.workspace_version):
+                    return ["G6: candidate snapshot differs from the protected workspace"]
+                return []
+
+            issues = snapshot_issues(initial)
+            batch_results = list(current.get("last_results", []))
+            updates = self._evaluate_checks(current, execute=execute and not issues)
+            current.update(updates)
+            # 清空返回通道不等于忘掉本批失败；接受前 G1 仍须检查原始工具结果。
+            current["last_results"] = batch_results
+            # 此处再次全量读取，不能把检查开始时的版本当作接受时版本。
+            latest = scan_submission_workspace(self.ctx)
+            current.update(workspace_version=latest.workspace_version,
+                           workspace_digest=latest.snapshot.workspace_digest)
+            issues.extend(snapshot_issues(latest))
+            decision = self.decide(current)
+            if issues:
+                decision = decision.model_copy(update={
+                    "allowed": False,
+                    "status": "executed_only" if decision.evidence_ids and
+                              decision.missing_checks else "unverified",
+                    "reasons": [*decision.reasons, *dict.fromkeys(issues)],
+                })
+            updates.update(
+                workspace_version=latest.workspace_version,
+                workspace_digest=latest.snapshot.workspace_digest,
+                completion=decision, finished=False, submission_accepted=False,
+            )
+            if decision.allowed:
+                updates.update(finished=True, status=RunStatus.SUCCEEDED)
+                if candidate is not None:
+                    accepted = {**candidate, "artifacts": list(candidate["artifacts"])}
+                    self.ctx.scratch["submitted"] = accepted
+                    self.ctx.scratch["submission_accepted"] = True
+                    updates.update(submission=accepted, submission_accepted=True)
+            elif candidate is not None:
+                if not self.ctx.scratch.get("submission_accepted"):
+                    self.ctx.scratch.pop("submitted", None)
+                updates.update(submission=None, artifacts=[])
+                plan = current.get("plan")
+                if plan is not None:
+                    restored = plan.model_copy(deep=True)
+                    for step in restored.steps:
+                        if step.id == candidate.get("step_id") and step.status is StepStatus.DONE:
+                            step.status = StepStatus.PENDING
+                            step.notes = "candidate rejected; correct and resubmit"
+                    updates["plan"] = restored
+                updates["messages"] = [
+                    *updates.get("messages", []),
+                    HumanMessage(content="Candidate rejected; it may be corrected and resubmitted. "
+                                 + "; ".join(decision.reasons)),
+                ]
+            if candidate is not None and self.ctx.events is not None:
+                self.ctx.events.emit(
+                    EventType.OBSERVATION, source="submission",
+                    phase="accepted" if decision.allowed else "rejected",
+                    snapshot_digest=candidate.get("snapshot_digest"),
+                    workspace_digest=latest.snapshot.workspace_digest,
+                    reasons=decision.reasons,
+                )
+            if final and not decision.allowed:
+                updates["status"] = (
+                    RunStatus.ABORTED if current.get("status") is RunStatus.ABORTED
+                    else RunStatus.FAILED
+                )
+                updates["error"] = current.get("error") or (
+                    f"{decision.status}: missing_checks={json.dumps(decision.missing_checks)}; "
+                    f"invalid_checks={json.dumps(decision.invalid_checks)}; "
+                    f"reasons={'; '.join(decision.reasons)}"
+                )
+            return updates
+
+    def _evaluate_checks(self, state: AgentState, *, execute: bool = False) -> AgentState:
         """在全量复核后运行检查并更新门控状态；不给模型完成权。"""
         from agent.graph.state import AgentState
 
-        watcher = self.ctx.scratch["workspace_watcher"]
-
         def refresh() -> AgentState:
-            change = watcher.scan(full=True)
-            if self.ctx.on_files_changed is not None:
-                self.ctx.on_files_changed(change)
+            change = scan_submission_workspace(self.ctx)
             return AgentState(
                 workspace_version=change.workspace_version,
                 workspace_digest=change.snapshot.workspace_digest,
@@ -527,19 +749,4 @@ class CompletionGate:
             updates["messages"] = [
                 HumanMessage(content="Required checks (harness):\n" + "\n".join(feedback))
             ]
-        if decision.allowed:
-            updates.update(finished=True, status=RunStatus.SUCCEEDED)
-            updates["submission_accepted"] = any(
-                result.tool == "submit_result" and result.ok
-                for result in state.get("last_results", [])
-            ) or state.get("submission_accepted", False)
-        elif final:
-            updates["status"] = (
-                RunStatus.ABORTED if state.get("status") is RunStatus.ABORTED else RunStatus.FAILED
-            )
-            updates["error"] = state.get("error") or (
-                f"{decision.status}: missing_checks={json.dumps(decision.missing_checks)}; "
-                f"invalid_checks={json.dumps(decision.invalid_checks)}; "
-                f"reasons={'; '.join(decision.reasons)}"
-            )
         return updates

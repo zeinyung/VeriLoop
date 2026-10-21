@@ -143,6 +143,7 @@ def _execute_result(argv: list[str], ctx: ToolContext, timeout: float) -> Execut
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ctx.workspace.root)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     env.pop("ANTHROPIC_API_KEY", None)
     env.pop("DEEPSEEK_API_KEY", None)
     env.pop("VOYAGE_API_KEY", None)
@@ -154,7 +155,7 @@ def _execute_result(argv: list[str], ctx: ToolContext, timeout: float) -> Execut
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
         ) as proc:
             try:
                 stdout, stderr = proc.communicate(timeout=timeout)
@@ -168,7 +169,7 @@ def _execute_result(argv: list[str], ctx: ToolContext, timeout: float) -> Execut
             duration_ms=int((time.perf_counter() - started) * 1000), backend="local",
         )
     return ExecutionResult(
-        exit_code=proc.returncode, stdout=stdout, stderr=stderr, timed_out=timed_out,
+        exit_code=proc.returncode, stdout=stdout or "", stderr=stderr or "", timed_out=timed_out,
         duration_ms=int((time.perf_counter() - started) * 1000), backend="local",
     )
 
