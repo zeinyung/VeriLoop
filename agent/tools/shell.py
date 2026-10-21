@@ -11,11 +11,13 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 
 from pydantic import BaseModel, Field
 
 from agent.errors import ToolError
 from agent.tools.registry import ToolContext, registry
+from agent.types import ExecutionResult
 
 ALLOWED_EXECUTABLES = {
     "python", "python3", "pytest", "ruff", "mypy", "black",
@@ -125,6 +127,46 @@ def _execute(argv: list[str], ctx: ToolContext, timeout: int, label: str) -> str
         raise ToolError(f"`{label}` exceeded the {timeout}s timeout and was killed") from exc
 
     return _format(label, proc.returncode, proc.stdout, proc.stderr)
+
+
+def _execute_result(argv: list[str], ctx: ToolContext, timeout: float) -> ExecutionResult:
+    """执行 harness 持有的 argv，保留完整输出及进程的真实退出码。
+
+    沿用 _execute 的工作目录、环境隔离与超时执行方式；探索工具仍使用原入口。
+    communicate 超时后杀死并回收该进程，避免为超时结果编造退出码。
+    """
+    started = time.perf_counter()
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ctx.workspace.root)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("ANTHROPIC_API_KEY", None)
+    env.pop("DEEPSEEK_API_KEY", None)
+    env.pop("VOYAGE_API_KEY", None)
+    timed_out = False
+    try:
+        with subprocess.Popen(  # noqa: S603 - argv 由 harness 持有，不交给 Shell
+            argv,
+            cwd=ctx.workspace.root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                proc.kill()
+                stdout, stderr = proc.communicate()
+    except OSError as exc:
+        return ExecutionResult(
+            exit_code=None, stdout="", stderr=str(exc), blocked_reason=str(exc),
+            duration_ms=int((time.perf_counter() - started) * 1000), backend="local",
+        )
+    return ExecutionResult(
+        exit_code=proc.returncode, stdout=stdout, stderr=stderr, timed_out=timed_out,
+        duration_ms=int((time.perf_counter() - started) * 1000), backend="local",
+    )
 
 
 def _format(label: str, code: int, stdout: str, stderr: str) -> str:

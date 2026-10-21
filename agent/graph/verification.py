@@ -1,16 +1,28 @@
 """检查声明、运行证据及完成结论的数据契约。
 
-模型只保存和校验数据；来源可信性、检查解析、证据新鲜度与完成规则由后续
-harness 和完成门验证。覆盖信息只作指标，不作为完成条件。
+检查执行入口只接受程序持有的 CheckSpec，并从实际进程与 JUnit 报告产生证据。
+证据新鲜度与完成规则由后续完成门验证。覆盖信息只作指标，不作为完成条件。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import re
+import tempfile
+import time
+import xml.etree.ElementTree as ET
 from enum import Enum
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+from agent.errors import ToolError
+from agent.tools.registry import ToolContext
+from agent.tools.shell import _execute_result
+from agent.types import new_id
 
 log = logging.getLogger(__name__)
 
@@ -92,3 +104,119 @@ class CompletionDecision(BaseModel):
     missing_checks: list[str] = Field(default_factory=list)
     planner_only_checks: list[str] = Field(default_factory=list)
     invalid_checks: list[str] = Field(default_factory=list)
+
+
+def run_check(
+    spec: CheckSpec,
+    ctx: ToolContext,
+    *,
+    workspace_version: int,
+    files_digest: str,
+) -> VerificationResult:
+    """执行程序提供的检查模板；不注册为 Agent 工具，也不接收自拼命令结果。
+
+    版本及摘要由调用方提供，本入口不判定完成或证据新鲜度。pytest 报告在工作区外
+    创建并读取后清理；其它命令只按实际进程退出码记录 command 类检查。
+    """
+    command = list(spec.command_template)
+    executable = Path(command[0]).name.lower()
+    is_pytest = executable in {"pytest", "pytest.exe"} or (
+        re.fullmatch(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", executable) is not None
+        and command[1:3] == ["-m", "pytest"]
+    )
+    report_text = ""
+    passed: set[str] = set()
+    failed: set[str] = set()
+    skipped: set[str] = set()
+    with tempfile.TemporaryDirectory(prefix="aca-check-") as directory:
+        report = Path(directory).resolve() / "pytest.xml"
+        if report.is_relative_to(ctx.workspace.root.resolve()):
+            raise ToolError("harness reports must be stored outside the workspace")
+        if is_pytest:
+            if any(arg.split("=", 1)[0] in {"--junitxml", "--junit-xml"} for arg in command):
+                raise ToolError("the harness owns the pytest JUnit report path")
+            # 在 '--' 之前追加；不得把 harness 选项当作测试文件名。
+            position = command.index("--") if "--" in command else len(command)
+            command[position:position] = [
+                "-p",
+                "no:cacheprovider",
+                "--junitxml=" + str(report),
+                "-o",
+                "junit_family=xunit1",
+            ]
+        execution = _execute_result(command, ctx, max(ctx.settings.shell_timeout, 120))
+        if execution.exit_code is None:
+            raise ToolError(execution.blocked_reason or "check process has no exit code")
+        if is_pytest:
+            try:
+                report_text = report.read_text(encoding="utf-8")
+                passed, failed, skipped = _parse_pytest_report(report_text)
+            except (OSError, ET.ParseError, ValueError) as exc:
+                log.warning("check %s has no usable pytest report: %s", spec.check_id, exc)
+
+    executed = len(passed | failed)
+    if execution.timed_out or execution.exit_code == 1:
+        status = "failed"
+    elif execution.exit_code == 0 and (not is_pytest or executed > 0):
+        status = "passed"
+    else:
+        status = "invalid" if is_pytest else "failed"
+    return VerificationResult(
+        id=new_id("evidence"),
+        check_id=spec.check_id,
+        kind=VerificationKind.TESTS if is_pytest else VerificationKind.COMMAND,
+        command=command,
+        exit_code=execution.exit_code,
+        status=status,
+        collected_count=len(passed | failed | skipped) if is_pytest else 1,
+        executed_count=executed if is_pytest else 1,
+        passed_count=len(passed) if is_pytest else int(status == "passed"),
+        failed_count=len(failed) if is_pytest else int(status == "failed"),
+        skipped_count=len(skipped),
+        failed_tests=sorted(failed),
+        agent_initiated=False,
+        output_digest=hashlib.sha256(
+            json.dumps(
+                [execution.stdout, execution.stderr, report_text],
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest(),
+        files_digest=files_digest,
+        workspace_version=workspace_version,
+        duration_ms=execution.duration_ms,
+        sandbox=execution.backend,
+        produced_at=time.time(),
+    )
+
+
+def _parse_pytest_report(report_text: str) -> tuple[set[str], set[str], set[str]]:
+    """按 testcase 事实计数；跳过/xfail 不算执行，收集错误不冒充已收集用例。"""
+    root = ET.fromstring(report_text)
+    if root.tag not in {"testsuites", "testsuite"}:
+        raise ValueError("not a JUnit test suite")
+    outcomes: dict[str, int] = {}
+    for case in root.iter("testcase"):
+        if any(
+            child.get("message") in {"collection failure", "collection skipped"} for child in case
+        ):
+            continue
+        name = case.get("name")
+        if not name:
+            raise ValueError("JUnit testcase has no name")
+        filename = case.get("file", "").replace("\\", "/")
+        classname = case.get("classname", "")
+        module = filename.removesuffix(".py").replace("/", ".").replace("\\", ".")
+        classes = classname.removeprefix(module).strip(".") if filename else classname
+        node_id = "::".join(part for part in [filename, *classes.split("."), name] if part)
+        outcome = (
+            2
+            if case.find("failure") is not None or case.find("error") is not None
+            else (1 if case.find("skipped") is not None else 0)
+        )
+        # 同一用例可能同时有 call failure 与 teardown error，只计一次。
+        outcomes[node_id] = max(outcomes.get(node_id, 0), outcome)
+    return (
+        {name for name, value in outcomes.items() if value == 0},
+        {name for name, value in outcomes.items() if value == 2},
+        {name for name, value in outcomes.items() if value == 1},
+    )
