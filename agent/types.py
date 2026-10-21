@@ -96,6 +96,19 @@ class ToolResult(BaseModel):
         return f"{head}\n... [{len(body) - limit} chars elided] ...\n{tail}"
 
 
+class ExecutionResult(BaseModel):
+    """命令执行的原始结构化结果，尚未解释为验证证据。"""
+
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+    oom: bool = False
+    blocked_reason: str | None = None
+    duration_ms: int = Field(default=0, ge=0)
+    backend: str = "local"
+
+
 class Verdict(str, Enum):
     CONTINUE = "continue"
     REPLAN = "replan"

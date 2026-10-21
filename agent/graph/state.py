@@ -9,6 +9,12 @@ from __future__ import annotations
 
 from typing import Any, TypedDict
 
+from agent.graph.verification import (
+    CheckSpec,
+    ProgressSignal,
+    RecoveryDecision,
+    VerificationResult,
+)
 from agent.llm.base import Message
 from agent.types import Observation, Plan, RunStatus, ToolResult, Usage
 
@@ -28,6 +34,25 @@ class AgentState(TypedDict, total=False):
     last_result: ToolResult | None
     last_observation: Observation | None
     history: list[str]
+
+    workspace_version: int
+    workspace_digest: str
+    evidence: list[VerificationResult]
+    evidence_version: int
+    submission: dict[str, Any] | None
+    required_checks: list[CheckSpec]
+    deadline_at: float | None
+
+    replan_reasons: list[str]
+    recovery_decision: RecoveryDecision | None
+    recovery_judgements: list[str]
+    progress: ProgressSignal
+    consecutive_failures: dict[str, int]
+    last_failure_signature: str
+    step_progress_version: int
+    files_changed_since_step: bool
+    last_success_tool_seq: int
+    digest_history: list[str]
 
     iterations: int
     replans: int
@@ -53,6 +78,23 @@ def initial_state(run_id: str, task: str) -> AgentState:
         last_result=None,
         last_observation=None,
         history=[],
+        workspace_version=0,
+        workspace_digest="",
+        evidence=[],
+        evidence_version=0,
+        submission=None,
+        required_checks=[],
+        deadline_at=None,
+        replan_reasons=[],
+        recovery_decision=None,
+        recovery_judgements=[],
+        progress=ProgressSignal(),
+        consecutive_failures={},
+        last_failure_signature="",
+        step_progress_version=0,
+        files_changed_since_step=False,
+        last_success_tool_seq=0,
+        digest_history=[],
         iterations=0,
         replans=0,
         idle_turns=0,
@@ -89,4 +131,22 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "artifacts": state.get("artifacts", []),
         "usage": state.get("usage", Usage()).model_dump(),
         "error": state.get("error"),
+        "workspace_version": state.get("workspace_version", 0),
+        "workspace_digest": state.get("workspace_digest", ""),
+        "evidence": [item.model_dump(mode="json") for item in state.get("evidence", [])],
+        "evidence_version": state.get("evidence_version", 0),
+        "submission": state.get("submission"),
+        "required_checks": [item.model_dump(mode="json")
+                            for item in state.get("required_checks", [])],
+        "deadline_at": state.get("deadline_at"),
+        "replan_reasons": state.get("replan_reasons", []),
+        "recovery_decision": getattr(state.get("recovery_decision"), "value", None),
+        "recovery_judgements": state.get("recovery_judgements", []),
+        "progress": state.get("progress", ProgressSignal()).model_dump(mode="json"),
+        "consecutive_failures": state.get("consecutive_failures", {}),
+        "last_failure_signature": state.get("last_failure_signature", ""),
+        "step_progress_version": state.get("step_progress_version", 0),
+        "files_changed_since_step": state.get("files_changed_since_step", False),
+        "last_success_tool_seq": state.get("last_success_tool_seq", 0),
+        "digest_history": state.get("digest_history", []),
     }
