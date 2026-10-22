@@ -15,6 +15,7 @@ from agent.config import Settings
 from agent.memory import db
 from agent.memory.backend import MemoryBackend
 from agent.memory.embeddings import HashingEmbedder, build_embedder
+from agent.memory.governance import MemoryGovernance
 from agent.memory.mem0_backend import Mem0Backend
 from agent.memory.pg_backend import PgMemoryBackend
 
@@ -231,3 +232,148 @@ def test_mem0_database_keeps_mem0_tables_separate(empty_mem0: Mem0Backend) -> No
     columns = {row[0] for row in rows}
     assert {"id", "vector", "payload"} <= columns
     assert "embedding" not in columns
+
+
+# ------------------------------------------------------------ 治理 M1–M6 --
+# 同一套治理用例在 pg 与 mem0 两个后端上各跑一遍；后端不可用时只跳过该参数。
+
+
+@pytest.fixture(params=["pg", "mem0"])
+def governed(request: pytest.FixtureRequest) -> MemoryGovernance:
+    if request.param == "pg":
+        if not AVAILABLE:
+            pytest.skip("pgvector 测试库不可访问；请创建 aca_test 并启动 PostgreSQL")
+        db.migrate(URL, DIM)
+        with db.connect(URL) as conn:
+            conn.execute("TRUNCATE memories CASCADE")
+        return MemoryGovernance(PgMemoryBackend(URL, HashingEmbedder(DIM)))
+    if not MEM0_AVAILABLE:
+        pytest.skip("mem0 测试库或 TEI 不可达；请先启动验证容器与 embedding 容器")
+    backend = request.getfixturevalue("mem0_backend")
+    with db.connect(MEM0_URL) as conn:
+        conn.execute("TRUNCATE memories")
+    return MemoryGovernance(backend)
+
+
+def test_governance_m1_rejects_missing_scope_or_source(
+    governed: MemoryGovernance,
+) -> None:
+    with pytest.raises(ValueError, match="M1"):
+        governed.add("no scope", scope={}, source="user")
+    with pytest.raises(ValueError, match="M1"):
+        governed.add("bad source", scope={"project": "a"}, source="bogus")
+
+
+def test_governance_m2_dedupes_same_content(governed: MemoryGovernance) -> None:
+    ids = {
+        governed.add(
+            "the repo runs pytest",
+            kind="fact",
+            scope={"project": "a"},
+            source="tool",
+            status="active",
+        )
+        for _ in range(5)
+    }
+    assert len(ids) == 1
+    assert governed.backend.stats()["count"] == 1
+
+
+def test_governance_m3_preference_is_active_and_task_fact_is_pending(
+    governed: MemoryGovernance,
+) -> None:
+    preference = governed.add(
+        "prefers pytest over unittest",
+        kind="preference",
+        scope={"project": "a"},
+        source="user",
+    )
+    pending = governed.add(
+        "the entrypoint is src/main.py",
+        kind="fact",
+        scope={"project": "a", "source_digest": "d1"},
+        source="tool",
+        run_id="run-1",
+        evidence_ids=["evidence-1"],
+    )
+    found = governed.recall(
+        "pytest", scope={"project": "a", "source_digest": "d1"}
+    )
+    assert [record.id for record in found] == [preference]
+    assert governed.activate(pending) is True
+    found = governed.recall(
+        "entrypoint", scope={"project": "a", "source_digest": "d1"}
+    )
+    assert pending in {record.id for record in found}
+
+
+def test_governance_m4_supersedes_same_subject(governed: MemoryGovernance) -> None:
+    old = governed.add(
+        "deploy listens on port 8080",
+        kind="fact",
+        scope={"project": "a", "source_digest": "d1"},
+        source="tool",
+        subject="deploy-port",
+        status="active",
+    )
+    new = governed.add(
+        "deploy listens on port 9090",
+        kind="fact",
+        scope={"project": "a", "source_digest": "d1"},
+        source="tool",
+        subject="deploy-port",
+    )
+    assert new != old
+    active = [record.id for record in governed.backend.list(
+        scope={"project": "a"}, statuses=["active"]
+    )]
+    superseded = [record.id for record in governed.backend.list(
+        scope={"project": "a"}, statuses=["superseded"]
+    )]
+    assert active == [new]
+    assert superseded == [old]
+
+
+def test_governance_m5_preference_ignores_branch_and_lesson_respects_it(
+    governed: MemoryGovernance,
+) -> None:
+    preference = governed.add(
+        "prefers tabs for indentation",
+        kind="preference",
+        scope={"project": "a", "branch": "main"},
+        source="user",
+    )
+    main_lesson = governed.add(
+        "run make check before pushing",
+        kind="lesson",
+        scope={"project": "a", "branch": "main"},
+        source="tool",
+        status="active",
+    )
+    feature_lesson = governed.add(
+        "run make test in the feature branch",
+        kind="lesson",
+        scope={"project": "a", "branch": "feat"},
+        source="tool",
+        status="active",
+    )
+    found = governed.recall("make", scope={"project": "a", "branch": "feat"})
+    ids = {record.id for record in found}
+    assert preference in ids
+    assert feature_lesson in ids
+    assert main_lesson not in ids
+
+
+def test_governance_m6_failure_is_excluded_by_default(
+    governed: MemoryGovernance,
+) -> None:
+    failure = governed.add(
+        "pytest crashed while importing the plugin",
+        kind="failure",
+        scope={"project": "a"},
+        source="tool",
+        status="active",
+    )
+    assert governed.recall("pytest", scope={"project": "a"}) == []
+    found = governed.recall("pytest", scope={"project": "a"}, include_failures=True)
+    assert [record.id for record in found] == [failure]

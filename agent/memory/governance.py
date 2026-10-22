@@ -1,0 +1,198 @@
+"""记忆治理层 M1–M6。
+
+治理规则与后端无关：`MemoryBackend` 只负责存取，本项目自己的规则（必须带作用域、
+同内容幂等、候选→激活、同 subject 覆盖、按 kind 分级召回、失败默认不召回）集中在
+这里，Mem0 与 pg 两个后端共用同一套判定。
+
+规则编号与设计文档一致：
+- M1 写入必须带 `scope.project` 与合法 `source`，缺失直接拒绝。
+- M2 同 `scope + content_hash` 已有 active → 返回原 id（幂等去重）。
+- M3 `source=user` 的显式偏好直接 active；任务推导事实写 pending，由 gate 决定激活或拒绝。
+- M4 同 `scope + kind + subject` 的新事实 → 新记录 active + supersedes 旧 id，旧记录 superseded。
+- M5 召回只取 active，并按 kind 分级匹配作用域（preference 跨分支、lesson 绑 branch、
+  fact 默认按 volatile 绑 `source_digest`）。
+- M6 `failure` 默认不进常规召回，只有显式失败排查查询才返回。
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+
+from agent.memory.backend import VALID_KINDS, VALID_SOURCES, MemoryBackend, content_hash
+from agent.types import MemoryRecord
+
+log = logging.getLogger(__name__)
+
+# 各 kind 召回时必须匹配的作用域键；记录里为 None 的键视为跨作用域。
+_SCOPE_KEYS = {
+    "preference": ("project",),
+    "lesson": ("project", "branch"),
+    "failure": ("project", "branch"),
+}
+_FACT_STABLE_KEYS = ("project",)
+_FACT_VOLATILE_KEYS = ("project", "source_digest")
+
+
+def _scope_keys(kind: str, metadata: dict[str, Any]) -> tuple[str, ...]:
+    """fact 默认按 volatile 保守处理：绑来源文件摘要，摘要不一致即不召回。"""
+    if kind == "fact":
+        stability = str(metadata.get("stability", "volatile"))
+        return _FACT_STABLE_KEYS if stability == "stable" else _FACT_VOLATILE_KEYS
+    return _SCOPE_KEYS.get(kind, ("project", "branch"))
+
+
+def _scope_matches(
+    record: MemoryRecord, scope: dict[str, Any], keys: Sequence[str]
+) -> bool:
+    stored = record.metadata.get("scope") or {}
+    for key in keys:
+        actual = stored.get(key)
+        if actual is None:
+            continue
+        expected = scope.get(key)
+        if expected is None or str(actual) != str(expected):
+            return False
+    return True
+
+
+class MemoryGovernance:
+    """治理入口：所有写入与召回都先经过 M1–M6，再落到具体后端。"""
+
+    def __init__(self, backend: MemoryBackend) -> None:
+        self.backend = backend
+
+    @property
+    def backend_name(self) -> str:
+        return getattr(self.backend, "backend", "unknown")
+
+    def add(
+        self,
+        text: str,
+        *,
+        kind: str = "lesson",
+        scope: dict[str, Any] | None = None,
+        source: str = "tool",
+        subject: str | None = None,
+        status: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        expires_at: datetime | None = None,
+        evidence_ids: Sequence[str] | None = None,
+        run_id: str | None = None,
+    ) -> str:
+        """M1 校验 → M2 去重 → M4 覆盖 → 写候选/激活记录。"""
+        if not (scope or {}).get("project"):
+            raise ValueError("M1: memory writes require scope.project")
+        if source not in VALID_SOURCES:
+            raise ValueError(f"M1: source must be one of {sorted(VALID_SOURCES)}")
+        kind = kind if kind in VALID_KINDS else "lesson"
+        project = str(scope["project"])
+        digest = content_hash(text)
+
+        duplicate = self._find_active(project, lambda record: (
+            record.metadata.get("content_hash") == digest
+            and _scope_matches(record, {"project": project}, ("project",))
+        ))
+        if duplicate is not None:
+            return duplicate.id
+
+        supersedes = None
+        if subject:
+            previous = self._find_active(project, lambda record: (
+                record.kind == kind
+                and record.metadata.get("subject") == subject
+                and _scope_matches(record, {"project": project}, ("project",))
+            ))
+            if previous is not None:
+                supersedes = previous.id
+
+        if supersedes is not None:
+            # M4：覆盖旧事实的新记录必须是可召回的 active，而不是候选。
+            record_status = "active"
+        elif status is not None:
+            record_status = status
+        else:
+            # M3：显式偏好直接生效，任务推导事实先写候选。
+            record_status = "active" if source == "user" else "pending"
+
+        payload = dict(metadata or {})
+        if evidence_ids:
+            payload["evidence_ids"] = list(evidence_ids)
+        if run_id:
+            payload["run_id"] = run_id
+        memory_id = self.backend.add(
+            text,
+            kind=kind,
+            scope=dict(scope),
+            source=source,
+            subject=subject,
+            status=record_status,
+            metadata=payload,
+            expires_at=expires_at,
+            supersedes_id=supersedes,
+        )
+        if supersedes is not None:
+            self.backend.update(supersedes, status="superseded")
+        return memory_id
+
+    def recall(
+        self,
+        query: str,
+        *,
+        scope: dict[str, Any],
+        k: int = 5,
+        kinds: Sequence[str] | None = None,
+        include_failures: bool = False,
+    ) -> list[MemoryRecord]:
+        """M5 分级作用域 + 强制 active；M6 failure 默认排除。"""
+        project = (scope or {}).get("project")
+        if not project:
+            raise ValueError("recall requires scope.project")
+        effective = list(kinds) if kinds else ["preference", "lesson", "fact"]
+        if include_failures and (kinds is None or "failure" in effective):
+            if "failure" not in effective:
+                effective.append("failure")
+        elif "failure" in effective:
+            effective.remove("failure")
+        if not effective:
+            return []
+
+        records = self.backend.search(
+            query,
+            k=max(k * 3, k),
+            kinds=effective,
+            scope={"project": str(project)},
+            statuses=["active"],
+        )
+        picked: list[MemoryRecord] = []
+        for record in records:
+            kind = record.kind
+            if kind == "failure" and not include_failures:
+                continue
+            if str(record.metadata.get("status", "active")) != "active":
+                continue
+            if not _scope_matches(record, scope, _scope_keys(kind, record.metadata)):
+                continue
+            picked.append(record)
+            if len(picked) >= k:
+                break
+        return picked
+
+    def activate(self, memory_id: str) -> bool:
+        """M3：gate 接受提交后把候选提升为 active。"""
+        return self.backend.update(memory_id, status="active")
+
+    def reject(self, memory_id: str) -> bool:
+        """M3：验证失败或被拒时把候选标记为 rejected。"""
+        return self.backend.update(memory_id, status="rejected")
+
+    def _find_active(self, project: str, predicate: Any) -> MemoryRecord | None:
+        active = self.backend.list(
+            scope={"project": project}, statuses=["active"], limit=100
+        )
+        for record in active:
+            if predicate(record):
+                return record
+        return None
