@@ -18,7 +18,7 @@ from agent.memory.embeddings import HashingEmbedder, build_embedder
 from agent.memory.governance import MemoryGovernance
 from agent.memory.mem0_backend import Mem0Backend
 from agent.memory.pg_backend import PgMemoryBackend
-from agent.memory.store import source_digest
+from agent.memory.store import build_memory_store, source_digest
 
 DIM = 256
 URL = os.environ.get(
@@ -483,3 +483,29 @@ def test_scope_experiment_volatile_fact_requires_source_digest(
             source="tool",
             stability="volatile",
         )
+
+
+# ----------------------------------------------------- 回滚开关双跑（P3-6） --
+# `ACA_MEMORY_BACKEND` 的两个取值都必须返回治理后端，而不是旧接口。
+
+
+@requires_pg
+def test_memory_backend_switch_returns_pg_governance_backend(clean: str) -> None:
+    settings = Settings(
+        DEEPSEEK_API_KEY="",
+        database_url=clean,
+        memory_backend="pg",
+        embedding_provider="hashing",
+        embedding_dim=DIM,
+    )
+    store = build_memory_store(settings, HashingEmbedder(DIM))
+    assert isinstance(store, PgMemoryBackend)
+    assert store.backend == "pg"
+
+
+@pytest.mark.skipif(not MEM0_AVAILABLE, reason="mem0 测试库或 TEI 不可达")
+def test_memory_backend_switch_returns_mem0_backend() -> None:
+    settings = _mem0_settings()
+    store = build_memory_store(settings, build_embedder(settings))
+    assert isinstance(store, Mem0Backend)
+    assert store.backend == "mem0"

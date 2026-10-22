@@ -235,7 +235,10 @@ def build_memory_store(settings: Any | None = None,
         return Mem0Backend(settings, embedder)
 
     if db.is_available(settings.database_url):
-        return PgVectorStore(settings.database_url, embedder)
+        from agent.memory.pg_backend import PgMemoryBackend
+
+        # 回滚路径也走治理后端，保证两套后端覆盖同一套治理规则。
+        return PgMemoryBackend(settings.database_url, embedder)
 
     log.warning(
         "postgres is unreachable - falling back to in-memory memory. "

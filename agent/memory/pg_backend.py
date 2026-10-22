@@ -210,6 +210,30 @@ class PgMemoryBackend:
             result = conn.execute("DELETE FROM memories WHERE id = %s", (memory_id,))
         return bool(getattr(result, "rowcount", 0))
 
+    # -- 兼容现有 MemoryStore 调用方（CLI/API/工具） ----------------------
+    # 与 Mem0Backend 对称的薄封装；调用方切到治理接口后可以删除。
+
+    def write(
+        self,
+        text: str,
+        kind: str = "lesson",
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
+        payload = dict(metadata or {})
+        scope = payload.get("scope") or {
+            "project": str(payload.get("project", "default"))
+        }
+        return self.add(
+            text,
+            kind=kind,
+            scope=scope,
+            source=str(payload.get("source", "tool")),
+            metadata=payload,
+        )
+
+    def recent(self, limit: int = 20) -> list[MemoryRecord]:
+        return self.list(limit=limit)
+
     def stats(self) -> dict[str, Any]:
         with db.connect(self.url) as conn:
             rows = conn.execute(
