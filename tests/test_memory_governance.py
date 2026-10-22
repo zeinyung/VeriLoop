@@ -11,9 +11,11 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from agent.config import Settings
 from agent.memory import db
 from agent.memory.backend import MemoryBackend
-from agent.memory.embeddings import HashingEmbedder
+from agent.memory.embeddings import HashingEmbedder, build_embedder
+from agent.memory.mem0_backend import Mem0Backend
 from agent.memory.pg_backend import PgMemoryBackend
 
 DIM = 256
@@ -28,7 +30,7 @@ AVAILABLE = db.is_available(URL)
 if os.environ.get("ACA_REQUIRE_POSTGRES") == "1" and not AVAILABLE:
     raise pytest.UsageError("记忆治理测试数据库不可访问；本次要求真实执行，不允许跳过")
 
-pytestmark = pytest.mark.skipif(
+requires_pg = pytest.mark.skipif(
     not AVAILABLE, reason="pgvector 测试库不可访问；请创建 aca_test 并启动 PostgreSQL"
 )
 
@@ -50,10 +52,12 @@ def backend(clean: str) -> PgMemoryBackend:
     return PgMemoryBackend(clean, HashingEmbedder(DIM))
 
 
+@requires_pg
 def test_pg_backend_satisfies_memory_backend_protocol(clean: str) -> None:
     assert isinstance(backend(clean), MemoryBackend)
 
 
+@requires_pg
 def test_pg_backend_scope_isolates_projects(clean: str) -> None:
     store = backend(clean)
     first = store.add(
@@ -69,6 +73,7 @@ def test_pg_backend_scope_isolates_projects(clean: str) -> None:
     assert store.stats()["count"] == 2
 
 
+@requires_pg
 def test_pg_backend_status_filter_hides_superseded(clean: str) -> None:
     store = backend(clean)
     memory_id = store.add(
@@ -80,6 +85,7 @@ def test_pg_backend_status_filter_hides_superseded(clean: str) -> None:
     assert [record.id for record in store.list()] == [memory_id]
 
 
+@requires_pg
 def test_pg_backend_forget_removes_record(clean: str) -> None:
     store = backend(clean)
     memory_id = store.add(
@@ -90,6 +96,7 @@ def test_pg_backend_forget_removes_record(clean: str) -> None:
     assert store.forget(memory_id) is False
 
 
+@requires_pg
 def test_pg_migration_adds_governance_columns(clean: str) -> None:
     with db.connect(clean) as conn:
         rows = conn.execute(
@@ -106,3 +113,121 @@ def test_pg_migration_adds_governance_columns(clean: str) -> None:
         "supersedes_id",
         "expires_at",
     } <= columns
+
+
+# ---------------------------------------------------------------- mem0 后端 --
+# 这些用例需要真实 TEI（本地 embedding 容器）与独立测试库；不可达时跳过，
+# ACA_REQUIRE_MEM0=1 时不可达直接失败，不把跳过当成通过。
+
+MEM0_URL = os.environ.get(
+    "ACA_MEM0_TEST_DATABASE_URL", "postgresql://aca:aca@localhost:5434/aca_mem0_test"
+)
+MEM0_ADMIN_URL = MEM0_URL.rsplit("/", 1)[0] + "/postgres"
+TEI_URL = os.environ.get("ACA_TEST_TEI_URL", "http://localhost:8081/v1")
+TEI_MODEL = os.environ.get("ACA_TEST_TEI_MODEL", "bge-large-zh-v1.5")
+TEI_DIM = 1024
+if not urlsplit(MEM0_URL).path.rstrip("/").endswith("_test"):
+    raise pytest.UsageError("ACA_MEM0_TEST_DATABASE_URL 必须指向以 _test 结尾的独立测试库")
+
+# Mem0 内部的 OpenAI 兼容客户端会读环境代理；localhost 必须绕过系统代理。
+os.environ.setdefault("NO_PROXY", "localhost,127.0.0.1")
+os.environ.setdefault("no_proxy", "localhost,127.0.0.1")
+
+
+def _tei_available() -> bool:
+    import httpx
+
+    try:
+        response = httpx.post(
+            f"{TEI_URL}/embeddings",
+            json={"input": "ping", "model": TEI_MODEL},
+            timeout=10.0,
+            trust_env=False,
+        )
+    except httpx.HTTPError:
+        return False
+    return response.status_code == 200
+
+
+MEM0_AVAILABLE = db.is_available(MEM0_ADMIN_URL) and _tei_available()
+if os.environ.get("ACA_REQUIRE_MEM0") == "1" and not MEM0_AVAILABLE:
+    raise pytest.UsageError(
+        "mem0 后端测试需要可达的测试库与 TEI；本次要求真实执行，不允许跳过"
+    )
+
+
+def _mem0_settings() -> Settings:
+    return Settings(
+        DEEPSEEK_API_KEY="",
+        database_url="postgresql://nobody@127.0.0.1:1/none",
+        memory_backend="mem0",
+        mem0_database_url=MEM0_URL,
+        mem0_collection="memories",
+        embedding_provider="tei",
+        embedding_base_url=TEI_URL,
+        embedding_model=TEI_MODEL,
+        embedding_dim=TEI_DIM,
+    )
+
+
+@pytest.fixture(scope="module")
+def mem0_backend() -> Mem0Backend:
+    if not MEM0_AVAILABLE:
+        pytest.skip("mem0 测试库或 TEI 不可达；请先启动验证容器与 embedding 容器")
+    settings = _mem0_settings()
+    return Mem0Backend(settings, build_embedder(settings))
+
+
+@pytest.fixture
+def empty_mem0(mem0_backend: Mem0Backend) -> Mem0Backend:
+    with db.connect(MEM0_URL) as conn:
+        conn.execute("TRUNCATE memories")
+    return mem0_backend
+
+
+@pytest.mark.skipif(not MEM0_AVAILABLE, reason="mem0 测试库或 TEI 不可达")
+def test_mem0_backend_satisfies_memory_backend_protocol(
+    empty_mem0: Mem0Backend,
+) -> None:
+    assert empty_mem0.backend == "mem0"
+    assert isinstance(empty_mem0, MemoryBackend)
+
+
+@pytest.mark.skipif(not MEM0_AVAILABLE, reason="mem0 测试库或 TEI 不可达")
+def test_mem0_backend_scope_isolates_projects(empty_mem0: Mem0Backend) -> None:
+    first = empty_mem0.add(
+        "project A runs pytest", kind="fact", scope={"project": "a"}, source="user"
+    )
+    second = empty_mem0.add(
+        "project B runs unittest", kind="fact", scope={"project": "b"}, source="user"
+    )
+    assert [record.id for record in empty_mem0.list(scope={"project": "a"})] == [first]
+    found = empty_mem0.search("pytest", scope={"project": "b"})
+    assert [record.id for record in found] == [second]
+    assert empty_mem0.stats()["count"] == 2
+
+
+@pytest.mark.skipif(not MEM0_AVAILABLE, reason="mem0 测试库或 TEI 不可达")
+def test_mem0_backend_status_update_and_forget(empty_mem0: Mem0Backend) -> None:
+    memory_id = empty_mem0.add(
+        "temporary fact", kind="fact", scope={"project": "a"}, source="tool"
+    )
+    assert empty_mem0.update(memory_id, status="superseded") is True
+    assert empty_mem0.list(statuses=["active"]) == []
+    assert [record.id for record in empty_mem0.list(statuses=["superseded"])] == [
+        memory_id
+    ]
+    assert empty_mem0.forget(memory_id) is True
+    assert empty_mem0.list() == []
+
+
+@pytest.mark.skipif(not MEM0_AVAILABLE, reason="mem0 测试库或 TEI 不可达")
+def test_mem0_database_keeps_mem0_tables_separate(empty_mem0: Mem0Backend) -> None:
+    with db.connect(MEM0_URL) as conn:
+        rows = conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'memories'"
+        ).fetchall()
+    columns = {row[0] for row in rows}
+    assert {"id", "vector", "payload"} <= columns
+    assert "embedding" not in columns

@@ -214,12 +214,18 @@ class PgVectorStore:
 
 def build_memory_store(settings: Any | None = None,
                        embedder: Embedder | None = None) -> MemoryStore:
-    """优先使用 pgvector；不可用时降级到内存存储，而不是让运行失败。"""
+    """默认 Mem0；显式 pg 时用 pgvector 并允许内存回退，不静默切换后端。"""
     from agent.config import get_settings
     from agent.memory.embeddings import build_embedder
 
     settings = settings or get_settings()
     embedder = embedder or build_embedder(settings)
+
+    if settings.memory_backend == "mem0":
+        from agent.memory.mem0_backend import Mem0Backend
+
+        # 设计冻结：默认后端不可用时直接失败，不自动回退到 pg。
+        return Mem0Backend(settings, embedder)
 
     if db.is_available(settings.database_url):
         return PgVectorStore(settings.database_url, embedder)

@@ -56,6 +56,25 @@ def is_available(url: str) -> bool:
         return False
 
 
+def ensure_database(url: str) -> None:
+    """为 Mem0 单独建库；主库不建 Mem0 表，避免与项目 memories 表冲突。"""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(url)
+    name = parts.path.lstrip("/")
+    if not name or not name.replace("_", "").isalnum():
+        raise StoreError(f"invalid database name in {_redact(url)}")
+    admin_url = urlunsplit((parts.scheme, parts.netloc, "/postgres", "", ""))
+    with connect(admin_url) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM pg_database WHERE datname = %s", (name,)
+        ).fetchone()
+        if exists:
+            return
+        conn.execute(f'CREATE DATABASE "{name}"')
+    log.info("created separate database %s for the mem0 backend", name)
+
+
 def migrate(url: str, dim: int) -> list[str]:
     """按 embedder 维度幂等建表；已有列不匹配时先失败，不改动现存数据。"""
     applied: list[str] = []
