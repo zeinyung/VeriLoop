@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from agent.memory.backend import VALID_KINDS, VALID_SOURCES, MemoryBackend, content_hash
@@ -56,6 +56,19 @@ def _scope_matches(
         if expected is None or str(actual) != str(expected):
             return False
     return True
+
+
+def _is_expired(value: Any, now: datetime) -> bool:
+    """payload 里的 ISO 过期时间；无法解析时按未过期处理，不误删可召回记录。"""
+    if not value:
+        return False
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment <= now
 
 
 class MemoryGovernance:
@@ -136,6 +149,9 @@ class MemoryGovernance:
             payload["evidence_ids"] = list(evidence_ids)
         if run_id:
             payload["run_id"] = run_id
+        if expires_at is not None:
+            # M7：过期时间同时写进 payload，治理层召回时按它过滤并保留审计。
+            payload["expires_at"] = expires_at.astimezone(UTC).isoformat(timespec="seconds")
         memory_id = self.backend.add(
             text,
             kind=kind,
@@ -180,12 +196,18 @@ class MemoryGovernance:
             scope={"project": str(project)},
             statuses=["active"],
         )
+        now = datetime.now(UTC)
         picked: list[MemoryRecord] = []
         for record in records:
             kind = record.kind
             if kind == "failure" and not include_failures:
                 continue
             if str(record.metadata.get("status", "active")) != "active":
+                continue
+            expires = record.metadata.get("expires_at")
+            if expires and _is_expired(expires, now):
+                # M7：过期记录不返回，但置为 expired 保留审计，不物理删除。
+                self.backend.update(record.id, status="expired")
                 continue
             if not _scope_matches(record, scope, _scope_keys(kind, record.metadata)):
                 continue
@@ -201,6 +223,63 @@ class MemoryGovernance:
     def reject(self, memory_id: str) -> bool:
         """M3：验证失败或被拒时把候选标记为 rejected。"""
         return self.backend.update(memory_id, status="rejected")
+
+    def archive_overflow(self, *, scope: dict[str, Any], limit: int) -> list[str]:
+        """M8：容量淘汰，最久未用先归档；默认不自动调用，由调用方显式触发。
+
+        设计 §十二 已结案"不加 `ACA_MEMORY_MAX_ACTIVE` 开关"，所以这里只提供显式
+        方法，生产召回路径不会自动淘汰；`limit <= 0` 表示不限。
+        """
+        project = str((scope or {}).get("project") or "")
+        if not project or limit <= 0:
+            return []
+        active = self.backend.list(
+            scope={"project": project}, statuses=["active"], limit=1000
+        )
+        ordered = sorted(
+            active,
+            key=lambda record: (
+                str(record.metadata.get("last_used_at") or ""),
+                int(record.metadata.get("use_count", 0)),
+                record.created_at,
+            ),
+        )
+        archived: list[str] = []
+        for record in ordered[: max(0, len(ordered) - limit)]:
+            if self.backend.update(record.id, status="archived"):
+                archived.append(record.id)
+        return archived
+
+    def forget(self, memory_id: str) -> bool:
+        """M9：先置 deleted 保留审计，再物理删除，避免直接丢审计线索。"""
+        if not self.backend.update(memory_id, status="deleted"):
+            return False
+        return self.backend.forget(memory_id)
+
+    def forget_by_subject(self, *, scope: dict[str, Any], subject: str) -> list[str]:
+        """遗忘某个 subject 的全部记录（含 superseded/expired/archived），而不只是 active。"""
+        project = str((scope or {}).get("project") or "")
+        if not project or not subject:
+            return []
+        records = self.backend.list(scope={"project": project}, limit=1000)
+        forgotten: list[str] = []
+        for record in records:
+            if record.metadata.get("subject") == subject and self.forget(record.id):
+                forgotten.append(record.id)
+        return forgotten
+
+    def orphans(self, *, scope: dict[str, Any], digest: str) -> int:
+        """M9 孤儿检查：同一内容摘要仍有可召回记录的数量，遗忘后应为 0。"""
+        project = str((scope or {}).get("project") or "")
+        if not project:
+            return 0
+        records = self.backend.list(scope={"project": project}, limit=1000)
+        return sum(
+            1
+            for record in records
+            if record.metadata.get("content_hash") == digest
+            and record.metadata.get("status") in {"active", "pending"}
+        )
 
     def _find_active(self, project: str, predicate: Any) -> MemoryRecord | None:
         active = self.backend.list(
