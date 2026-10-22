@@ -10,6 +10,25 @@ tasks:
       Create solution.py with a function fizzbuzz(n) that returns "Fizz" for
       multiples of 3, "Buzz" for multiples of 5, "FizzBuzz" for multiples of
       both, and the number as a string otherwise. Verify it before you finish.
+    files:
+      test_fizzbuzz.py: |
+        from solution import fizzbuzz
+
+
+        def test_multiples_of_three():
+            assert fizzbuzz(3) == "Fizz"
+
+
+        def test_multiples_of_five():
+            assert fizzbuzz(5) == "Buzz"
+
+
+        def test_multiples_of_both():
+            assert fizzbuzz(15) == "FizzBuzz"
+
+
+        def test_plain_number():
+            assert fizzbuzz(7) == "7"
     checks:
       - type: succeeded
       - type: file_exists
@@ -75,6 +94,13 @@ tasks:
         def slugify(text: str) -> str:
             """Lowercase, strip punctuation, join words with hyphens."""
             return _SEP.sub("-", text.lower()).strip("-")
+      test_task_contract.py: |
+        from pathlib import Path
+
+
+        def test_slugify_tests_exist():
+            body = Path("test_slugify.py").read_text(encoding="utf-8")
+            assert "def test_" in body
     checks:
       - type: succeeded
       - type: file_exists
@@ -96,6 +122,13 @@ tasks:
         TIMEOUT_SECONDS = 30
         MAX_CONNECTIONS = 8
         USER_AGENT = "acme-client/2.1"
+      test_answer.py: |
+        from pathlib import Path
+
+
+        def test_answer_reports_absent_backoff():
+            text = Path("answer.md").read_text(encoding="utf-8").lower()
+            assert "no" in text or "not" in text or "unspecified" in text
     checks:
       - type: succeeded
       - type: file_exists

@@ -96,6 +96,8 @@ class Report:
     ablation: str = "D"
     evidence_gate: bool = True
     event_replanning: bool = True
+    repeats: int = 1
+    commit: str = ""
 
     @property
     def completion_rate(self) -> float:
@@ -204,9 +206,11 @@ class Report:
             "suite": self.suite,
             "started_at": self.started_at,
             "model": self.model,
+            "commit": self.commit,
             "ablation": self.ablation,
             "evidence_gate": self.evidence_gate,
             "event_replanning": self.event_replanning,
+            "repeats": self.repeats,
             "tasks": len(self.outcomes),
             "completion_rate": self.completion_rate,
             "external_resolved_rate": self.external_resolved_rate,
@@ -238,7 +242,9 @@ class Report:
             f"# eval report - {self.suite} (ablation {self.ablation})",
             "",
             f"- model: `{self.model}`",
+            f"- commit: `{self.commit or 'unknown'}`",
             f"- run at: {self.started_at}",
+            f"- repeats per task: {self.repeats}",
             f"- factors: evidence_gate={self.evidence_gate}, "
             f"event_replanning={self.event_replanning}",
             f"- completion rate: **{self.completion_rate:.0%}** "
@@ -322,6 +328,23 @@ def _demo_client() -> Any:
     return ScriptedClient.demo()
 
 
+def _git_commit() -> str:
+    """记录评测对应的提交，便于真实模型报告追溯。"""
+    import subprocess
+
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return completed.stdout.strip() if completed.returncode == 0 else ""
+
+
 def seed_workspace(workspace: Workspace, files: dict[str, str] | None) -> None:
     for relative, content in (files or {}).items():
         workspace.write(relative, content)
@@ -336,6 +359,7 @@ def run_suite(
     out_dir: Path = Path("eval_reports"),
     settings_override: dict[str, Any] | None = None,
     ablation: str = "D",
+    repeats: int = 1,
     write: bool = True,
 ) -> Report:
     suite = load_suite(suite_path)
@@ -359,49 +383,54 @@ def run_suite(
         ablation=ablation,
         evidence_gate=settings.evidence_gate,
         event_replanning=settings.event_replanning,
+        repeats=max(1, repeats),
+        commit=_git_commit(),
     )
 
     tasks = [t for t in suite["tasks"] if not only or t["id"] == only][:limit]
     root = Path(out_dir) / f"workspaces-{int(time.time())}"
 
     for task in tasks:
-        task_id = task["id"]
-        workspace = Workspace(root / task_id)
-        seed_workspace(workspace, task.get("files"))
+        for repeat in range(max(1, repeats)):
+            task_id = task["id"] if repeats <= 1 else f"{task['id']}#{repeat + 1}"
+            workspace = Workspace(root / task_id.replace("#", "-"))
+            seed_workspace(workspace, task.get("files"))
 
-        # 每个任务使用独立记忆，避免一次运行指导下一次运行，否则测试套件会高估 Agent。
-        agent = Agent(
-            settings=settings,
-            llm=make_llm(task),
-            memory=InMemoryStore(HashingEmbedder(256)),
-            retriever=None,
-            trace=True,
-        )
-        facts = RunFacts()
-        bus = EventBus()
-        bus.subscribe(lambda event, sink=facts: _collect_facts(sink, event))
+            # 每个任务使用独立记忆，避免一次运行指导下一次运行，否则测试套件会高估 Agent。
+            agent = Agent(
+                settings=settings,
+                llm=make_llm(task),
+                memory=InMemoryStore(HashingEmbedder(256)),
+                retriever=None,
+                trace=True,
+            )
+            facts = RunFacts()
+            bus = EventBus()
+            bus.subscribe(lambda event, sink=facts: _collect_facts(sink, event))
 
-        print(f"→ {task_id}", flush=True)
-        result = agent.run(task["prompt"], workspace=workspace.root, bus=bus)
-        checks = [run_check(spec, workspace, result) for spec in task.get("checks", [])]
-        outcome = TaskOutcome(
-            id=task_id,
-            prompt=task["prompt"],
-            passed=all(c.passed for c in checks) and bool(checks),
-            checks=checks,
-            iterations=result.iterations,
-            duration_s=result.duration_s,
-            usd=result.usage.usd,
-            status=result.status.value,
-            summary=result.summary,
-            workspace=str(workspace.root),
-            error=result.error,
-            completion_status=result.completion_status,
-            faults=int(task.get("faults", 0) or 0),
-            facts=facts,
-        )
-        report.outcomes.append(outcome)
-        _print_outcome(outcome)
+            print(f"→ {task_id}", flush=True)
+            result = agent.run(task["prompt"], workspace=workspace.root, bus=bus)
+            checks = [
+                run_check(spec, workspace, result) for spec in task.get("checks", [])
+            ]
+            outcome = TaskOutcome(
+                id=task_id,
+                prompt=task["prompt"],
+                passed=all(c.passed for c in checks) and bool(checks),
+                checks=checks,
+                iterations=result.iterations,
+                duration_s=result.duration_s,
+                usd=result.usage.usd,
+                status=result.status.value,
+                summary=result.summary,
+                workspace=str(workspace.root),
+                error=result.error,
+                completion_status=result.completion_status,
+                faults=int(task.get("faults", 0) or 0),
+                facts=facts,
+            )
+            report.outcomes.append(outcome)
+            _print_outcome(outcome)
 
     if write:
         _write(report, out_dir)
@@ -539,7 +568,17 @@ def main(argv: list[str] | None = None) -> int:
             "Ablation runs are diagnostic and ignore --fail-under."
         ),
     )
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        metavar="N",
+        help="run each task N times (real-model ablations use 5); default 1.",
+    )
     args = parser.parse_args(argv)
+
+    if args.repeats < 1:
+        parser.error("--repeats must be at least 1")
 
     if args.ablation:
         reports = [
@@ -554,6 +593,7 @@ def main(argv: list[str] | None = None) -> int:
                     "event_replanning": ABLATIONS[group][1],
                 },
                 ablation=group,
+                repeats=args.repeats,
                 write=False,
             )
             for group in args.ablation
@@ -562,7 +602,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     report = run_suite(
-        args.suite, scripted=args.scripted, limit=args.limit, only=args.only, out_dir=args.out
+        args.suite,
+        scripted=args.scripted,
+        limit=args.limit,
+        only=args.only,
+        out_dir=args.out,
+        repeats=args.repeats,
     )
     print(
         f"\ncompletion {report.completion_rate:.0%} · "
