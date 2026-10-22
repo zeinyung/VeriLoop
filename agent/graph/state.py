@@ -22,6 +22,19 @@ from agent.graph.verification import (
 from agent.types import Observation, Plan, RunStatus, ToolResult, Usage
 
 
+class ReplanSnapshot(TypedDict):
+    """策略上一轮已消费的位置；不复用累计调用或无工具轮数字段。"""
+
+    iteration: int
+    step_id: str | None
+    step_evidence_version: int
+    evidence_count: int
+    workspace_version: int
+    step_progress_version: int
+    success_tool_seq: int
+    stagnant_rounds: int
+
+
 class AgentState(TypedDict, total=False):
     run_id: str
     task: str
@@ -58,6 +71,7 @@ class AgentState(TypedDict, total=False):
     files_changed_since_step: bool
     last_success_tool_seq: int
     digest_history: list[str]
+    replan_snapshot: ReplanSnapshot | None
 
     iterations: int
     replans: int
@@ -102,6 +116,7 @@ def initial_state(run_id: str, task: str) -> AgentState:
         files_changed_since_step=False,
         last_success_tool_seq=0,
         digest_history=[],
+        replan_snapshot=None,
         iterations=0,
         replans=0,
         idle_turns=0,
@@ -173,4 +188,6 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "files_changed_since_step": state.get("files_changed_since_step", False),
         "last_success_tool_seq": state.get("last_success_tool_seq", 0),
         "digest_history": state.get("digest_history", []),
+        "replan_snapshot": (dict(state["replan_snapshot"])
+                            if state.get("replan_snapshot") is not None else None),
     }

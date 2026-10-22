@@ -1,0 +1,196 @@
+"""R1–R6 确定性触发策略：纯函数，无 IO，不选择恢复动作或终止运行。"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from agent.graph.verification import ProgressSignal, VerificationResult
+from agent.types import ToolCall, ToolResult, Verdict
+from agent.utils import fingerprint
+
+if TYPE_CHECKING:
+    from agent.graph.state import AgentState, ReplanSnapshot
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReplanTrigger:
+    """需要重新评估的事实；trigger_key 不携带工具参数原文。"""
+
+    rule: Literal["R1", "R2", "R3", "R4", "R5", "R6"]
+    priority: int
+    trigger_key: str
+    reason: str
+
+
+def record_tool_outcomes(
+    counts: Mapping[str, int],
+    calls: Sequence[ToolCall],
+    results: Sequence[ToolResult],
+) -> dict[str, int]:
+    """按真实 call_id 配对计连续失败；同指纹成功清零，不使用 seen_calls。"""
+    updated = dict(counts)
+    arguments = {call.id: call for call in calls}
+    consumed: set[str] = set()
+    for result in results:
+        call = arguments.get(result.call_id)
+        if call is None or call.name != result.tool or result.call_id in consumed:
+            continue
+        consumed.add(result.call_id)
+        key = fingerprint(call.name, call.arguments)
+        if result.ok:
+            updated.pop(key, None)
+        else:
+            updated[key] = updated.get(key, 0) + 1
+    return updated
+
+
+def _progress(state: AgentState) -> bool:
+    signal = state.get("progress", ProgressSignal())
+    return bool(
+        signal.new_diagnostic_evidence
+        or signal.completed_step
+        or signal.newly_passing_tests > 0
+        or signal.read_only_progress
+    )
+
+
+def _snapshot(state: AgentState) -> ReplanSnapshot:
+    """只推算当前轮快照；调用者在 evaluate 后显式 record_round 才消费该轮。"""
+    previous = state.get("replan_snapshot")
+    iteration = state.get("iterations", 0)
+    if previous is not None and iteration <= previous["iteration"]:
+        return dict(previous)
+    plan = state.get("plan")
+    step = plan.current if plan else None
+    step_id = step.id if step else None
+    same_step = previous is not None and previous["step_id"] == step_id
+    evidence_count = len(state.get("evidence", []))
+    evidence_version = state.get("evidence_version", 0)
+    success_seq = state.get("last_success_tool_seq", 0)
+    results = state.get("last_results", [])
+    # 只读成功本身不算进展；取得新诊断由 ProgressSignal 明确表达。
+    readonly_success = bool(results) and all(
+        result.ok and result.metadata.get("mutating") is False for result in results
+    )
+    quiet = bool(
+        step is not None
+        and iteration > 0
+        and not _progress(state)
+        and not state.get("files_changed_since_step", False)
+        and state.get("workspace_version", 0) == (previous["workspace_version"] if previous else 0)
+        and state.get("step_progress_version", 0)
+        == (previous["step_progress_version"] if previous else 0)
+        and not _fresh_evidence(state)
+        and (readonly_success or success_seq == (previous["success_tool_seq"] if previous else 0))
+    )
+    return {
+        "iteration": iteration,
+        "step_id": step_id,
+        "step_evidence_version": (
+            previous["step_evidence_version"] if same_step else evidence_version
+        ),
+        "evidence_count": evidence_count,
+        "workspace_version": state.get("workspace_version", 0),
+        "step_progress_version": state.get("step_progress_version", 0),
+        "success_tool_seq": success_seq,
+        "stagnant_rounds": ((previous["stagnant_rounds"] if same_step else 0) + 1 if quiet else 0),
+    }
+
+
+def _fresh_evidence(state: AgentState) -> list[VerificationResult]:
+    previous = state.get("replan_snapshot")
+    start = previous["evidence_count"] if previous else 0
+    evidence = state.get("evidence", [])
+    consumed = {item.id for item in evidence[:start]}
+    return [item for item in evidence[start:] if item.id not in consumed]
+
+
+def record_round(state: AgentState) -> AgentState:
+    """evaluate 后提交纯状态增量；同一轮重复消费幂等，不修改输入。"""
+    snapshot = _snapshot(state)
+    signature = state.get("last_failure_signature", "")
+    fresh = _fresh_evidence(state)
+    if fresh:
+        failures = [item for item in fresh if item.status == "failed" and not item.agent_initiated]
+        signature = failures[-1].failure_signature if failures else ""
+    return {"replan_snapshot": snapshot, "last_failure_signature": signature}
+
+
+def _select(state: AgentState) -> ReplanTrigger | None:
+    if state.get("finished", False):
+        return None
+    plan = state.get("plan")
+    step = plan.current if plan else None
+    step_id = step.id if step else "no-step"
+    observation = state.get("last_observation")
+    if observation is not None and observation.verdict is Verdict.REPLAN:
+        return ReplanTrigger("R5", 1, f"R5:{step_id}", "observer requested reassessment")
+    previous = state.get("replan_snapshot")
+    for latest in _fresh_evidence(state):
+        signature = latest.failure_signature
+        if (
+            latest.status == "failed"
+            and not latest.agent_initiated
+            and signature
+            and signature == state.get("last_failure_signature", "")
+        ):
+            return ReplanTrigger(
+                "R3", 2, f"R3:{signature}", "new evidence repeats the same failure"
+            )
+    signal = state.get("progress", ProgressSignal())
+    history = state.get("digest_history", [])
+    if (
+        signal.oscillating_changes
+        and not _progress(state)
+        and len(history) >= 3
+        and history[-3]
+        and history[-2]
+        and history[-3] == history[-1]
+        and history[-3] != history[-2]
+    ):
+        digest = hashlib.sha256("\0".join(sorted({history[-3], history[-2]})).encode()).hexdigest()
+        return ReplanTrigger(
+            "R6", 2, f"R6:{digest}", "protected contents cycle without improvement"
+        )
+    for key, count in sorted(state.get("consecutive_failures", {}).items()):
+        if count >= 2:
+            digest = hashlib.sha256(key.encode()).hexdigest()
+            tool = key.split(":", 1)[0]
+            return ReplanTrigger(
+                "R1", 3, f"R1:{tool}:{digest}", "identical tool attempt failed twice"
+            )
+    if (
+        step is not None
+        and step.attempts >= 3
+        and previous is not None
+        and previous["step_id"] == step.id
+        and state.get("evidence_version", 0) <= previous["step_evidence_version"]
+    ):
+        return ReplanTrigger(
+            "R2", 4, f"R2:{step.id}", "step retried without evidence version progress"
+        )
+    if step is not None and _snapshot(state)["stagnant_rounds"] >= 2:
+        return ReplanTrigger("R4", 5, f"R4:{step.id}", "two rounds without productive progress")
+    return None
+
+
+def evaluate(state: AgentState) -> ReplanTrigger | None:
+    """按 R5 > R3/R6 > R1 > R2 > R4 选取；同级稳定选 R3，第三次只抑制。"""
+    trigger = _select(state)
+    if trigger is not None and state.get("replan_reasons", []).count(trigger.trigger_key) < 2:
+        return trigger
+    return None
+
+
+def suppressed_trigger(state: AgentState) -> ReplanTrigger | None:
+    """返回被抑制的事实供未来路由发事件；策略自身不执行 IO 或降级绕过抑制。"""
+    trigger = _select(state)
+    if trigger is not None and state.get("replan_reasons", []).count(trigger.trigger_key) >= 2:
+        return trigger
+    return None
