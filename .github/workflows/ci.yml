@@ -81,6 +81,11 @@ jobs:
       # --scripted exercises the harness and the graders, not the model. The
       # real suite is run by hand against a live key; see docs/evals.md.
       - run: python -m evals.runner --suite evals/tasks/core.yaml --scripted || true
+      # The verification counterexamples are the regression gate: if any of the
+      # negative scenarios becomes verified (or the corrected resubmission is
+      # locked out), this step fails the job. No `|| true` on purpose.
+      - name: verification counterexamples (hard gate)
+        run: python -m evals.runner --suite evals/tasks/verification.yaml --scripted
       - uses: actions/upload-artifact@v4
         with:
           name: eval-report

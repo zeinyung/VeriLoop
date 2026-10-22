@@ -23,8 +23,10 @@ from typing import Any
 import yaml
 
 from agent.config import get_settings
+from agent.llm.base import LLMResponse
 from agent.loop import Agent
 from agent.tools.sandbox import Workspace
+from agent.types import ToolCall
 from evals.graders import CheckResult, run_check
 
 
@@ -128,6 +130,48 @@ def load_suite(path: Path) -> dict[str, Any]:
     return data
 
 
+def build_scripted_client(script: list[dict[str, Any]]) -> Any:
+    """把任务里的确定性脚本转成 ScriptedClient 队列；只在 --scripted 下使用。
+
+    脚本条目是模型响应的明文形式：plan/observe/judge 存 JSON 对象，tool 存一次
+    工具调用，text 存一段纯文本。这样反例集可以离线重放，且不需要真实 API Key。
+    """
+    from agent.llm.scripted import ScriptedClient
+
+    queue: list[LLMResponse] = []
+    for step in script:
+        if not isinstance(step, dict):
+            raise ValueError(f"script step must be a mapping: {step!r}")
+        if "tool" in step:
+            queue.append(
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            name=str(step["tool"]),
+                            arguments=dict(step.get("args", {})),
+                        )
+                    ]
+                )
+            )
+        elif "text" in step:
+            queue.append(LLMResponse(text=str(step["text"])))
+        elif "plan" in step:
+            queue.append(LLMResponse(text=json.dumps(step["plan"])))
+        elif "observe" in step:
+            queue.append(LLMResponse(text=json.dumps(step["observe"])))
+        elif "judge" in step:
+            queue.append(LLMResponse(text=json.dumps(step["judge"])))
+        else:
+            raise ValueError(f"unknown script step keys: {sorted(step)}")
+    return ScriptedClient(queue=queue)
+
+
+def _demo_client() -> Any:
+    from agent.llm.scripted import ScriptedClient
+
+    return ScriptedClient.demo()
+
+
 def seed_workspace(workspace: Workspace, files: dict[str, str] | None) -> None:
     for relative, content in (files or {}).items():
         workspace.write(relative, content)
@@ -144,14 +188,13 @@ def run_suite(
     suite = load_suite(suite_path)
     settings = get_settings()
 
-    def make_llm():
+    def make_llm(task: dict[str, Any]):
         # 每个任务使用全新客户端：脚本化客户端带有状态，共享会让任务 1 消耗任务 2
         # 所需的脚本内容。
         if not scripted:
             return None
-        from agent.llm.scripted import ScriptedClient
-
-        return ScriptedClient.demo()
+        script = task.get("script")
+        return build_scripted_client(script) if script else _demo_client()
 
     from agent.memory.embeddings import HashingEmbedder
     from agent.memory.store import InMemoryStore
@@ -173,7 +216,7 @@ def run_suite(
         # 每个任务使用独立记忆，避免一次运行指导下一次运行，否则测试套件会高估 Agent。
         agent = Agent(
             settings=settings,
-            llm=make_llm(),
+            llm=make_llm(task),
             memory=InMemoryStore(HashingEmbedder(256)),
             retriever=None,
             trace=True,

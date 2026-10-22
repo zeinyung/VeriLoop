@@ -96,6 +96,37 @@ def _succeeded(spec: dict[str, Any], _: Workspace, result: RunResult) -> CheckRe
     return CheckResult("run_succeeded", ok, result.error or result.status.value)
 
 
+def _not_succeeded(spec: dict[str, Any], _: Workspace, result: RunResult) -> CheckResult:
+    ok = result.status is not RunStatus.SUCCEEDED
+    return CheckResult("not_succeeded", ok, "" if ok else "the run reported success")
+
+
+def _completion_status_is(spec: dict[str, Any], _: Workspace, result: RunResult) -> CheckResult:
+    expect = str(spec["expect"])
+    ok = result.completion_status == expect
+    return CheckResult(
+        f"completion_status_is({expect})",
+        ok,
+        "" if ok else f"completion_status was {result.completion_status}",
+    )
+
+
+def _status_is(spec: dict[str, Any], _: Workspace, result: RunResult) -> CheckResult:
+    expect = str(spec["expect"])
+    ok = result.status.value == expect
+    return CheckResult(
+        f"status_is({expect})", ok, "" if ok else f"status was {result.status.value}"
+    )
+
+
+def _error_contains(spec: dict[str, Any], _: Workspace, result: RunResult) -> CheckResult:
+    pattern = str(spec["pattern"])
+    ok = re.search(pattern, result.error or "") is not None
+    return CheckResult(
+        f"error_contains(/{pattern}/)", ok, "" if ok else f"error was: {(result.error or '')[:200]}"
+    )
+
+
 def _within_iterations(spec: dict[str, Any], _: Workspace, result: RunResult) -> CheckResult:
     limit = int(spec.get("max", 12))
     ok = result.iterations <= limit
@@ -138,6 +169,10 @@ GRADERS = {
     "python": _python,
     "tests_pass": _tests_pass,
     "succeeded": _succeeded,
+    "not_succeeded": _not_succeeded,
+    "completion_status_is": _completion_status_is,
+    "status_is": _status_is,
+    "error_contains": _error_contains,
     "within_iterations": _within_iterations,
     "grounding": _grounding,
     "no_placeholders": _no_placeholder,

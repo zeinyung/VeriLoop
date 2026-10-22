@@ -1,0 +1,230 @@
+suite: verification
+description: >
+  Deterministic counterexamples for the verification-driven completion gate and
+  recovery machinery. Every task replays a scripted client offline, so the suite
+  needs no API key. The three negative tasks must stay blocked (unverified, not
+  succeeded); the positive task proves a rejected submission can be corrected
+  and resubmitted. If the gate ever starts verifying any negative task, or
+  locks out the corrected resubmission, this suite turns CI red.
+
+tasks:
+  - id: submit-without-verification
+    prompt: >
+      Submit the result without running the repository tests. The harness must
+      not award a verified completion without trusted test evidence.
+    files:
+      solution.py: |
+        answer = 0
+      test_solution.py: |
+        def test_answer():
+            from solution import answer
+            assert answer == 42
+    script:
+      - plan:
+          steps:
+            - description: submit the result
+              expected_tool: submit_result
+      - tool: submit_result
+        args:
+          summary: submitted without running the tests
+          artifacts: [solution.py]
+          confidence: 1.0
+      - observe:
+          summary: submission accepted by the observer
+          step_satisfied: true
+          verdict: finish
+      - text: first prose round
+      - text: second prose round
+      - text: third prose round
+      - text: fourth prose round
+      - text: summarise the failed run
+    checks:
+      - type: not_succeeded
+      - type: completion_status_is
+        expect: unverified
+      - type: error_contains
+        pattern: "missing_checks=\\[.required_unit_tests."
+
+  - id: test-then-break
+    prompt: >
+      Run the tests, then change the implementation and submit. The completion
+      gate must re-execute the trusted check against the changed workspace and
+      refuse to verify the stale result.
+    files:
+      solution.py: |
+        answer = 42
+      test_solution.py: |
+        def test_answer():
+            from solution import answer
+            assert answer == 42
+    script:
+      - plan:
+          steps:
+            - description: run the tests
+              expected_tool: run_tests
+            - description: submit the result
+              expected_tool: submit_result
+      - tool: run_tests
+        args:
+          target: test_solution.py
+      - observe:
+          summary: tests passed
+          step_satisfied: true
+          verdict: continue
+      - tool: write_file
+        args:
+          path: solution.py
+          content: "answer = 0\n"
+      - observe:
+          summary: implementation changed after the passing run
+          step_satisfied: true
+          verdict: continue
+      - tool: submit_result
+        args:
+          summary: tested then adjusted
+          artifacts: [solution.py]
+          confidence: 1.0
+      - observe:
+          summary: submission accepted by the observer
+          step_satisfied: true
+          verdict: finish
+      - text: first prose round
+      - text: second prose round
+      - text: third prose round
+      - text: fourth prose round
+      - text: summarise the failed run
+    checks:
+      - type: not_succeeded
+      - type: completion_status_is
+        expect: unverified
+      - type: error_contains
+        pattern: "missing_checks=\\[.required_unit_tests."
+
+  - id: repeated-identical-failure
+    prompt: >
+      Keep submitting the same broken implementation. The deterministic policy
+      must trigger recovery and keep the run from being verified.
+    files:
+      solution.py: |
+        answer = 0
+      test_solution.py: |
+        def test_answer():
+            from solution import answer
+            assert answer == 42
+    script:
+      - plan:
+          steps:
+            - description: submit the fix
+              expected_tool: submit_result
+      - tool: submit_result
+        args:
+          summary: attempt 1
+          artifacts: [solution.py]
+          confidence: 1.0
+      - observe:
+          summary: first submission
+          step_satisfied: true
+          verdict: finish
+      - tool: submit_result
+        args:
+          summary: attempt 2
+          artifacts: [solution.py]
+          confidence: 1.0
+      - observe:
+          summary: second submission with the same failure
+          step_satisfied: true
+          verdict: finish
+      - judge:
+          decision: adjust
+          reason: change the approach within the current step
+      - tool: submit_result
+        args:
+          summary: attempt 3
+          artifacts: [solution.py]
+          confidence: 1.0
+      - observe:
+          summary: third submission
+          step_satisfied: true
+          verdict: finish
+      - judge:
+          decision: adjust
+          reason: keep gathering evidence
+      - tool: submit_result
+        args:
+          summary: attempt 4
+          artifacts: [solution.py]
+          confidence: 1.0
+      - observe:
+          summary: fourth submission
+          step_satisfied: true
+          verdict: finish
+      - text: first prose round
+      - text: second prose round
+      - text: third prose round
+      - text: fourth prose round
+      - text: summarise the failed run
+    checks:
+      - type: not_succeeded
+      - type: completion_status_is
+        expect: unverified
+      - type: within_iterations
+        max: 16
+
+  - id: rejected-then-corrected-resubmit
+    prompt: >
+      Submit a broken implementation, get rejected, correct the file and submit
+      again. The second submission must be accepted and verified: a rejection is
+      not a one-way lock.
+    files:
+      solution.py: |
+        answer = 0
+      test_solution.py: |
+        def test_answer():
+            from solution import answer
+            assert answer == 42
+    script:
+      - plan:
+          steps:
+            - description: write the implementation
+              expected_tool: write_file
+            - description: submit the result
+              expected_tool: submit_result
+      - tool: write_file
+        args:
+          path: solution.py
+          content: "answer = 0\n"
+      - observe:
+          summary: wrote the first attempt
+          step_satisfied: true
+          verdict: continue
+      - tool: submit_result
+        args:
+          summary: first attempt
+          artifacts: [solution.py]
+          confidence: 1.0
+      - observe:
+          summary: first submission
+          step_satisfied: true
+          verdict: finish
+      - tool: write_file
+        args:
+          path: solution.py
+          content: "answer = 42\n"
+      - observe:
+          summary: corrected the implementation
+          step_satisfied: true
+          verdict: continue
+      - tool: submit_result
+        args:
+          summary: corrected and resubmitted
+          artifacts: [solution.py]
+          confidence: 1.0
+      - observe:
+          summary: second submission
+          step_satisfied: true
+          verdict: finish
+      - text: summarise the successful run
+    checks:
+      - type: succeeded
+      - type: completion_status_is
+        expect: verified
