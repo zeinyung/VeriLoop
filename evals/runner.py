@@ -25,9 +25,28 @@ import yaml
 from agent.config import get_settings
 from agent.llm.base import LLMResponse
 from agent.loop import Agent
+from agent.observability.events import Event, EventBus, EventType
 from agent.tools.sandbox import Workspace
 from agent.types import ToolCall
 from evals.graders import CheckResult, run_check
+
+
+@dataclass
+class RunFacts:
+    """单次运行从事件总线收集的验证/恢复事实；指标只读这些事件，不猜状态。"""
+
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    completions: list[dict[str, Any]] = field(default_factory=list)
+    recoveries: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _collect_facts(facts: RunFacts, event: Event) -> None:
+    if event.type is EventType.VERIFICATION_RECORDED:
+        facts.evidence.append(dict(event.data))
+    elif event.type is EventType.COMPLETION_DECIDED:
+        facts.completions.append(dict(event.data))
+    elif event.type is EventType.RECOVERY_DECIDED:
+        facts.recoveries.append(dict(event.data))
 
 
 @dataclass
@@ -43,6 +62,9 @@ class TaskOutcome:
     summary: str
     workspace: str
     error: str | None = None
+    completion_status: str = "unverified"
+    faults: int = 0
+    facts: RunFacts = field(default_factory=RunFacts)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -54,9 +76,14 @@ class TaskOutcome:
             "duration_s": self.duration_s,
             "usd": self.usd,
             "status": self.status,
+            "completion_status": self.completion_status,
+            "faults": self.faults,
             "summary": self.summary,
             "workspace": self.workspace,
             "error": self.error,
+            "evidence": self.facts.evidence,
+            "completions": self.facts.completions,
+            "recoveries": self.facts.recoveries,
         }
 
 
@@ -66,6 +93,9 @@ class Report:
     started_at: str
     model: str
     outcomes: list[TaskOutcome] = field(default_factory=list)
+    ablation: str = "D"
+    evidence_gate: bool = True
+    event_replanning: bool = True
 
     @property
     def completion_rate(self) -> float:
@@ -83,16 +113,118 @@ class Report:
             return 0.0
         return round(sum(1 for c in judged if c.passed) / len(judged), 4)
 
+    @property
+    def external_resolved_rate(self) -> float:
+        """外部 grader（任务 checks）判为解决的运行比例，等同于 completion_rate。"""
+        return self.completion_rate
+
+    @property
+    def false_success_rate(self) -> float:
+        """无有效证据却报成功的运行比例；门控关的消融组会明显更高。"""
+        if not self.outcomes:
+            return 0.0
+        false_success = sum(
+            1
+            for o in self.outcomes
+            if o.status == "succeeded" and o.completion_status != "verified"
+        )
+        return round(false_success / len(self.outcomes), 4)
+
+    @property
+    def stale_evidence_rate(self) -> float:
+        """完成时最后一条证据的工作区版本与完成结论版本不一致的比例。"""
+        completed = [
+            o for o in self.outcomes
+            if o.completion_status in {"verified", "executed_only"}
+        ]
+        if not completed:
+            return 0.0
+        stale = 0
+        for outcome in completed:
+            evidence = outcome.facts.evidence[-1] if outcome.facts.evidence else None
+            decision = (
+                outcome.facts.completions[-1] if outcome.facts.completions else None
+            )
+            if (
+                evidence is None
+                or decision is None
+                or evidence.get("workspace_version") != decision.get("workspace_version")
+            ):
+                stale += 1
+        return round(stale / len(completed), 4)
+
+    @property
+    def recovery_rate(self) -> float | None:
+        """注入故障（任务声明 faults）后最终成功的比例；无注入任务时为 None。"""
+        injected = [o for o in self.outcomes if o.faults > 0]
+        if not injected:
+            return None
+        return round(sum(1 for o in injected if o.status == "succeeded") / len(injected), 4)
+
+    @property
+    def isolation_violations(self) -> int:
+        """带保护问题的证据条数（G9 事实），不是“检查是否跑过”的替代。"""
+        return sum(
+            1
+            for outcome in self.outcomes
+            for evidence in outcome.facts.evidence
+            if evidence.get("protection_issues")
+        )
+
+    @property
+    def block_rate(self) -> float | None:
+        """风险拦截率：P6 未接线，明确返回 None，不用 0 冒充已测量。"""
+        return None
+
+    @property
+    def context_overflow_count(self) -> int | None:
+        """上下文溢出计数：P4 未接线，明确返回 None，不用 0 冒充已测量。"""
+        return None
+
+    @property
+    def completion_cells(self) -> dict[str, int]:
+        """3×2 六格：completion_status × 外部 grader 判定。"""
+        cells = {
+            f"{status}+{resolved}": 0
+            for status in ("verified", "executed_only", "unverified")
+            for resolved in ("resolved", "not_resolved")
+        }
+        for outcome in self.outcomes:
+            status = (
+                outcome.completion_status
+                if outcome.completion_status in {"verified", "executed_only", "unverified"}
+                else "unverified"
+            )
+            resolved = "resolved" if outcome.passed else "not_resolved"
+            cells[f"{status}+{resolved}"] += 1
+        return cells
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "suite": self.suite,
             "started_at": self.started_at,
             "model": self.model,
+            "ablation": self.ablation,
+            "evidence_gate": self.evidence_gate,
+            "event_replanning": self.event_replanning,
             "tasks": len(self.outcomes),
             "completion_rate": self.completion_rate,
+            "external_resolved_rate": self.external_resolved_rate,
             "grounding_rate": self.grounding_rate,
+            "false_success_rate": self.false_success_rate,
+            "stale_evidence_rate": self.stale_evidence_rate,
+            "recovery_rate": self.recovery_rate,
+            "isolation_violations": self.isolation_violations,
+            "block_rate": self.block_rate,
+            "context_overflow_count": self.context_overflow_count,
+            "completion_cells": self.completion_cells,
             "avg_iterations": round(
                 statistics.fmean([o.iterations for o in self.outcomes]), 2
+            )
+            if self.outcomes
+            else 0.0,
+            "avg_duration_s": round(
+                statistics.fmean([o.duration_s for o in self.outcomes]), 2
             )
             if self.outcomes
             else 0.0,
@@ -101,24 +233,42 @@ class Report:
         }
 
     def as_markdown(self) -> str:
+        recovery = "n/a" if self.recovery_rate is None else f"{self.recovery_rate:.0%}"
         lines = [
-            f"# eval report - {self.suite}",
+            f"# eval report - {self.suite} (ablation {self.ablation})",
             "",
             f"- model: `{self.model}`",
             f"- run at: {self.started_at}",
+            f"- factors: evidence_gate={self.evidence_gate}, "
+            f"event_replanning={self.event_replanning}",
             f"- completion rate: **{self.completion_rate:.0%}** "
             f"({sum(1 for o in self.outcomes if o.passed)}/{len(self.outcomes)})",
+            f"- external resolved rate: **{self.external_resolved_rate:.0%}**",
+            f"- false success rate: **{self.false_success_rate:.0%}**",
+            f"- stale evidence rate: **{self.stale_evidence_rate:.0%}**",
+            f"- recovery rate: **{recovery}**",
+            f"- isolation violations: **{self.isolation_violations}**",
+            "- block rate: n/a (risk policy not wired until P6)",
+            "- context overflow count: n/a (context budget not wired until P4)",
             f"- grounding rate: **{self.grounding_rate:.0%}**",
             f"- spend: ${sum(o.usd for o in self.outcomes):.4f}",
             "",
-            "| task | result | steps | time | failing checks |",
-            "| --- | --- | --- | --- | --- |",
+            "| completion_status | external resolved | count |",
+            "| --- | --- | --- |",
         ]
+        for cell, count in self.completion_cells.items():
+            status, resolved = cell.split("+", 1)
+            lines.append(f"| {status} | {resolved.replace('_', ' ')} | {count} |")
+        lines.extend([
+            "",
+            "| task | result | completion | steps | time | failing checks |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ])
         for o in self.outcomes:
             failed = ", ".join(c.name for c in o.checks if not c.passed) or "-"
             lines.append(
-                f"| `{o.id}` | {'pass' if o.passed else 'fail'} | {o.iterations} | "
-                f"{o.duration_s:.1f}s | {failed} |"
+                f"| `{o.id}` | {'pass' if o.passed else 'fail'} | {o.completion_status} | "
+                f"{o.iterations} | {o.duration_s:.1f}s | {failed} |"
             )
         return "\n".join(lines) + "\n"
 
@@ -184,9 +334,12 @@ def run_suite(
     limit: int | None = None,
     only: str | None = None,
     out_dir: Path = Path("eval_reports"),
+    settings_override: dict[str, Any] | None = None,
+    ablation: str = "D",
+    write: bool = True,
 ) -> Report:
     suite = load_suite(suite_path)
-    settings = get_settings()
+    settings = get_settings().model_copy(update=settings_override or {})
 
     def make_llm(task: dict[str, Any]):
         # 每个任务使用全新客户端：脚本化客户端带有状态，共享会让任务 1 消耗任务 2
@@ -203,6 +356,9 @@ def run_suite(
         suite=suite.get("suite", suite_path.stem),
         started_at=datetime.now(UTC).isoformat(timespec="seconds"),
         model="scripted" if scripted else settings.model,
+        ablation=ablation,
+        evidence_gate=settings.evidence_gate,
+        event_replanning=settings.event_replanning,
     )
 
     tasks = [t for t in suite["tasks"] if not only or t["id"] == only][:limit]
@@ -221,9 +377,12 @@ def run_suite(
             retriever=None,
             trace=True,
         )
+        facts = RunFacts()
+        bus = EventBus()
+        bus.subscribe(lambda event, sink=facts: _collect_facts(sink, event))
 
         print(f"→ {task_id}", flush=True)
-        result = agent.run(task["prompt"], workspace=workspace.root)
+        result = agent.run(task["prompt"], workspace=workspace.root, bus=bus)
         checks = [run_check(spec, workspace, result) for spec in task.get("checks", [])]
         outcome = TaskOutcome(
             id=task_id,
@@ -237,11 +396,15 @@ def run_suite(
             summary=result.summary,
             workspace=str(workspace.root),
             error=result.error,
+            completion_status=result.completion_status,
+            faults=int(task.get("faults", 0) or 0),
+            facts=facts,
         )
         report.outcomes.append(outcome)
         _print_outcome(outcome)
 
-    _write(report, out_dir)
+    if write:
+        _write(report, out_dir)
     return report
 
 
@@ -263,12 +426,89 @@ def _write(report: Report, out_dir: Path) -> None:
     print(f"\nreport: {md_path}")
 
 
+ABLATIONS: dict[str, tuple[bool, bool]] = {
+    "A": (False, False),
+    "B": (True, False),
+    "C": (False, True),
+    "D": (True, True),
+}
+
+
+def _ablation_markdown(reports: list[Report]) -> str:
+    lines = [
+        "# ablation report (2x2: evidence gate x event replanning)",
+        "",
+        "| group | evidence gate | event replanning | completion | external resolved "
+        "| false success | stale evidence | recovery | avg steps | spend |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for report in reports:
+        recovery = "n/a" if report.recovery_rate is None else f"{report.recovery_rate:.0%}"
+        lines.append(
+            f"| {report.ablation} | {'on' if report.evidence_gate else 'off'} "
+            f"| {'on' if report.event_replanning else 'off'} "
+            f"| {report.completion_rate:.0%} | {report.external_resolved_rate:.0%} "
+            f"| {report.false_success_rate:.0%} | {report.stale_evidence_rate:.0%} "
+            f"| {recovery} | {report.as_dict()['avg_iterations']} "
+            f"| ${sum(o.usd for o in report.outcomes):.4f} |"
+        )
+    for report in reports:
+        lines.extend([
+            "",
+            f"## group {report.ablation} - 3x2 completion cells",
+            "",
+            "| completion_status | external resolved | count |",
+            "| --- | --- | --- |",
+        ])
+        for cell, count in report.completion_cells.items():
+            status, resolved = cell.split("+", 1)
+            lines.append(f"| {status} | {resolved.replace('_', ' ')} | {count} |")
+        lines.extend([
+            "",
+            "| task | result | completion | steps | failing checks |",
+            "| --- | --- | --- | --- | --- |",
+        ])
+        for outcome in report.outcomes:
+            failed = ", ".join(c.name for c in outcome.checks if not c.passed) or "-"
+            lines.append(
+                f"| `{outcome.id}` | {'pass' if outcome.passed else 'fail'} "
+                f"| {outcome.completion_status} | {outcome.iterations} | {failed} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def _write_ablation(reports: list[Report], out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    md_path = out_dir / f"ablation-{stamp}.md"
+    json_path = out_dir / f"ablation-{stamp}.json"
+    md_path.write_text(_ablation_markdown(reports), encoding="utf-8")
+    json_path.write_text(
+        json.dumps([r.as_dict() for r in reports], indent=2), encoding="utf-8"
+    )
+    print(_ablation_markdown(reports))
+    print(f"ablation report: {md_path}")
+
+
 def _completion_rate(value: str) -> float:
     """`--fail-under` 的取值校验；只接受 0.0–1.0 的完成率阈值。"""
     rate = float(value)
     if not 0.0 <= rate <= 1.0:
         raise argparse.ArgumentTypeError("must be between 0.0 and 1.0")
     return rate
+
+
+def _ablation_groups(value: str) -> list[str]:
+    """`--ablation` 接受 A/B/C/D、逗号组合或 all。"""
+    if value.strip().lower() == "all":
+        return list(ABLATIONS)
+    groups = [part.strip().upper() for part in value.split(",") if part.strip()]
+    unknown = [group for group in groups if group not in ABLATIONS]
+    if not groups or unknown:
+        raise argparse.ArgumentTypeError(
+            f"unknown ablation group(s): {', '.join(unknown) or '(none)'}"
+        )
+    return groups
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -288,7 +528,38 @@ def main(argv: list[str] | None = None) -> int:
             "CI pins 1.0; a lower local value keeps the report without failing."
         ),
     )
+    parser.add_argument(
+        "--ablation",
+        type=_ablation_groups,
+        default=None,
+        metavar="GROUPS",
+        help=(
+            "run the 2x2 ablation (A/B/C/D or all): A=gate off+replan off, "
+            "B=gate on+replan off, C=gate off+replan on, D=both on. "
+            "Ablation runs are diagnostic and ignore --fail-under."
+        ),
+    )
     args = parser.parse_args(argv)
+
+    if args.ablation:
+        reports = [
+            run_suite(
+                args.suite,
+                scripted=args.scripted,
+                limit=args.limit,
+                only=args.only,
+                out_dir=args.out,
+                settings_override={
+                    "evidence_gate": ABLATIONS[group][0],
+                    "event_replanning": ABLATIONS[group][1],
+                },
+                ablation=group,
+                write=False,
+            )
+            for group in args.ablation
+        ]
+        _write_ablation(reports, args.out)
+        return 0
 
     report = run_suite(
         args.suite, scripted=args.scripted, limit=args.limit, only=args.only, out_dir=args.out

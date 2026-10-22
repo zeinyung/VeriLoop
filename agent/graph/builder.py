@@ -21,6 +21,7 @@ from agent.graph.replan_policy import evaluate, record_round, suppressed_trigger
 from agent.graph.state import AgentState, note
 from agent.graph.verification import (
     CheckSpec,
+    CompletionDecision,
     CompletionGate,
     ProgressSignal,
     RecoveryDecision,
@@ -32,9 +33,20 @@ from agent.types import RunStatus, StepStatus, ToolResult, Verdict
 __all__ = ["build_graph", "over_budget"]
 
 
-def build_graph(deps: Deps, *, required_checks: list[CheckSpec] | None = None) -> Any:
+def build_graph(
+    deps: Deps,
+    *,
+    required_checks: list[CheckSpec] | None = None,
+    evidence_gate: bool | None = None,
+    event_replanning: bool | None = None,
+) -> Any:
+    """构建状态图；两个消融因子只供 P8 评测使用，默认跟随配置（全开）。"""
     nodes = Nodes(deps)
     settings = deps.settings
+    gate_enabled = settings.evidence_gate if evidence_gate is None else evidence_gate
+    replan_enabled = (
+        settings.event_replanning if event_replanning is None else event_replanning
+    )
     gate = CompletionGate(deps.ctx, required_checks if required_checks is not None
                           else build_required_checks(deps.ctx.workspace.root))
     judge = RecoveryJudge(deps)
@@ -95,15 +107,37 @@ def build_graph(deps: Deps, *, required_checks: list[CheckSpec] | None = None) -
 
     def completion(state: AgentState) -> AgentState:
         plan = state.get("plan")
-        updates = gate.evaluate(state, execute=bool(plan and plan.complete)
-                                and all(result.ok for result in state.get("last_results", [])))
+        observation = state.get("last_observation")
+        results = list(state.get("last_results", []))
+        if gate_enabled:
+            updates = gate.evaluate(
+                state, execute=bool(plan and plan.complete)
+                and all(result.ok for result in results)
+            )
+        else:
+            # P8-1 消融基线（组 A/C）：不执行可信检查，只按 P1-3 之前的
+            # “观察者判定完成或计划走完”语义收尾，结论固定为 unverified。
+            finished = bool(
+                (observation is not None and observation.verdict is Verdict.FINISH)
+                or (plan is not None and plan.complete)
+            )
+            updates = AgentState(
+                completion=CompletionDecision(
+                    allowed=finished,
+                    status="unverified",
+                    reasons=["evidence gate disabled (ablation baseline)"],
+                    evidence_ids=[],
+                )
+            )
+            if finished:
+                updates.update(finished=True, status=RunStatus.SUCCEEDED)
         # 策略需要原始本批结果，但返回通道仍遵循 gate 的清空结果。
-        current = AgentState(**{**state, **updates, "last_results": state.get("last_results", [])})
+        current = AgentState(**{**state, **updates, "last_results": results})
         updates.update(record_terminal_round(current))
         current.update(updates)
-        current["last_results"] = state.get("last_results", [])
+        current["last_results"] = results
         updates["recovery_trigger"] = None
-        updates["recovery_results"] = list(state.get("last_results", []))
+        updates["recovery_results"] = list(results)
         observation = current.get("last_observation")
         if observation is not None and observation.step_id and current.get("plan"):
             attempted = next((step for step in current["plan"].steps
@@ -120,7 +154,7 @@ def build_graph(deps: Deps, *, required_checks: list[CheckSpec] | None = None) -
         stop = terminal_reason(current, settings)
         if not current.get("finished") and stop:
             updates["program_stop_reason"] = stop
-        elif not current.get("finished"):
+        elif not current.get("finished") and replan_enabled:
             trigger = evaluate(current)
             suppressed = suppressed_trigger(current)
             if suppressed is not None:
@@ -141,6 +175,9 @@ def build_graph(deps: Deps, *, required_checks: list[CheckSpec] | None = None) -
         return updates
 
     def finalize(state: AgentState) -> AgentState:
+        if not gate_enabled:
+            # 消融基线没有可信检查可跑；halt/finished 的状态已由前面的节点定好。
+            return AgentState()
         return gate.evaluate(state, final=True)
 
     def halt(state: AgentState) -> AgentState:

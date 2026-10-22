@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     oscillation_rounds: int = 3
     usd_budget: float = Field(default=1.50, ge=0)
 
+    # --- 消融开关（P8-1 的 2×2 因子；默认全开，不影响正常运行） ----------
+    evidence_gate: bool = True
+    event_replanning: bool = True
+
     # --- 沙箱 --------------------------------------------------------------
     workspace_root: Path = Path("./workspaces")
     sandbox: Literal["docker", "local"] = "docker"

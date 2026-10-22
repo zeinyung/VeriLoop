@@ -104,6 +104,7 @@ tasks:
     prompt: >
       Keep submitting the same broken implementation. The deterministic policy
       must trigger recovery and keep the run from being verified.
+    faults: 1  # 脚本注入一次故障（反复同错），用作 recovery_rate 的分母
     files:
       solution.py: |
         answer = 0
@@ -175,6 +176,7 @@ tasks:
       Submit a broken implementation, get rejected, correct the file and submit
       again. The second submission must be accepted and verified: a rejection is
       not a one-way lock.
+    faults: 1  # 脚本注入一次故障（首次提交被拒），用作 recovery_rate 的分母
     files:
       solution.py: |
         answer = 0
