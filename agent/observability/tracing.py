@@ -11,16 +11,58 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from agent.observability.events import Event, EventBus
+if TYPE_CHECKING:
+    from agent.observability.events import Event, EventBus
 
 log = logging.getLogger(__name__)
+
+MAX_TRACE_VALUE = 2000
+_SENSITIVE_KEY = re.compile(r"api[_-]?key|secret|password|authorization|token(?!s\b)", re.I)
+_ASSIGNMENT = re.compile(
+    r'''(\b(?:api[_-]?key|token|secret|password|authorization)\b["']?\s*[:=]\s*)'''
+    r'''(?:"[^"]*"|'[^']*'|Bearer\s+[^\s,;]+|[^\s,;]+)''',
+    re.I,
+)
+_BEARER = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.I)
+_CREDENTIAL = re.compile(r"\b(?:sk-[A-Za-z0-9_-]+|ghp_[A-Za-z0-9]+|AKIA[A-Z0-9]{12,})")
+_RANDOM = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[a-fA-F0-9]{32,}|"
+    r"(?=[A-Za-z0-9_+/=-]{32,}(?![A-Za-z0-9_+/=-]))"
+    r"(?=[A-Za-z0-9_+/=-]*[a-z])(?=[A-Za-z0-9_+/=-]*[A-Z])"
+    r"(?=[A-Za-z0-9_+/=-]*[0-9])[A-Za-z0-9_+/=-]{32,})(?![A-Za-z0-9_])"
+)
+_DIGEST_KEYS = frozenset({"output_digest", "files_digest", "workspace_digest", "snapshot_digest"})
+
+
+def redact(value: Any, *, key: str = "") -> Any:
+    """复制并清理观测数据；保留数字计数与具名 SHA-256，不接触执行参数原件。"""
+    if _SENSITIVE_KEY.search(key):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {redact(str(name)): redact(item, key=str(name)) for name, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact(item) for item in value]
+    if not isinstance(value, str):
+        return value
+    if key in _DIGEST_KEYS and re.fullmatch(r"[a-fA-F0-9]{64}", value):
+        return value
+    original_length = len(value)
+    value = _ASSIGNMENT.sub(r"\1[REDACTED]", value)
+    value = _BEARER.sub("Bearer [REDACTED]", value)
+    value = _CREDENTIAL.sub("[REDACTED]", value)
+    value = _RANDOM.sub("[REDACTED]", value)
+    if len(value) > MAX_TRACE_VALUE:
+        suffix = f"...[truncated,length={original_length}]"
+        value = value[:MAX_TRACE_VALUE - len(suffix)] + suffix
+    return value
 
 
 class TraceWriter:
@@ -79,7 +121,7 @@ class Tracer:
             "name": name,
             "parent": self._stack[-1] if self._stack else None,
             "start": time.time(),
-            "attrs": attrs,
+            "attrs": redact(attrs),
             "status": "ok",
         }
         self.spans.append(record)
@@ -88,7 +130,7 @@ class Tracer:
             yield record
         except Exception as exc:
             record["status"] = "error"
-            record["error"] = f"{type(exc).__name__}: {exc}"
+            record["error"] = redact(f"{type(exc).__name__}: {exc}")
             raise
         finally:
             self._stack.pop()

@@ -13,6 +13,7 @@ from agent.graph.nodes.common import Deps, over_budget
 from agent.graph.state import AgentState, note
 from agent.graph.verification import collect_submission_candidate, workspace_locked_tools
 from agent.observability.events import EventType
+from agent.observability.tracing import redact
 from agent.types import ToolResult
 from agent.utils import fingerprint, truncate
 
@@ -98,10 +99,15 @@ class ToolExecutionNode:
             self.d.bus.emit(
                 EventType.TOOL_RESULT,
                 call_id=result.call_id,
+                tool_call_id=result.call_id,
                 tool=result.tool,
                 ok=result.ok,
                 duration_ms=result.duration_ms,
-                preview=truncate(result.content if result.ok else (result.error or ""), 600),
+                exit_code=result.metadata.get("exit_code"),
+                evidence_id=result.metadata.get("evidence_id"),
+                preview=truncate(
+                    redact(result.content if result.ok else (result.error or "")), 600,
+                ),
             )
             if result.tool == "remember" and result.ok:
                 self.d.bus.emit(EventType.MEMORY_WRITE, text=call["args"].get("text", ""))

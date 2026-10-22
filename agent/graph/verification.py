@@ -279,8 +279,13 @@ def run_check(
             "验收标准被改动": "acceptance criteria modified",
         }
         ctx.events.emit(
-            EventType.OBSERVATION, source="harness", check_id=spec.check_id,
+            EventType.VERIFICATION_RECORDED, source="harness", check_id=spec.check_id,
             evidence_id=result.id, status=result.status, isolation=result.isolation,
+            exit_code=result.exit_code, failure_signature=result.failure_signature,
+            output_digest=result.output_digest, files_digest=result.files_digest,
+            workspace_version=result.workspace_version, duration_ms=result.duration_ms,
+            agent_initiated=result.agent_initiated, sandbox=result.sandbox,
+            failed_tests=result.failed_tests,
             protection_issues=result.protection_issues,
             protection_notes=[trace_notes.get(note, note) for note in result.protection_notes],
         )
@@ -673,11 +678,19 @@ class CompletionGate:
                     HumanMessage(content="Candidate rejected; it may be corrected and resubmitted. "
                                  + "; ".join(decision.reasons)),
                 ]
-            if candidate is not None and self.ctx.events is not None:
+            if self.ctx.events is not None:
                 self.ctx.events.emit(
-                    EventType.OBSERVATION, source="submission",
+                    EventType.COMPLETION_DECIDED,
+                    source="submission" if candidate is not None else "gate",
+                    status=decision.status, allowed=decision.allowed,
+                    rules=sorted({rule for reason in decision.reasons
+                                  for rule in reason.partition(":")[0].split("/")
+                                  if rule in {"G1", "G2", "G4", "G5", "G6", "G7", "G8", "G9"}}),
+                    missing_checks=decision.missing_checks, invalid_checks=decision.invalid_checks,
+                    planner_only_checks=decision.planner_only_checks,
+                    evidence_ids=decision.evidence_ids, workspace_version=latest.workspace_version,
                     phase="accepted" if decision.allowed else "rejected",
-                    snapshot_digest=candidate.get("snapshot_digest"),
+                    snapshot_digest=candidate.get("snapshot_digest") if candidate else None,
                     workspace_digest=latest.snapshot.workspace_digest,
                     reasons=decision.reasons,
                 )

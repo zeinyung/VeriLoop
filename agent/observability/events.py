@@ -17,6 +17,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from agent.observability.tracing import redact
+
 log = logging.getLogger(__name__)
 
 
@@ -31,6 +33,8 @@ class EventType(str, Enum):
     TOOL_CALLED = "tool.called"
     TOOL_RESULT = "tool.result"
     OBSERVATION = "agent.observation"
+    VERIFICATION_RECORDED = "verification.recorded"
+    COMPLETION_DECIDED = "completion.decided"
     RETRIEVAL = "memory.retrieval"
     MEMORY_WRITE = "memory.write"
     LLM_CALL = "llm.call"
@@ -46,7 +50,7 @@ class Event(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
 
     def line(self) -> str:
-        return self.model_dump_json()
+        return self.model_copy(update={"data": redact(self.data)}).model_dump_json()
 
 
 Subscriber = Callable[[Event], None]
@@ -75,6 +79,7 @@ class EventBus:
         return unsubscribe
 
     def emit(self, type: EventType, **data: Any) -> Event:
+        data = redact(data)
         with self._lock:
             self._seq += 1
             event = Event(type=type, run_id=self.run_id, seq=self._seq, data=data)
