@@ -263,6 +263,14 @@ def _write(report: Report, out_dir: Path) -> None:
     print(f"\nreport: {md_path}")
 
 
+def _completion_rate(value: str) -> float:
+    """`--fail-under` 的取值校验；只接受 0.0–1.0 的完成率阈值。"""
+    rate = float(value)
+    if not 0.0 <= rate <= 1.0:
+        raise argparse.ArgumentTypeError("must be between 0.0 and 1.0")
+    return rate
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run an eval suite against the agent.")
     parser.add_argument("--suite", default="evals/tasks/core.yaml", type=Path)
@@ -270,6 +278,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--only", default=None, help="Run a single task by id")
     parser.add_argument("--out", type=Path, default=Path("eval_reports"))
+    parser.add_argument(
+        "--fail-under",
+        type=_completion_rate,
+        default=1.0,
+        metavar="RATE",
+        help=(
+            "exit non-zero when completion_rate is below RATE (0.0-1.0). "
+            "CI pins 1.0; a lower local value keeps the report without failing."
+        ),
+    )
     args = parser.parse_args(argv)
 
     report = run_suite(
@@ -278,9 +296,10 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"\ncompletion {report.completion_rate:.0%} · "
         f"grounding {report.grounding_rate:.0%} · "
-        f"${sum(o.usd for o in report.outcomes):.4f}"
+        f"${sum(o.usd for o in report.outcomes):.4f} · "
+        f"threshold {args.fail_under:.0%}"
     )
-    return 0 if report.completion_rate == 1.0 else 1
+    return 0 if report.completion_rate >= args.fail_under else 1
 
 
 if __name__ == "__main__":

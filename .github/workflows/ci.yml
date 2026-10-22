@@ -85,7 +85,7 @@ jobs:
       # negative scenarios becomes verified (or the corrected resubmission is
       # locked out), this step fails the job. No `|| true` on purpose.
       - name: verification counterexamples (hard gate)
-        run: python -m evals.runner --suite evals/tasks/verification.yaml --scripted
+        run: python -m evals.runner --suite evals/tasks/verification.yaml --scripted --fail-under 1.0
       - uses: actions/upload-artifact@v4
         with:
           name: eval-report
