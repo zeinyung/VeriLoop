@@ -183,6 +183,9 @@ def test_a_verdict_of_replan_rewrites_the_plan(settings, tmp_path):
         plan_response("try the wrong thing"),
         tool_response("list_dir", path="."),
         observation(satisfied=False, verdict="replan"),
+        LLMResponse(text=json.dumps({
+            "decision": "replan", "reason": "The plan premise is contradicted.",
+        })),
         plan_response("try the right thing"),
         tool_response("write_file", path="ok.py", content="1\n"),
         observation(satisfied=True, verdict="finish"),

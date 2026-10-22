@@ -54,6 +54,11 @@ def redact(value: Any, *, key: str = "") -> Any:
         return value
     if key in _DIGEST_KEYS and re.fullmatch(r"[a-fA-F0-9]{64}", value):
         return value
+    if key == "trigger_key" and re.fullmatch(r"R[1-6]:[A-Za-z0-9_\-:.]+", value):
+        return value
+    # Trigger-looking text outside the exact field/format is not a trusted identifier.
+    if re.search(r"\bR[1-6]:[A-Za-z0-9_\-:.]+", value):
+        return "[REDACTED]"
     original_length = len(value)
     value = _ASSIGNMENT.sub(r"\1[REDACTED]", value)
     value = _BEARER.sub("Bearer [REDACTED]", value)

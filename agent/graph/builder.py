@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+import json
+import time
 from typing import Any
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.graph import END, StateGraph
 
 from agent.graph.nodes import Deps, Nodes
-from agent.graph.nodes.actor import MAX_IDLE_TURNS
 from agent.graph.nodes.common import over_budget
+from agent.graph.recovery import (
+    RecoveryJudge,
+    record_terminal_round,
+    record_tool_batch,
+    terminal_reason,
+)
+from agent.graph.replan_policy import evaluate, record_round, suppressed_trigger
 from agent.graph.state import AgentState, note
-from agent.graph.verification import CheckSpec, CompletionGate, build_required_checks
-from agent.types import RunStatus, Verdict
+from agent.graph.verification import (
+    CheckSpec,
+    CompletionGate,
+    RecoveryDecision,
+    build_required_checks,
+)
+from agent.observability.events import EventType
+from agent.types import RunStatus, StepStatus, ToolResult, Verdict
 
 __all__ = ["build_graph", "over_budget"]
 
@@ -22,81 +36,206 @@ def build_graph(deps: Deps, *, required_checks: list[CheckSpec] | None = None) -
     settings = deps.settings
     gate = CompletionGate(deps.ctx, required_checks if required_checks is not None
                           else build_required_checks(deps.ctx.workspace.root))
+    judge = RecoveryJudge(deps)
+
+    def start(state: AgentState) -> AgentState:
+        return AgentState(deadline_at=(state.get("deadline_at") if state.get("deadline_at")
+                                      is not None else time.time() + settings.task_timeout))
+
+    def before_plan(state: AgentState) -> str:
+        return "halt" if terminal_reason(state, settings) else "plan"
+
+    def collect_results(state: AgentState) -> AgentState:
+        return {**nodes.collect_results(state), **record_tool_batch(state)}
+
+    def act(state: AgentState) -> AgentState:
+        updates = nodes.act(state)
+        message = updates["messages"][0]
+        if isinstance(message, AIMessage) and not message.tool_calls:
+            updates.update(record_terminal_round(AgentState(**{**state, **updates})))
+            # 空响应不能抹掉已有摘要；两次 prose 本身不再拥有终止力。
+            if not updates.get("summary") and state.get("summary"):
+                updates["summary"] = state["summary"]
+        return updates
+
+    def tools(state: AgentState) -> AgentState:
+        reason = terminal_reason(state, settings, check_iterations=False)
+        if reason is None:
+            return nodes.tools(state)
+        # 已发出的调用必须全部有对应 ToolMessage，硬状态时不执行副作用。
+        message = state["messages"][-1]
+        assert isinstance(message, AIMessage)
+        results = [ToolResult(call_id=call["id"], tool=call["name"], ok=False, error=reason)
+                   for call in message.tool_calls]
+        for call, result in zip(message.tool_calls, results, strict=True):
+            deps.bus.emit(EventType.TOOL_CALLED, call_id=call["id"], tool=call["name"],
+                          arguments=call["args"])
+            deps.bus.emit(EventType.TOOL_RESULT, call_id=result.call_id,
+                          tool_call_id=result.call_id, tool=result.tool, ok=False,
+                          duration_ms=0, exit_code=None, evidence_id=None, preview=reason)
+        return AgentState(
+            last_results=results,
+            messages=[ToolMessage(content=reason, tool_call_id=result.call_id,
+                                  name=result.tool, status="error", artifact=result.model_dump())
+                      for result in results],
+        )
 
     def completion(state: AgentState) -> AgentState:
         plan = state.get("plan")
-        return gate.evaluate(state, execute=bool(plan and plan.complete)
-                             and all(result.ok for result in state.get("last_results", [])))
+        updates = gate.evaluate(state, execute=bool(plan and plan.complete)
+                                and all(result.ok for result in state.get("last_results", [])))
+        # 策略需要原始本批结果，但返回通道仍遵循 gate 的清空结果。
+        current = AgentState(**{**state, **updates, "last_results": state.get("last_results", [])})
+        updates.update(record_terminal_round(current))
+        current.update(updates)
+        current["last_results"] = state.get("last_results", [])
+        updates["recovery_trigger"] = None
+        updates["recovery_results"] = list(state.get("last_results", []))
+        observation = current.get("last_observation")
+        if observation is not None and observation.step_id and current.get("plan"):
+            attempted = next((step for step in current["plan"].steps
+                              if step.id == observation.step_id), None)
+            if attempted is not None and attempted.status is StepStatus.FAILED:
+                # Observer 已推进游标；策略仍评估刚尝试的步骤，不修改真实计划。
+                policy_plan = current["plan"].model_copy(deep=True)
+                for step in policy_plan.steps:
+                    if step.id == attempted.id:
+                        step.status = StepStatus.ACTIVE
+                current["plan"] = policy_plan
+        if observation is not None and observation.verdict is Verdict.GIVE_UP:
+            updates["give_up_suggested"] = True
+        stop = terminal_reason(current, settings)
+        if not current.get("finished") and stop:
+            updates["program_stop_reason"] = stop
+        elif not current.get("finished"):
+            trigger = evaluate(current)
+            suppressed = suppressed_trigger(current)
+            if suppressed is not None:
+                updates["give_up_suggested"] = True
+                deps.bus.emit(
+                    EventType.REPLAN_SUPPRESSED, trigger_key=suppressed.trigger_key,
+                    rule=suppressed.rule, reason="trigger limit reached",
+                    trigger_count=current.get("replan_reasons", []).count(suppressed.trigger_key),
+                    give_up_suggested=True, workspace_version=current.get("workspace_version", 0),
+                )
+            elif trigger is not None:
+                updates["recovery_trigger"] = trigger
+                updates["replan_reasons"] = [
+                    *current.get("replan_reasons", []), trigger.trigger_key,
+                ]
+        # evaluate 必须先于 record_round；否则本轮新证据会被提前消费。
+        updates.update(record_round(current))
+        return updates
 
     def finalize(state: AgentState) -> AgentState:
         return gate.evaluate(state, final=True)
 
     def halt(state: AgentState) -> AgentState:
-        reason = over_budget(state, settings) or "the run was stopped"
+        reason = terminal_reason(state, settings) or state.get("program_stop_reason")
+        reason = reason or "the run was stopped"
+        stalled = reason.startswith(("condition A:", "condition B:"))
+        error = reason
+        if stalled:
+            completion = state.get("completion")
+            conclusion = completion.status if completion else "unverified"
+            error = (
+                f"{conclusion}: missing_checks="
+                f"{json.dumps(completion.missing_checks if completion else [])}; "
+                f"invalid_checks={json.dumps(completion.invalid_checks if completion else [])}; "
+                f"{reason}"
+            )
         return AgentState(
-            error=reason, status=RunStatus.ABORTED, history=note(state, f"halted: {reason}")
+            error=error, status=RunStatus.FAILED if stalled else RunStatus.ABORTED,
+            program_stop_reason=reason,
+            recovery_decision=None, history=note(state, f"halted: {reason}")
         )
 
     def before_act(state: AgentState) -> str:
-        return "halt" if over_budget(state, settings) else "act"
+        return "halt" if terminal_reason(state, settings) else "act"
 
     def route_after_act(state: AgentState) -> str:
         message = state["messages"][-1]
         # 即使模型请求后预算耗尽，也必须先为所有调用生成失败 ToolMessage。
         if isinstance(message, AIMessage) and message.tool_calls:
             return "tools"
-        if over_budget(state, settings):
+        if terminal_reason(state, settings):
             return "halt"
-        return "finalize" if state.get("idle_turns", 0) >= MAX_IDLE_TURNS else "act"
+        return "act"
 
     def after_tools(state: AgentState) -> str:
-        if over_budget(state, settings, check_iterations=False):
+        if terminal_reason(state, settings, check_iterations=False):
             return "halt"
         return "observe"
+
+    def after_observe(state: AgentState) -> str:
+        return "halt" if terminal_reason(state, settings, check_iterations=False) else "completion"
 
     def route_after_completion(state: AgentState) -> str:
         if state.get("finished"):
             return "summarise"
-        if over_budget(state, settings):
+        if terminal_reason(state, settings):
             return "halt"
         plan = state.get("plan")
         if plan is not None and plan.complete and not any(
             check.required for check in gate.required_checks
         ):
             return "finalize"
-        observation = state.get("last_observation")
-        if (
-            observation is not None
-            and observation.verdict is Verdict.REPLAN
-            and state.get("replans", 0) < settings.max_replans
-        ):
+        if state.get("recovery_trigger") is not None:
+            return "recovery_judge"
+        return "act"
+
+    def route_after_judge(state: AgentState) -> str:
+        if terminal_reason(state, settings):
+            return "halt"
+        if (state.get("recovery_decision") is RecoveryDecision.REPLAN
+                and state.get("replans", 0) < settings.max_replans):
             return "replan"
         return "act"
 
+    def recovery_judge(state: AgentState) -> AgentState:
+        updates = judge(state)
+        if updates.get("recovery_decision") in {RecoveryDecision.RETRY, RecoveryDecision.ADJUST}:
+            observation = state.get("last_observation")
+            if observation is not None and state.get("plan"):
+                plan = state["plan"].model_copy(deep=True)
+                for step in plan.steps:
+                    if step.id == observation.step_id and step.status is StepStatus.FAILED:
+                        step.status = StepStatus.ACTIVE
+                        updates["plan"] = plan
+        return updates
+
     graph = StateGraph(AgentState)
     for name, node in (
+        ("start", start),
         ("ground", nodes.ground),
         ("plan", nodes.plan),
         ("replan", nodes.replan),
-        ("act", nodes.act),
-        ("tools", nodes.tools),
-        ("collect_results", nodes.collect_results),
+        ("act", act),
+        ("tools", tools),
+        ("collect_results", collect_results),
         ("observe", nodes.observe),
         ("completion", completion),
+        ("recovery_judge", recovery_judge),
         ("finalize", finalize),
         ("summarise", nodes.summarise),
         ("halt", halt),
     ):
         graph.add_node(name, node)
-    graph.set_entry_point("ground")
-    graph.add_edge("ground", "plan")
+    graph.set_entry_point("start")
+    graph.add_conditional_edges(
+        "start", lambda state: "halt" if terminal_reason(state, settings) else "ground",
+        {"halt": "halt", "ground": "ground"},
+    )
+    graph.add_conditional_edges("ground", before_plan, {"plan": "plan", "halt": "halt"})
     graph.add_conditional_edges("plan", before_act, {"act": "act", "halt": "halt"})
     graph.add_conditional_edges("replan", before_act, {"act": "act", "halt": "halt"})
     graph.add_edge("tools", "collect_results")
     graph.add_conditional_edges(
         "collect_results", after_tools, {"observe": "observe", "halt": "halt"}
     )
-    graph.add_edge("observe", "completion")
+    graph.add_conditional_edges(
+        "observe", after_observe, {"completion": "completion", "halt": "halt"},
+    )
     graph.add_edge("halt", "finalize")
     graph.add_edge("finalize", "summarise")
     graph.add_edge("summarise", END)
@@ -106,7 +245,10 @@ def build_graph(deps: Deps, *, required_checks: list[CheckSpec] | None = None) -
     )
     graph.add_conditional_edges(
         "completion", route_after_completion,
-        {"act": "act", "replan": "replan", "summarise": "summarise", "halt": "halt",
+        {"act": "act", "recovery_judge": "recovery_judge", "summarise": "summarise", "halt": "halt",
          "finalize": "finalize"},
+    )
+    graph.add_conditional_edges(
+        "recovery_judge", route_after_judge, {"act": "act", "replan": "replan", "halt": "halt"},
     )
     return graph.compile()

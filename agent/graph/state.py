@@ -12,6 +12,7 @@ from typing import Annotated, Any, TypedDict
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
+from agent.graph.replan_policy import ReplanTrigger
 from agent.graph.verification import (
     CheckSpec,
     CompletionDecision,
@@ -33,6 +34,12 @@ class ReplanSnapshot(TypedDict):
     step_progress_version: int
     success_tool_seq: int
     stagnant_rounds: int
+
+
+class CachedRecovery(TypedDict):
+    decision: RecoveryDecision
+    reason: str
+    give_up_suggested: bool
 
 
 class AgentState(TypedDict, total=False):
@@ -72,6 +79,21 @@ class AgentState(TypedDict, total=False):
     last_success_tool_seq: int
     digest_history: list[str]
     replan_snapshot: ReplanSnapshot | None
+    recovery_trigger: ReplanTrigger | None
+    recovery_results: list[ToolResult]
+    recovery_cache: dict[str, CachedRecovery]
+    recovery_reason: str
+    give_up_suggested: bool
+    no_progress_streak: int
+    oscillation_streak: int
+    terminal_round: int
+    terminal_digest_count: int
+    terminal_workspace_version: int
+    tool_outcome_round: int
+    program_stop_reason: str | None
+    hard_deny: bool
+    environment_error: str | None
+    consecutive_ooms: int
 
     iterations: int
     replans: int
@@ -117,6 +139,21 @@ def initial_state(run_id: str, task: str) -> AgentState:
         last_success_tool_seq=0,
         digest_history=[],
         replan_snapshot=None,
+        recovery_trigger=None,
+        recovery_results=[],
+        recovery_cache={},
+        recovery_reason="",
+        give_up_suggested=False,
+        no_progress_streak=0,
+        oscillation_streak=0,
+        terminal_round=0,
+        terminal_digest_count=0,
+        terminal_workspace_version=0,
+        tool_outcome_round=0,
+        program_stop_reason=None,
+        hard_deny=False,
+        environment_error=None,
+        consecutive_ooms=0,
         iterations=0,
         replans=0,
         idle_turns=0,
@@ -190,4 +227,22 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "digest_history": state.get("digest_history", []),
         "replan_snapshot": (dict(state["replan_snapshot"])
                             if state.get("replan_snapshot") is not None else None),
+        "recovery_trigger": (vars(state["recovery_trigger"])
+                             if state.get("recovery_trigger") else None),
+        "recovery_results": [result.model_dump(mode="json")
+                             for result in state.get("recovery_results", [])],
+        "recovery_cache": {key: {**item, "decision": item["decision"].value}
+                           for key, item in state.get("recovery_cache", {}).items()},
+        "recovery_reason": state.get("recovery_reason", ""),
+        "give_up_suggested": state.get("give_up_suggested", False),
+        "no_progress_streak": state.get("no_progress_streak", 0),
+        "oscillation_streak": state.get("oscillation_streak", 0),
+        "terminal_round": state.get("terminal_round", 0),
+        "terminal_digest_count": state.get("terminal_digest_count", 0),
+        "terminal_workspace_version": state.get("terminal_workspace_version", 0),
+        "tool_outcome_round": state.get("tool_outcome_round", 0),
+        "program_stop_reason": state.get("program_stop_reason"),
+        "hard_deny": state.get("hard_deny", False),
+        "environment_error": state.get("environment_error"),
+        "consecutive_ooms": state.get("consecutive_ooms", 0),
     }
