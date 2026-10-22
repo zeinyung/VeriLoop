@@ -9,11 +9,13 @@ Agent 可选择记住的内容被刻意限制为：经验教训、有关代码�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from agent.memory import db
@@ -36,6 +38,11 @@ def rank_memory(similarity: float, age_seconds: float, use_count: int) -> float:
     recency = _recency_weight(age_seconds)
     usefulness = math.log1p(use_count) / 4.0
     return round(0.80 * similarity + 0.12 * recency + 0.08 * min(usefulness, 1.0), 6)
+
+
+def source_digest(path: str | Path) -> str:
+    """文件原始字节的 sha256；与索引侧同一口径，换行归一化不能替代。"""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 @runtime_checkable

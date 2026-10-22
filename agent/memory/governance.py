@@ -81,6 +81,7 @@ class MemoryGovernance:
         expires_at: datetime | None = None,
         evidence_ids: Sequence[str] | None = None,
         run_id: str | None = None,
+        stability: str | None = None,
     ) -> str:
         """M1 校验 → M2 去重 → M4 覆盖 → 写候选/激活记录。"""
         if not (scope or {}).get("project"):
@@ -90,6 +91,20 @@ class MemoryGovernance:
         kind = kind if kind in VALID_KINDS else "lesson"
         project = str(scope["project"])
         digest = content_hash(text)
+        payload = dict(metadata or {})
+        if kind == "fact":
+            # M5：fact 默认保守按 volatile 处理；volatile 必须绑来源文件摘要。
+            declared = stability or str(payload.get("stability", "volatile"))
+            if declared not in {"stable", "volatile"}:
+                raise ValueError("stability must be 'stable' or 'volatile'")
+            if declared == "volatile" and not scope.get("source_digest"):
+                raise ValueError(
+                    "volatile facts require scope.source_digest; "
+                    "mark the fact stable only if it does not depend on file contents"
+                )
+            payload["stability"] = declared
+        elif stability is not None:
+            raise ValueError("stability only applies to facts")
 
         duplicate = self._find_active(project, lambda record: (
             record.metadata.get("content_hash") == digest
@@ -117,7 +132,6 @@ class MemoryGovernance:
             # M3：显式偏好直接生效，任务推导事实先写候选。
             record_status = "active" if source == "user" else "pending"
 
-        payload = dict(metadata or {})
         if evidence_ids:
             payload["evidence_ids"] = list(evidence_ids)
         if run_id:

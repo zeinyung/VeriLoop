@@ -18,6 +18,7 @@ from agent.memory.embeddings import HashingEmbedder, build_embedder
 from agent.memory.governance import MemoryGovernance
 from agent.memory.mem0_backend import Mem0Backend
 from agent.memory.pg_backend import PgMemoryBackend
+from agent.memory.store import source_digest
 
 DIM = 256
 URL = os.environ.get(
@@ -268,7 +269,7 @@ def test_governance_m2_dedupes_same_content(governed: MemoryGovernance) -> None:
     ids = {
         governed.add(
             "the repo runs pytest",
-            kind="fact",
+            kind="lesson",
             scope={"project": "a"},
             source="tool",
             status="active",
@@ -377,3 +378,108 @@ def test_governance_m6_failure_is_excluded_by_default(
     assert governed.recall("pytest", scope={"project": "a"}) == []
     found = governed.recall("pytest", scope={"project": "a"}, include_failures=True)
     assert [record.id for record in found] == [failure]
+
+
+# ------------------------------------------------- 作用域三组实验（P3-4） --
+# 项目隔离、分支隔离、文件变更（含未提交）三组；同一套在 pg 与 mem0 上各跑一遍。
+
+
+def test_scope_experiment_project_isolation(governed: MemoryGovernance) -> None:
+    project_a = governed.add(
+        "project A runs pytest",
+        kind="fact",
+        scope={"project": "a"},
+        source="user",
+        stability="stable",
+    )
+    project_b = governed.add(
+        "project B runs unittest",
+        kind="fact",
+        scope={"project": "b"},
+        source="user",
+        stability="stable",
+    )
+    assert [record.id for record in governed.recall(
+        "pytest", scope={"project": "a"}
+    )] == [project_a]
+    assert [record.id for record in governed.recall(
+        "pytest", scope={"project": "b"}
+    )] == [project_b]
+
+
+def test_scope_experiment_branch_isolation(governed: MemoryGovernance) -> None:
+    preference = governed.add(
+        "prefers tabs for indentation",
+        kind="preference",
+        scope={"project": "a", "branch": "main"},
+        source="user",
+    )
+    main_lesson = governed.add(
+        "run make check before pushing",
+        kind="lesson",
+        scope={"project": "a", "branch": "main"},
+        source="tool",
+        status="active",
+    )
+    feature_lesson = governed.add(
+        "run make test in the feature branch",
+        kind="lesson",
+        scope={"project": "a", "branch": "feat"},
+        source="tool",
+        status="active",
+    )
+    found = {
+        record.id
+        for record in governed.recall("make", scope={"project": "a", "branch": "feat"})
+    }
+    assert preference in found
+    assert feature_lesson in found
+    assert main_lesson not in found
+
+
+def test_scope_experiment_uncommitted_file_change_invalidates_volatile_fact(
+    governed: MemoryGovernance, tmp_path
+) -> None:
+    source = tmp_path / "module.py"
+    source.write_text("def answer():\n    return 42\n", encoding="utf-8")
+    before = source_digest(source)
+    volatile = governed.add(
+        "answer lives in module.py",
+        kind="fact",
+        scope={"project": "a", "source_digest": before},
+        source="tool",
+        status="active",
+    )
+    stable = governed.add(
+        "the repo runs pytest",
+        kind="fact",
+        scope={"project": "a"},
+        source="tool",
+        status="active",
+        stability="stable",
+    )
+    # 未提交修改：内容变化，摘要随之变化；volatile 事实必须失效，stable 不受影响。
+    source.write_text("def answer():\n    return 7\n", encoding="utf-8")
+    after = source_digest(source)
+    assert after != before
+    found = {
+        record.id
+        for record in governed.recall(
+            "the repo runs pytest", scope={"project": "a", "source_digest": after}
+        )
+    }
+    assert stable in found
+    assert volatile not in found
+
+
+def test_scope_experiment_volatile_fact_requires_source_digest(
+    governed: MemoryGovernance,
+) -> None:
+    with pytest.raises(ValueError, match="source_digest"):
+        governed.add(
+            "volatile fact",
+            kind="fact",
+            scope={"project": "a"},
+            source="tool",
+            stability="volatile",
+        )
