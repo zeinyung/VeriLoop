@@ -39,7 +39,13 @@ class PlanningNodes(ModelNode):
         current = state["plan"]
         response = self._call(
             system=prompts.REPLANNER,
-            user=prompts.replanner_user(state["task"], current, state.get("history", [])),
+            user=prompts.replanner_user(
+                state["task"],
+                current,
+                evidence=state.get("evidence", []),
+                recovery_results=state.get("recovery_results", []),
+                history=state.get("history", []),
+            ),
             model=self.d.settings.planner_model,
             label="replan",
         )

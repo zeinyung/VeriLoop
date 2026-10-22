@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
 FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
@@ -53,6 +54,48 @@ def bullet_list(items: list[str], limit: int = 8) -> str:
     if len(items) > limit:
         body += f"\n- ... and {len(items) - limit} more"
     return body
+
+
+def tail_lines(text: str, limit: int) -> str:
+    """截取文本最后 limit 行；行数不足时原样返回。"""
+    text = text or ""
+    lines = text.splitlines()
+    if len(lines) <= limit:
+        return text
+    return "\n".join(lines[-limit:])
+
+
+def older_history_summary(history: list[str], keep_recent: int = 3) -> str:
+    """对最近窗口之外的历史做规则式摘要并去重，不调用模型。"""
+    older = list(dict.fromkeys(history[:-keep_recent])) if len(history) > keep_recent else []
+    if not older:
+        return ""
+    lines = [f"- {item}" for item in older[-3:]]
+    if len(older) > 3:
+        lines.insert(0, f"- ... {len(older) - 3} earlier round(s) omitted")
+    return "\n".join(lines)
+
+
+def build_failure_brief(state: Mapping[str, Any]) -> str:
+    """从结构化证据与工具结果提取最近失败事实；不读历史字符串或模型文字。"""
+    lines: list[str] = []
+    for item in state.get("evidence", [])[-4:]:
+        if getattr(item, "status", None) != "failed":
+            continue
+        failed = getattr(item, "failed_tests", []) or []
+        tests = ", ".join(failed) if failed else "(no failing test)"
+        lines.append(
+            f"- check {getattr(item, 'check_id', '?')} "
+            f"exit_code={getattr(item, 'exit_code', '?')} "
+            f"failed_tests={tests} "
+            f"signature={getattr(item, 'failure_signature', '')}"
+        )
+    for result in state.get("recovery_results", []) or []:
+        if getattr(result, "ok", True):
+            continue
+        error = tail_lines(getattr(result, "error", None) or "", 40)
+        lines.append(f"- tool {getattr(result, 'tool', '?')} failed:\n{error}")
+    return "\n".join(lines)
 
 
 def fingerprint(name: str, arguments: dict[str, Any]) -> str:

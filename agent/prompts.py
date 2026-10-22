@@ -9,8 +9,15 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from agent.types import Plan, StepStatus
-from agent.utils import bullet_list, truncate
+from agent.utils import (
+    build_failure_brief,
+    bullet_list,
+    older_history_summary,
+    truncate,
+)
 
 GROUNDING_RULES = """\
 Grounding rules, in order of precedence:
@@ -163,14 +170,28 @@ def planner_user(task: str, context: str, memories: str) -> str:
     return "\n\n".join(parts)
 
 
-def replanner_user(task: str, plan: Plan, history: list[str]) -> str:
-    return "\n\n".join(
-        [
-            f"TASK\n{task}",
-            f"CURRENT PLAN (revision {plan.revision})\n{render_plan(plan)}",
-            f"WHAT HAPPENED\n{bullet_list(history, limit=12)}",
-        ]
+def replanner_user(
+    task: str,
+    plan: Plan,
+    *,
+    evidence: list[Any] | None = None,
+    recovery_results: list[Any] | None = None,
+    history: list[str] | None = None,
+) -> str:
+    brief = build_failure_brief(
+        {"evidence": evidence or [], "recovery_results": recovery_results or []}
     )
+    parts = [f"TASK\n{task}"]
+    if brief:
+        parts.append(f"RECENT FAILURE EVIDENCE\n{brief}")
+    parts.append(f"COMPLETED STEPS\n{render_completed_steps(plan)}")
+    parts.append(f"CURRENT PLAN (revision {plan.revision})\n{render_plan(plan)}")
+    log = history or []
+    parts.append(f"RECENT HISTORY (last 3 rounds)\n{bullet_list(log[-3:], limit=3)}")
+    summary = older_history_summary(log)
+    if summary:
+        parts.append(f"EARLIER HISTORY SUMMARY\n{summary}")
+    return "\n\n".join(parts)
 
 
 def observer_user(
@@ -217,3 +238,12 @@ def render_plan(plan: Plan) -> str:
     if plan.assumptions:
         lines.append("assumptions: " + "; ".join(plan.assumptions))
     return "\n".join(lines)
+
+
+def render_completed_steps(plan: Plan) -> str:
+    done = [
+        f"[{MARKS[step.status]}] {i}. {step.description}"
+        for i, step in enumerate(plan.steps, start=1)
+        if step.status in (StepStatus.DONE, StepStatus.SKIPPED)
+    ]
+    return "\n".join(done) if done else "(none yet)"
