@@ -30,6 +30,7 @@ class ReplanSnapshot(TypedDict):
     step_id: str | None
     step_evidence_version: int
     evidence_count: int
+    evidence_ids: list[str]
     workspace_version: int
     step_progress_version: int
     success_tool_seq: int
@@ -72,6 +73,11 @@ class AgentState(TypedDict, total=False):
     recovery_decision: RecoveryDecision | None
     recovery_judgements: list[str]
     progress: ProgressSignal
+    progress_round: int
+    progress_step_id: str | None
+    progress_evidence_ids: list[str]
+    progress_test_snapshots: dict[str, dict[str, list[str]]]
+    diagnostic_signatures: list[str]
     consecutive_failures: dict[str, int]
     last_failure_signature: str
     step_progress_version: int
@@ -132,6 +138,11 @@ def initial_state(run_id: str, task: str) -> AgentState:
         recovery_decision=None,
         recovery_judgements=[],
         progress=ProgressSignal(),
+        progress_round=0,
+        progress_step_id=None,
+        progress_evidence_ids=[],
+        progress_test_snapshots={},
+        diagnostic_signatures=[],
         consecutive_failures={},
         last_failure_signature="",
         step_progress_version=0,
@@ -219,6 +230,11 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "recovery_decision": getattr(state.get("recovery_decision"), "value", None),
         "recovery_judgements": state.get("recovery_judgements", []),
         "progress": state.get("progress", ProgressSignal()).model_dump(mode="json"),
+        "progress_round": state.get("progress_round", 0),
+        "progress_step_id": state.get("progress_step_id"),
+        "progress_evidence_ids": state.get("progress_evidence_ids", []),
+        "progress_test_snapshots": state.get("progress_test_snapshots", {}),
+        "diagnostic_signatures": state.get("diagnostic_signatures", []),
         "consecutive_failures": state.get("consecutive_failures", {}),
         "last_failure_signature": state.get("last_failure_signature", ""),
         "step_progress_version": state.get("step_progress_version", 0),

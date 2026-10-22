@@ -71,6 +71,7 @@ def _snapshot(state: AgentState) -> ReplanSnapshot:
     step_id = step.id if step else None
     same_step = previous is not None and previous["step_id"] == step_id
     evidence_count = len(state.get("evidence", []))
+    evidence_ids = list(dict.fromkeys(item.id for item in state.get("evidence", [])))
     evidence_version = state.get("evidence_version", 0)
     success_seq = state.get("last_success_tool_seq", 0)
     results = state.get("last_results", [])
@@ -96,6 +97,7 @@ def _snapshot(state: AgentState) -> ReplanSnapshot:
             previous["step_evidence_version"] if same_step else evidence_version
         ),
         "evidence_count": evidence_count,
+        "evidence_ids": evidence_ids,
         "workspace_version": state.get("workspace_version", 0),
         "step_progress_version": state.get("step_progress_version", 0),
         "success_tool_seq": success_seq,
@@ -105,10 +107,14 @@ def _snapshot(state: AgentState) -> ReplanSnapshot:
 
 def _fresh_evidence(state: AgentState) -> list[VerificationResult]:
     previous = state.get("replan_snapshot")
-    start = previous["evidence_count"] if previous else 0
-    evidence = state.get("evidence", [])
-    consumed = {item.id for item in evidence[:start]}
-    return [item for item in evidence[start:] if item.id not in consumed]
+    consumed = set(previous.get("evidence_ids", [])) if previous else set()
+    fresh: list[VerificationResult] = []
+    for item in state.get("evidence", []):
+        if item.id in consumed:
+            continue
+        consumed.add(item.id)
+        fresh.append(item)
+    return fresh
 
 
 def record_round(state: AgentState) -> AgentState:

@@ -8,6 +8,7 @@ from agent.graph.state import (
     note,
     step_requires_submission,
 )
+from agent.graph.verification import progress_from_observation
 from agent.llm.base import LLMResponse
 from agent.observability.events import EventType
 from agent.types import Observation, Plan, RunStatus, StepStatus, ToolResult, Verdict
@@ -87,13 +88,15 @@ class ObserveNode(ModelNode):
             step_satisfied=observation.step_satisfied,
             concerns=observation.concerns,
         )
-        return AgentState(
+        updates = AgentState(
             plan=plan,
             last_observation=observation,
             usage=merge_usage(state, response.usage),
             status=RunStatus.OBSERVING,
             history=note(state, f"observed: {truncate(observation.summary, 160)}"),
         )
+        updates.update(progress_from_observation(state, observation, results))
+        return updates
 
     @staticmethod
     def _prior_steps_complete(plan: Plan, current_step_id: str | None) -> bool:

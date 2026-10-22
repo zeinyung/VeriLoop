@@ -22,6 +22,7 @@ from agent.graph.state import AgentState, note
 from agent.graph.verification import (
     CheckSpec,
     CompletionGate,
+    ProgressSignal,
     RecoveryDecision,
     build_required_checks,
 )
@@ -39,8 +40,18 @@ def build_graph(deps: Deps, *, required_checks: list[CheckSpec] | None = None) -
     judge = RecoveryJudge(deps)
 
     def start(state: AgentState) -> AgentState:
-        return AgentState(deadline_at=(state.get("deadline_at") if state.get("deadline_at")
-                                      is not None else time.time() + settings.task_timeout))
+        updates = AgentState(
+            deadline_at=(state.get("deadline_at") if state.get("deadline_at") is not None
+                         else time.time() + settings.task_timeout)
+        )
+        watcher = deps.ctx.scratch.get("workspace_watcher")
+        if watcher is not None and not state.get("digest_history"):
+            updates.update(
+                workspace_version=watcher.workspace_version,
+                workspace_digest=watcher.workspace_digest,
+                digest_history=[watcher.workspace_digest],
+            )
+        return updates
 
     def before_plan(state: AgentState) -> str:
         return "halt" if terminal_reason(state, settings) else "plan"
@@ -52,6 +63,8 @@ def build_graph(deps: Deps, *, required_checks: list[CheckSpec] | None = None) -
         updates = nodes.act(state)
         message = updates["messages"][0]
         if isinstance(message, AIMessage) and not message.tool_calls:
+            # Prose 轮不经过 Observer/gate；先清空轮次信号，禁止复用旧正进展。
+            updates["progress"] = ProgressSignal()
             updates.update(record_terminal_round(AgentState(**{**state, **updates})))
             # 空响应不能抹掉已有摘要；两次 prose 本身不再拥有终止力。
             if not updates.get("summary") and state.get("summary"):
