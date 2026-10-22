@@ -24,6 +24,17 @@ CREATE INDEX IF NOT EXISTS memories_embedding_idx
 CREATE INDEX IF NOT EXISTS memories_kind_idx ON memories (kind);
 CREATE INDEX IF NOT EXISTS memories_run_idx  ON memories (run_id);
 
+-- 记忆治理列（P3-1）：只加列、不删列；Mem0 侧把同样字段放 payload。
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope JSONB NOT NULL DEFAULT '{{}}'::jsonb;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'tool';
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS content_hash TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS subject TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS supersedes_id TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS memories_content_hash_idx ON memories (content_hash);
+CREATE INDEX IF NOT EXISTS memories_status_idx ON memories (status);
+
 -- -------------------------------------------------------------------- 文档 --
 CREATE TABLE IF NOT EXISTS documents (
     id         TEXT PRIMARY KEY,

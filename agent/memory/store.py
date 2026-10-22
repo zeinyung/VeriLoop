@@ -31,7 +31,8 @@ def _recency_weight(age_seconds: float) -> float:
     return 0.5 ** (days / HALF_LIFE_DAYS)
 
 
-def _rank(similarity: float, age_seconds: float, use_count: int) -> float:
+def rank_memory(similarity: float, age_seconds: float, use_count: int) -> float:
+    """记忆排序：相似度为主，时效与实用性为辅；治理后端复用同一公式。"""
     recency = _recency_weight(age_seconds)
     usefulness = math.log1p(use_count) / 4.0
     return round(0.80 * similarity + 0.12 * recency + 0.08 * min(usefulness, 1.0), 6)
@@ -87,7 +88,7 @@ class InMemoryStore:
             if kinds and row["kind"] not in kinds:
                 continue
             sim = cosine(qvec, row["embedding"])
-            scored.append((_rank(sim, now - row["created_at"], row["use_count"]), row))
+            scored.append((rank_memory(sim, now - row["created_at"], row["use_count"]), row))
         scored.sort(key=lambda pair: pair[0], reverse=True)
         top = scored[:k]
         for _, row in top:
@@ -168,7 +169,7 @@ class PgVectorStore:
             MemoryRecord(
                 id=r[0], kind=r[1], text=r[2], metadata=r[3] or {},
                 created_at=float(r[4]),
-                score=_rank(float(r[6]), now - float(r[4]), int(r[5])),
+                score=rank_memory(float(r[6]), now - float(r[4]), int(r[5])),
             )
             for r in rows
         ]
