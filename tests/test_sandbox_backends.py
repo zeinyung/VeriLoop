@@ -1,12 +1,53 @@
-"""P5-1 执行后端契约与 LocalBackend 验收；Docker 探针在 P5-2 追加。"""
+"""P5-1/P5-2 执行后端验收：LocalBackend 与 DockerBackend（容器内跑 pytest）。"""
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from agent.sandbox.base import ExecutionRequest, SandboxBackend
+from agent.sandbox.docker import DockerBackend
 from agent.sandbox.local import LocalBackend
+
+
+def _docker_ready() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        probe = subprocess.run(
+            ["docker", "version", "--format", "{{.Server.Version}}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
+def _image_ready() -> bool:
+    try:
+        probe = subprocess.run(
+            ["docker", "images", "aca-sandbox:latest", "--format", "{{.Repository}}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0 and "aca-sandbox" in probe.stdout
+
+
+DOCKER_AVAILABLE = _docker_ready() and _image_ready()
+requires_docker = pytest.mark.skipif(
+    not DOCKER_AVAILABLE, reason="docker 或 aca-sandbox:latest 镜像不可用"
+)
 
 
 def test_local_backend_satisfies_sandbox_protocol() -> None:
@@ -79,3 +120,89 @@ def test_local_backend_clears_model_keys(tmp_path, monkeypatch) -> None:
     )
     assert result.exit_code == 0
     assert "secret-value" not in result.stdout
+
+
+# ------------------------------------------------- P5-2 DockerBackend --
+
+
+@requires_docker
+def test_docker_backend_runs_pytest_in_container(tmp_path) -> None:
+    (tmp_path / "test_sample.py").write_text(
+        "def test_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8"
+    )
+    backend = DockerBackend()
+    backend.start(tmp_path)
+    try:
+        result = backend.execute(
+            ExecutionRequest(argv=["python", "-m", "pytest", "-q"], timeout_s=120)
+        )
+    finally:
+        backend.stop()
+    assert result.exit_code == 0
+    assert "1 passed" in result.stdout
+    assert result.backend == "docker"
+
+
+@requires_docker
+def test_docker_backend_has_no_network(tmp_path) -> None:
+    backend = DockerBackend()
+    backend.start(tmp_path)
+    try:
+        result = backend.execute(
+            ExecutionRequest(
+                argv=[
+                    "python",
+                    "-c",
+                    "import socket; socket.create_connection(('1.1.1.1', 80), timeout=2)",
+                ],
+                timeout_s=30,
+            )
+        )
+    finally:
+        backend.stop()
+    assert result.exit_code != 0
+
+
+@requires_docker
+def test_docker_backend_workspace_mount_is_shared(tmp_path) -> None:
+    (tmp_path / "host.txt").write_text("from host", encoding="utf-8")
+    backend = DockerBackend()
+    backend.start(tmp_path)
+    try:
+        read = backend.execute(
+            ExecutionRequest(
+                argv=["python", "-c", "print(open('/workspace/host.txt').read())"],
+                timeout_s=30,
+            )
+        )
+        wrote = backend.execute(
+            ExecutionRequest(
+                argv=[
+                    "python",
+                    "-c",
+                    "open('/workspace/from_container.txt', 'w').write('ok')",
+                ],
+                timeout_s=30,
+            )
+        )
+    finally:
+        backend.stop()
+    assert read.exit_code == 0
+    assert "from host" in read.stdout
+    assert wrote.exit_code == 0
+    assert (tmp_path / "from_container.txt").read_text(encoding="utf-8") == "ok"
+
+
+@requires_docker
+def test_docker_backend_backend_label_is_docker(tmp_path) -> None:
+    backend = DockerBackend()
+    backend.start(tmp_path)
+    try:
+        result = backend.execute(
+            ExecutionRequest(argv=["python", "-c", "print('ok')"], timeout_s=30)
+        )
+    finally:
+        backend.stop()
+    assert result.exit_code == 0
+    assert "ok" in result.stdout
+    assert result.backend == "docker"

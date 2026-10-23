@@ -12,10 +12,14 @@ import shlex
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from agent.errors import ToolError
+from agent.sandbox.base import ExecutionRequest, SandboxBackend
+from agent.sandbox.docker import DockerBackend
+from agent.sandbox.local import LocalBackend
 from agent.tools.registry import ToolContext, registry
 from agent.types import ExecutionResult
 
@@ -105,57 +109,66 @@ def _parse(command: str) -> list[str]:
 
 
 def _execute(argv: list[str], ctx: ToolContext, timeout: int, label: str) -> str:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(ctx.workspace.root)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env.pop("ANTHROPIC_API_KEY", None)
-    env.pop("DEEPSEEK_API_KEY", None)
-    env.pop("VOYAGE_API_KEY", None)
-
-    try:
-        proc = subprocess.run(  # noqa: S603 - argv 已通过白名单且不会交给 Shell 解析
-            argv,
-            cwd=ctx.workspace.root,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        raise ToolError(f"executable not found: {argv[0]}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ToolError(f"`{label}` exceeded the {timeout}s timeout and was killed") from exc
-
-    output = _format(label, proc.returncode, proc.stdout, proc.stderr)
-    if proc.returncode != 0:
+    result = _execute_result(argv, ctx, timeout)
+    if result.timed_out:
+        raise ToolError(f"`{label}` exceeded the {timeout}s timeout and was killed")
+    if result.exit_code is None:
+        raise ToolError(result.blocked_reason or f"`{label}` could not be executed")
+    output = _format(label, result.exit_code, result.stdout, result.stderr)
+    if result.exit_code != 0:
         raise ToolError(output)
     return output
 
 
-def _execute_result(argv: list[str], ctx: ToolContext, timeout: float) -> ExecutionResult:
-    """执行 harness 持有的 argv，保留完整输出及进程的真实退出码。
+def _backend(ctx: ToolContext) -> SandboxBackend:
+    """按 ACA_SANDBOX 选择执行后端；Docker 不可用即失败，不静默回退 local。"""
+    backend = ctx.scratch.get("sandbox_backend")
+    if backend is not None:
+        return backend
+    if ctx.settings.sandbox == "docker":
+        backend = DockerBackend(image=ctx.settings.sandbox_image)
+    else:
+        backend = LocalBackend()
+    backend.start(ctx.workspace.root)
+    ctx.scratch["sandbox_backend"] = backend
+    return backend
 
-    沿用 _execute 的工作目录、环境隔离与超时执行方式；探索工具仍使用原入口。
-    communicate 超时后杀死并回收该进程，避免为超时结果编造退出码。
+
+def _execute_result(argv: list[str], ctx: ToolContext, timeout: float) -> ExecutionResult:
+    """执行 harness 持有的 argv；后端由 ACA_SANDBOX 决定（local/docker）。
+
+    结构化结果保留真实退出码、超时与后端标签；探索工具经 `_execute` 复用同一入口。
     """
-    started = time.perf_counter()
+    return _backend(ctx).execute(
+        ExecutionRequest(
+            argv=list(argv),
+            cwd=str(ctx.workspace.root),
+            timeout_s=max(1, int(timeout)),
+        )
+    )
+
+
+def run_local_process(argv: list[str], cwd: Path, timeout: float) -> ExecutionResult:
+    """宿主机执行核心：LocalBackend 延迟导入并复用，避免复制 subprocess 逻辑。"""
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(ctx.workspace.root)
+    env["PYTHONPATH"] = str(cwd)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env.pop("ANTHROPIC_API_KEY", None)
     env.pop("DEEPSEEK_API_KEY", None)
     env.pop("VOYAGE_API_KEY", None)
+    started = time.perf_counter()
     timed_out = False
     try:
-        with subprocess.Popen(  # noqa: S603 - argv 由 harness 持有，不交给 Shell
+        with subprocess.Popen(  # noqa: S603 - argv 由 harness/工具构造，不交给 Shell
             argv,
-            cwd=ctx.workspace.root,
+            cwd=cwd,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace",
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         ) as proc:
             try:
                 stdout, stderr = proc.communicate(timeout=timeout)
@@ -165,12 +178,20 @@ def _execute_result(argv: list[str], ctx: ToolContext, timeout: float) -> Execut
                 stdout, stderr = proc.communicate()
     except OSError as exc:
         return ExecutionResult(
-            exit_code=None, stdout="", stderr=str(exc), blocked_reason=str(exc),
-            duration_ms=int((time.perf_counter() - started) * 1000), backend="local",
+            exit_code=None,
+            stdout="",
+            stderr=str(exc),
+            blocked_reason=str(exc),
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            backend="local",
         )
     return ExecutionResult(
-        exit_code=proc.returncode, stdout=stdout or "", stderr=stderr or "", timed_out=timed_out,
-        duration_ms=int((time.perf_counter() - started) * 1000), backend="local",
+        exit_code=proc.returncode,
+        stdout=stdout or "",
+        stderr=stderr or "",
+        timed_out=timed_out,
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        backend="local",
     )
 
 

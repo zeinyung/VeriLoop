@@ -2,11 +2,20 @@ from __future__ import annotations
 
 import pytest
 
-from agent.config import Settings
+from agent.config import Settings, get_settings
 from agent.memory.embeddings import HashingEmbedder
 from agent.memory.store import InMemoryStore
 from agent.tools.registry import ToolContext
 from agent.tools.sandbox import Workspace
+
+
+@pytest.fixture(autouse=True)
+def _local_sandbox(monkeypatch):
+    """测试默认走 LocalBackend：单元测试不依赖 Docker，也不该悄悄起容器。"""
+    monkeypatch.setenv("ACA_SANDBOX", "local")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 @pytest.fixture
