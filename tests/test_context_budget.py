@@ -14,6 +14,7 @@ from agent.errors import ConfigError
 from agent.graph.nodes.common import Deps, ModelNode
 from agent.llm.scripted import ScriptedClient
 from agent.observability.events import EventBus, EventType
+from agent.observability.metrics import RunMetrics
 from agent.tools import registry
 
 WINDOW = 8_000
@@ -166,3 +167,79 @@ def test_failure_evidence_layers() -> None:
     assert tight[:3] == essential
     assert any("省略" in item for item in tight[3:])
     assert all("full stdout" not in item for item in tight)
+
+
+# ------------------------------------------------- P4-3 压测与指标 --
+
+
+def test_metrics_record_context_budget_and_overflow() -> None:
+    bus = EventBus("metrics")
+    metrics = RunMetrics("metrics")
+    metrics.attach(bus)
+    bus.emit(
+        EventType.LLM_CALL,
+        phase="act",
+        input_tokens=10,
+        output_tokens=5,
+        context_budget={
+            "window": 1_000,
+            "output_reserve": 100,
+            "safety": 10,
+            "system_tokens": 20,
+            "available": 800,
+            "used": 700,
+            "dropped": 0,
+            "messages": 700,
+        },
+    )
+    bus.emit(
+        EventType.LLM_CALL,
+        phase="act",
+        input_tokens=10,
+        output_tokens=5,
+        context_budget={
+            "window": 1_000,
+            "output_reserve": 100,
+            "safety": 10,
+            "system_tokens": 20,
+            "available": 100,
+            "used": 400,
+            "dropped": 3,
+            "messages": 400,
+        },
+    )
+    snapshot = metrics.snapshot()
+    assert snapshot["context_overflow_count"] == 1
+    assert snapshot["context_overflow_rate"] == 0.5
+    assert snapshot["context_tokens_total"] == 1_100
+    assert snapshot["context_dropped_total"] == 3
+    assert snapshot["context_segments"]["messages"] == 1_100
+
+
+def test_stress_sixty_thousand_token_history_has_no_overflow() -> None:
+    history = [HumanMessage(content="h" * 24_000) for _ in range(10)]
+    memories = [HumanMessage(content="m" * 2_000) for _ in range(20)]
+    retrieval = [HumanMessage(content="r" * 4_000) for _ in range(10)]
+    segments = {
+        "task": [HumanMessage(content="task")],
+        "plan": [HumanMessage(content="plan")],
+        "failure": [HumanMessage(content="exit code 1; failed test_a; TypeError")],
+        "retrieval": retrieval,
+        "memory": memories,
+        "history": history,
+    }
+    budget = ContextBudget(window=128_000, output_reserve=4_096)
+    kept, plan = budget.fit_segments(segments)
+
+    assert plan.used <= plan.available
+    assert plan.dropped > 0
+    assert plan.segments["history"] <= int(plan.available * 0.40) + 1
+    assert len(kept["memory"]) == 20
+    assert len(kept["retrieval"]) == 10
+
+    essential = ["exit code: 1", "failed: test_a", "TypeError", "signature: abc"]
+    detail = "\n".join(f"stderr line {i}" for i in range(60))
+    kept_evidence = fit_failure_evidence(
+        essential, detail, "stdout", quota_tokens=int(plan.available * 0.15)
+    )
+    assert kept_evidence[: len(essential)] == essential

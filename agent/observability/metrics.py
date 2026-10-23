@@ -35,6 +35,10 @@ class RunMetrics:
         self.output_tokens = 0
         self.cache_read_tokens = 0
         self.usd = 0.0
+        self.context_overflow_count = 0
+        self.context_tokens_total = 0
+        self.context_dropped_total = 0
+        self.context_segments: Counter[str] = Counter()
 
         self.retrievals = 0
         self.empty_retrievals = 0
@@ -63,6 +67,7 @@ class RunMetrics:
             self.output_tokens += int(data.get("output_tokens", 0))
             self.cache_read_tokens += int(data.get("cache_read_tokens", 0))
             self.usd = round(self.usd + float(data.get("usd", 0.0)), 6)
+            self._record_context_budget(data.get("context_budget"))
         elif event.type is EventType.RETRIEVAL:
             self.retrievals += 1
             if not data.get("hits"):
@@ -73,6 +78,30 @@ class RunMetrics:
             self.warnings.append(str(data.get("message", "")))
         elif event.type is EventType.RUN_FINISHED:
             self.finished_at = time.time()
+
+    def _record_context_budget(self, budget: Any) -> None:
+        """预算事实来自 LLM_CALL 事件；溢出按 used > available 计一次。"""
+        if not isinstance(budget, dict):
+            return
+        used = int(budget.get("used", 0))
+        available = int(budget.get("available", 0))
+        self.context_tokens_total += used
+        self.context_dropped_total += int(budget.get("dropped", 0))
+        if used > available:
+            self.context_overflow_count += 1
+        fixed_keys = {
+            "window",
+            "output_reserve",
+            "safety",
+            "system_tokens",
+            "available",
+            "used",
+            "dropped",
+        }
+        for name, tokens in budget.items():
+            if name in fixed_keys:
+                continue
+            self.context_segments[str(name)] += int(tokens or 0)
 
     # -- 派生指标 -----------------------------------------------------------
 
@@ -97,6 +126,12 @@ class RunMetrics:
         return round(self.cache_read_tokens / total, 4) if total else 0.0
 
     @property
+    def context_overflow_rate(self) -> float:
+        if not self.llm_requests:
+            return 0.0
+        return round(self.context_overflow_count / self.llm_requests, 4)
+
+    @property
     def duration_s(self) -> float:
         return round((self.finished_at or time.time()) - self.started_at, 3)
 
@@ -119,6 +154,11 @@ class RunMetrics:
             "output_tokens": self.output_tokens,
             "cache_hit_rate": self.cache_hit_rate,
             "usd": round(self.usd, 4),
+            "context_overflow_count": self.context_overflow_count,
+            "context_overflow_rate": self.context_overflow_rate,
+            "context_tokens_total": self.context_tokens_total,
+            "context_dropped_total": self.context_dropped_total,
+            "context_segments": dict(self.context_segments),
             "retrievals": self.retrievals,
             "retrieval_hit_rate": self.retrieval_hit_rate,
             "memories_written": self.memories_written,
