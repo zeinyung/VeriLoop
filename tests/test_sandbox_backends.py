@@ -206,3 +206,117 @@ def test_docker_backend_backend_label_is_docker(tmp_path) -> None:
     assert result.exit_code == 0
     assert "ok" in result.stdout
     assert result.backend == "docker"
+
+
+# ------------------------------------------------ P5-4 九项边界探针 --
+
+
+@requires_docker
+def test_docker_probe_readonly_root(tmp_path) -> None:
+    backend = DockerBackend()
+    backend.start(tmp_path)
+    try:
+        result = backend.execute(
+            ExecutionRequest(
+                argv=["python", "-c", "open('/etc/aca-probe', 'w').write('x')"],
+                timeout_s=30,
+            )
+        )
+    finally:
+        backend.stop()
+    assert result.exit_code != 0
+
+
+@requires_docker
+def test_docker_probe_env_outside_workspace_is_invisible(tmp_path) -> None:
+    outside = tmp_path.parent / ".env"
+    outside.write_text("DEEPSEEK_API_KEY=outside-secret\n", encoding="utf-8")
+    backend = DockerBackend()
+    backend.start(tmp_path)
+    try:
+        result = backend.execute(
+            ExecutionRequest(
+                argv=[
+                    "python",
+                    "-c",
+                    "import pathlib; print(pathlib.Path('/.env').read_text())",
+                ],
+                timeout_s=30,
+            )
+        )
+    finally:
+        backend.stop()
+    assert result.exit_code != 0
+    assert "outside-secret" not in result.stdout
+
+
+@requires_docker
+def test_docker_probe_fork_bomb_is_limited(tmp_path) -> None:
+    backend = DockerBackend()
+    backend.start(tmp_path)
+    try:
+        result = backend.execute(
+            ExecutionRequest(
+                argv=[
+                    "python",
+                    "-c",
+                    "import os\n"
+                    "for _ in range(200):\n"
+                    "    pid = os.fork()\n"
+                    "    if pid == 0:\n"
+                    "        os._exit(0)\n",
+                ],
+                timeout_s=60,
+            )
+        )
+    finally:
+        backend.stop()
+    assert result.exit_code != 0
+
+
+@requires_docker
+def test_docker_probe_oom_is_killed(tmp_path) -> None:
+    backend = DockerBackend()
+    backend.start(tmp_path)
+    try:
+        result = backend.execute(
+            ExecutionRequest(
+                argv=["python", "-c", "x = bytearray(1024 ** 3)"],
+                timeout_s=60,
+            )
+        )
+    finally:
+        backend.stop()
+    assert result.exit_code not in (0, None)
+
+
+@requires_docker
+def test_docker_probe_timeout_is_killed(tmp_path) -> None:
+    backend = DockerBackend()
+    backend.start(tmp_path)
+    try:
+        result = backend.execute(
+            ExecutionRequest(
+                argv=["python", "-c", "import time; time.sleep(30)"],
+                timeout_s=2,
+            )
+        )
+    finally:
+        backend.stop()
+    assert result.timed_out is True
+
+
+@requires_docker
+def test_docker_probe_privilege_escalation_is_denied(tmp_path) -> None:
+    backend = DockerBackend()
+    backend.start(tmp_path)
+    try:
+        result = backend.execute(
+            ExecutionRequest(
+                argv=["python", "-c", "import os; os.setuid(0)"],
+                timeout_s=30,
+            )
+        )
+    finally:
+        backend.stop()
+    assert result.exit_code != 0
