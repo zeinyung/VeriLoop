@@ -9,9 +9,15 @@ from __future__ import annotations
 
 import os
 import shutil
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from agent.errors import SandboxViolation
+
+# 与 workspace/protected.py 的 assert_no_sensitive_files 保持同一口径；
+# 断言层拒绝创建任务，遮蔽层把仍存在的文件在容器内表现为空文件。
+SENSITIVE_NAMES = {".env", "id_rsa"}
+SENSITIVE_SUFFIXES = (".pem", ".key")
+SENSITIVE_DIRS = {".ssh"}
 
 IGNORED_DIRS = {
     ".git",
@@ -129,6 +135,26 @@ class Workspace:
     def snapshot(self) -> dict[str, str]:
         """供评测框架比较前后差异的低成本内容映射。"""
         return {p: self.read(p) for p in self.walk() if _is_text(p)}
+
+    def sensitive_files(self) -> list[str]:
+        """列出需要在容器内遮蔽的敏感路径（.env、私钥、.ssh 目录）。
+
+        与 `ProtectedPaths.assert_no_sensitive_files` 同一口径：断言层负责拒绝创建
+        任务，本方法供 DockerBackend 在挂载时用 `/dev/null` 覆盖残余文件。
+        """
+        from agent.workspace.protected import ProtectedPaths
+
+        found: list[str] = []
+        for item in ProtectedPaths(self.root).inventory():
+            parts = PurePosixPath(item.path).parts
+            name = parts[-1].casefold()
+            if (
+                name in SENSITIVE_NAMES
+                or name.endswith(SENSITIVE_SUFFIXES)
+                or SENSITIVE_DIRS & {part.casefold() for part in parts}
+            ):
+                found.append(item.path)
+        return found
 
     def destroy(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)

@@ -60,38 +60,41 @@ class DockerBackend:
             + hashlib.sha256(str(self._root).encode("utf-8")).hexdigest()[:12]
         )
         self._remove_container()
-        created = self._run(
-            [
-                DOCKER,
-                "create",
-                "--name",
-                self._container,
-                "--network",
-                "none",
-                "--read-only",
-                "--tmpfs",
-                "/tmp:rw,size=64m",
-                "--user",
-                "1000:1000",
-                "--cap-drop",
-                "ALL",
-                "--security-opt",
-                "no-new-privileges",
-                "--memory",
-                self.memory,
-                "--cpus",
-                self.cpus,
-                "--pids-limit",
-                str(self.pids_limit),
-                "-v",
-                f"{self._root}:/workspace:rw",
-                "-w",
-                "/workspace",
-                self.image,
-                "sleep",
-                "infinity",
-            ]
-        )
+        command = [
+            DOCKER,
+            "create",
+            "--name",
+            self._container,
+            "--network",
+            "none",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,size=64m",
+            "--user",
+            "1000:1000",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--memory",
+            self.memory,
+            "--cpus",
+            self.cpus,
+            "--pids-limit",
+            str(self.pids_limit),
+            "-v",
+            f"{self._root}:/workspace:rw",
+            "-w",
+            "/workspace",
+        ]
+        # 第二层防御：工作区里仍存在的敏感文件在容器内用 /dev/null 空文件覆盖。
+        # 延迟导入避免 tools 包初始化时的循环依赖。
+        from agent.tools.sandbox import Workspace
+
+        for relative in Workspace(self._root).sensitive_files():
+            command += ["-v", f"/dev/null:/workspace/{relative}:ro"]
+        command += [self.image, "sleep", "infinity"]
+        created = self._run(command)
         if created.returncode != 0:
             raise ToolError(
                 "docker create failed: " + (created.stderr or created.stdout).strip()[:500]

@@ -117,7 +117,15 @@ class Agent:
         )
         log.info("run %s started in %s", run_id, ws.root)
 
+        backend = None
         try:
+            if self.settings.sandbox == "docker":
+                # 授权断言已在上面执行；这里在任务开始前启动容器并挂载遮蔽剩余敏感文件。
+                from agent.sandbox.docker import DockerBackend
+
+                backend = DockerBackend(image=self.settings.sandbox_image)
+                backend.start(ws.root)
+                ctx.scratch["sandbox_backend"] = backend
             graph = build_graph(deps, required_checks=build_required_checks(ws.root, task_checks))
             final = graph.invoke(
                 initial_state(run_id, task),
@@ -138,6 +146,8 @@ class Agent:
             )
             bus.emit(EventType.RUN_FINISHED, status=result.status.value, summary=result.summary)
         finally:
+            if backend is not None:
+                backend.stop()
             if writer:
                 writer.close()
 
