@@ -10,9 +10,13 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any, cast
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import Command
 
 from agent.config import Settings, get_settings
 from agent.graph.builder import build_graph
@@ -64,6 +68,7 @@ class Agent:
         workspace: str | Path | None = None,
         bus: EventBus | None = None,
         task_checks: list[CheckSpec] | None = None,
+        resume: dict[str, Any] | None = None,
     ) -> RunResult:
         run_id = run_id or new_id("run")
         started = time.time()
@@ -108,16 +113,18 @@ class Agent:
             tool_names=self._enabled_tools(),
         )
 
-        bus.emit(
-            EventType.RUN_STARTED,
-            task=task,
-            workspace=str(ws.root),
-            model=self.settings.model,
-            tools=deps.tool_names,
-        )
+        if resume is None:
+            bus.emit(
+                EventType.RUN_STARTED,
+                task=task,
+                workspace=str(ws.root),
+                model=self.settings.model,
+                tools=deps.tool_names,
+            )
         log.info("run %s started in %s", run_id, ws.root)
 
         backend = None
+        checkpoint_conn = None
         try:
             if self.settings.sandbox == "docker":
                 # 授权断言已在上面执行；这里在任务开始前启动容器并挂载遮蔽剩余敏感文件。
@@ -126,12 +133,28 @@ class Agent:
                 backend = DockerBackend(image=self.settings.sandbox_image)
                 backend.start(ws.root)
                 ctx.scratch["sandbox_backend"] = backend
-            graph = build_graph(deps, required_checks=build_required_checks(ws.root, task_checks))
-            final = graph.invoke(
-                initial_state(run_id, task),
-                config={"recursion_limit": self.settings.max_iterations * 6 + 20},
+            self.settings.trace_dir.mkdir(parents=True, exist_ok=True)
+            checkpoint_conn = sqlite3.connect(
+                self.settings.trace_dir / "checkpoints.sqlite", check_same_thread=False,
             )
-            result = self._to_result(run_id, task, final, started)
+            graph = build_graph(
+                deps, required_checks=build_required_checks(ws.root, task_checks),
+                checkpointer=SqliteSaver(checkpoint_conn),
+            )
+            final = graph.invoke(
+                initial_state(run_id, task) if resume is None else Command(resume=resume),
+                config={
+                    "recursion_limit": self.settings.max_iterations * 6 + 20,
+                    "configurable": {"thread_id": run_id},
+                },
+            )
+            if "__interrupt__" in final:
+                result = RunResult(
+                    run_id=run_id, task=task, status=RunStatus.ACTING,
+                    summary="Awaiting tool approval", started_at=started,
+                )
+            else:
+                result = self._to_result(run_id, task, final, started)
         except Exception as exc:  # noqa: BLE001 - 单次运行失败不能拖垮服务器
             log.exception("run %s crashed", run_id)
             bus.emit(EventType.WARNING, message=f"run crashed: {exc}")
@@ -148,6 +171,8 @@ class Agent:
         finally:
             if backend is not None:
                 backend.stop()
+            if checkpoint_conn is not None:
+                checkpoint_conn.close()
             if writer:
                 writer.close()
 

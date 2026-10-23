@@ -71,6 +71,7 @@ class Settings(BaseSettings):
     allowed_workspace_roots: list[Path] = Field(default_factory=lambda: [Path("./workspaces")])
     api_token: str = ""
     shell_timeout: int = 60
+    approval_timeout_s: int = Field(default=300, gt=0)
     max_file_bytes: int = 512_000
 
     # --- 检索 --------------------------------------------------------------

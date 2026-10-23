@@ -56,6 +56,8 @@ class AgentState(TypedDict, total=False):
     messages: Annotated[list[AnyMessage], add_messages]
 
     last_results: list[ToolResult]
+    approval_refusals: dict[str, str]
+    approval_deadline_at: float | None
     completion: CompletionDecision | None
     submission_accepted: bool
     last_observation: Observation | None
@@ -123,6 +125,8 @@ def initial_state(run_id: str, task: str) -> AgentState:
         citations=[],
         messages=[],
         last_results=[],
+        approval_refusals={},
+        approval_deadline_at=None,
         completion=None,
         submission_accepted=False,
         last_observation=None,

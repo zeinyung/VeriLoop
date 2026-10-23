@@ -11,6 +11,7 @@ from langgraph.graph import END, StateGraph
 
 from agent.graph.nodes import Deps, Nodes
 from agent.graph.nodes.common import over_budget
+from agent.graph.nodes.tools import approval as approve_tools
 from agent.graph.recovery import (
     RecoveryJudge,
     record_terminal_round,
@@ -39,6 +40,7 @@ def build_graph(
     required_checks: list[CheckSpec] | None = None,
     evidence_gate: bool | None = None,
     event_replanning: bool | None = None,
+    checkpointer: Any | None = None,
 ) -> Any:
     """构建状态图；两个消融因子只供 P8 评测使用，默认跟随配置（全开）。"""
     nodes = Nodes(deps)
@@ -81,7 +83,14 @@ def build_graph(
             # 空响应不能抹掉已有摘要；两次 prose 本身不再拥有终止力。
             if not updates.get("summary") and state.get("summary"):
                 updates["summary"] = state["summary"]
+        elif isinstance(message, AIMessage) and message.tool_calls:
+            updates["approval_deadline_at"] = time.time() + settings.approval_timeout_s
         return updates
+
+    def approval(state: AgentState) -> AgentState:
+        if terminal_reason(state, settings, check_iterations=False):
+            return AgentState(approval_refusals={})
+        return approve_tools(state, deps)
 
     def tools(state: AgentState) -> AgentState:
         reason = terminal_reason(state, settings, check_iterations=False)
@@ -261,7 +270,8 @@ def build_graph(
         ("plan", nodes.plan),
         ("replan", nodes.replan),
         ("act", act),
-        ("tools", tools),
+        ("approval", approval),
+        ("execute_tools", tools),
         ("collect_results", collect_results),
         ("observe", nodes.observe),
         ("completion", completion),
@@ -279,7 +289,8 @@ def build_graph(
     graph.add_conditional_edges("ground", before_plan, {"plan": "plan", "halt": "halt"})
     graph.add_conditional_edges("plan", before_act, {"act": "act", "halt": "halt"})
     graph.add_conditional_edges("replan", before_act, {"act": "act", "halt": "halt"})
-    graph.add_edge("tools", "collect_results")
+    graph.add_edge("approval", "execute_tools")
+    graph.add_edge("execute_tools", "collect_results")
     graph.add_conditional_edges(
         "collect_results", after_tools, {"observe": "observe", "halt": "halt"}
     )
@@ -291,7 +302,7 @@ def build_graph(
     graph.add_edge("summarise", END)
     graph.add_conditional_edges(
         "act", route_after_act,
-        {"tools": "tools", "act": "act", "finalize": "finalize", "halt": "halt"},
+        {"tools": "approval", "act": "act", "finalize": "finalize", "halt": "halt"},
     )
     graph.add_conditional_edges(
         "completion", route_after_completion,
@@ -301,4 +312,4 @@ def build_graph(
     graph.add_conditional_edges(
         "recovery_judge", route_after_judge, {"act": "act", "replan": "replan", "halt": "halt"},
     )
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
