@@ -42,8 +42,16 @@ BINARY_SUFFIXES = {
 class Workspace:
     """单次运行使用的沙箱目录。"""
 
-    def __init__(self, root: str | os.PathLike[str], max_file_bytes: int = 512_000) -> None:
+    def __init__(self, root: str | os.PathLike[str], max_file_bytes: int = 512_000,
+                 allowed_roots: list[Path] | None = None) -> None:
         self.root = Path(root).expanduser().resolve()
+        if allowed_roots is not None:
+            roots = [Path(item).expanduser().resolve() for item in allowed_roots]
+            if not any(self.root == item or item in self.root.parents for item in roots):
+                raise SandboxViolation(
+                    f"workspace {self.root} is outside allowed roots: "
+                    + ", ".join(str(item) for item in roots)
+                )
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_file_bytes = max_file_bytes
 

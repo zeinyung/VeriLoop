@@ -51,6 +51,7 @@ class Agent:
         registry: ToolRegistry | None = None,
         tools: list[str] | None = None,
         trace: bool = True,
+        allowed_roots: list[Path] | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.llm = llm or build_client(self.settings)
@@ -59,6 +60,7 @@ class Agent:
         self.registry = registry or tool_registry
         self.tools = tools
         self.trace = trace
+        self.allowed_roots = allowed_roots
 
     def run(
         self,
@@ -76,6 +78,7 @@ class Agent:
         ws = Workspace(
             workspace or (self.settings.workspace_root / run_id),
             max_file_bytes=self.settings.max_file_bytes,
+            allowed_roots=self.allowed_roots,
         )
         ProtectedPaths(ws.root).assert_no_sensitive_files()
         watcher = WorkspaceWatcher(

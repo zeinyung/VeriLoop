@@ -1,0 +1,235 @@
+"""P6-4 API boundary, authentication and durable approval entry tests."""
+
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from agent.config import get_settings
+from server.app import app
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACA_WORKSPACE_ROOT", str(tmp_path / "workspaces"))
+    monkeypatch.setenv("ACA_ALLOWED_WORKSPACE_ROOTS", f'["{tmp_path.as_posix()}"]')
+    monkeypatch.setenv("ACA_TRACE_DIR", str(tmp_path / "traces"))
+    monkeypatch.setenv("ACA_DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none")
+    monkeypatch.setenv("ACA_EMBEDDING_PROVIDER", "hashing")
+    monkeypatch.setenv("ACA_API_TOKEN", "test-secret")
+    get_settings.cache_clear()
+    with TestClient(app) as test_client:
+        yield test_client
+    get_settings.cache_clear()
+
+
+def _auth() -> dict[str, str]:
+    return {"Authorization": "Bearer test-secret"}
+
+
+def test_read_routes_and_websocket_require_token(client):
+    for path in ("/api/runs/run_missing", "/api/memory", "/api/knowledge",
+                 "/api/metrics", "/api/approvals"):
+        assert client.get(path).status_code == 401
+        assert client.get(path, headers=_auth()).status_code != 401
+    assert client.get("/api/health").status_code == 200
+    with pytest.raises(WebSocketDisconnect) as error, client.websocket_connect(
+        "/ws/runs/run_missing"
+    ):
+        pass
+    assert error.value.code == 1008
+
+
+def test_workspace_and_index_paths_are_confined(client, tmp_path, monkeypatch):
+    root = tmp_path / "allowed"
+    root.mkdir()
+    outside = tmp_path.parent / f"outside-{tmp_path.name}"
+    # An existing outside path is unnecessary: resolve() must reject before any creation.
+    payload = {"task": "Write a small helper", "workspace": str(outside)}
+    denied = client.post("/api/runs", json=payload, headers=_auth())
+    assert denied.status_code == 400
+    assert str(tmp_path) in denied.json()["detail"]["allowed_roots"]
+    assert not outside.exists()
+
+    monkeypatch.setattr(app.state.runs, "start", lambda task, workspace: type(
+        "Record", (), {"id": "run_test", "status": type("Status", (), {"value": "queued"})()}
+    )())
+    valid = client.post("/api/runs", json={**payload, "workspace": str(root)},
+                        headers=_auth())
+    assert valid.status_code == 202
+
+    denied_index = client.post("/api/knowledge/index", json={"path": str(outside)},
+                               headers=_auth())
+    assert denied_index.status_code == 400
+    assert str(tmp_path) in denied_index.json()["detail"]["allowed_roots"]
+    secret = root / ".env"
+    secret.write_text("SECRET=test", encoding="utf-8")
+    assert client.post("/api/knowledge/index", json={"path": str(secret)},
+                       headers=_auth()).status_code == 400
+    safe = root / "notes.txt"
+    safe.write_text("safe notes for indexing", encoding="utf-8")
+    assert client.post("/api/knowledge/index", json={"path": str(safe)},
+                       headers=_auth()).status_code == 200
+
+
+def test_non_loopback_serve_requires_token(monkeypatch):
+    from agent.cli import serve
+
+    monkeypatch.setenv("ACA_API_TOKEN", "")
+    get_settings.cache_clear()
+    with pytest.raises(Exception, match="ACA_API_TOKEN"):
+        serve(host="0.0.0.0", port=8000, reload=False)
+    get_settings.cache_clear()
+
+
+def test_fake_pending_checkpoint_is_listed_after_restart(client, tmp_path):
+    """Fake graph call; real SQLite saver persists the interrupt for API lookup."""
+    import sqlite3
+    from typing import TypedDict
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.graph import StateGraph
+    from langgraph.types import interrupt
+
+    class State(TypedDict):
+        answer: str
+        task: str
+
+    def pause(state: State) -> State:
+        decision = interrupt({"call_id": "call-1", "tool": "write_file",
+                              "args": {"path": "requirements.txt"},
+                              "risk": {"level": "approve", "reasons": ["dependency"]},
+                              "expires_at": time.time() + 300})
+        return {"answer": str(decision)}
+
+    path = get_settings().trace_dir / "checkpoints.sqlite"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, check_same_thread=False)
+    try:
+        graph = StateGraph(State)
+        graph.add_node("approval", pause)
+        graph.set_entry_point("approval")
+        graph.set_finish_point("approval")
+        paused = graph.compile(checkpointer=SqliteSaver(conn)).invoke(
+            {"answer": "", "task": "T" * 2500},
+            {"configurable": {"thread_id": "run_fake"}},
+        )
+        assert paused["__interrupt__"]
+    finally:
+        conn.close()
+    trace = get_settings().trace_dir / "run_fake.jsonl"
+    trace.write_text(json.dumps({"type": "run.started", "data": {
+        "task": "Write a small helper", "workspace": str(tmp_path)}}) + "\n",
+                     encoding="utf-8")
+    response = client.get("/api/approvals", headers=_auth())
+    assert response.status_code == 200
+    assert response.json()["approvals"][0]["id"] == "run_fake:call-1"
+    assert response.json()["approvals"][0]["task"] == "T" * 2500
+    assert client.get("/api/approvals/run_fake:call-1", headers=_auth()).status_code == 200
+
+
+def test_fake_api_resumes_two_approvals_one_at_a_time(client, tmp_path, monkeypatch):
+    """Fake Agent; real checkpoint advances and stale approvals cannot be reused."""
+    import importlib
+    import sqlite3
+    from types import SimpleNamespace
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.graph import StateGraph
+    from langgraph.types import Command, interrupt
+
+    from agent.types import RunStatus
+
+    module = importlib.import_module("server.app")
+    path = get_settings().trace_dir / "checkpoints.sqlite"
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def make_graph(conn):
+        def pause(state):
+            first = interrupt({"call_id": "first", "tool": "write_file",
+                               "args": {"path": "requirements.txt"},
+                               "risk": {"level": "approve", "reasons": ["dependency"]}})
+            second = interrupt({"call_id": "second", "tool": "write_file",
+                                "args": {"path": "pyproject.toml"},
+                                "risk": {"level": "approve", "reasons": ["dependency"]}})
+            return {"answer": f"{first['approved']}:{second['approved']}"}
+
+        graph = StateGraph(dict)
+        graph.add_node("approval", pause)
+        graph.set_entry_point("approval")
+        graph.set_finish_point("approval")
+        return graph.compile(checkpointer=SqliteSaver(conn))
+
+    config = {"configurable": {"thread_id": "run_two"}}
+    conn = sqlite3.connect(path, check_same_thread=False)
+    try:
+        assert make_graph(conn).invoke({"answer": ""}, config)["__interrupt__"]
+    finally:
+        conn.close()
+    (get_settings().trace_dir / "run_two.jsonl").write_text(json.dumps({
+        "type": "run.started", "data": {"task": "Write a small helper",
+                                         "workspace": str(tmp_path)},
+    }) + "\n", encoding="utf-8")
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, task, *, run_id, workspace, bus, resume):
+            connection = sqlite3.connect(path, check_same_thread=False)
+            try:
+                state = make_graph(connection).invoke(Command(resume=resume), config)
+                status = (RunStatus.ACTING if "__interrupt__" in state
+                          else RunStatus.SUCCEEDED)
+                return SimpleNamespace(status=status)
+            finally:
+                connection.close()
+
+    monkeypatch.setattr(module, "Agent", FakeAgent)
+    first = client.post("/api/approvals/run_two:first",
+                        json={"approved": True, "reason": "reviewed"}, headers=_auth())
+    assert first.status_code == 200
+    assert first.json()["next_approval"]["id"] == "run_two:second"
+    assert client.post("/api/approvals/run_two:first", json={"approved": True},
+                       headers=_auth()).status_code == 404
+    second = client.post("/api/approvals/run_two:second",
+                         json={"approved": False, "reason": "no"}, headers=_auth())
+    assert second.status_code == 200
+    assert second.json()["next_approval"] is None
+
+
+def test_fake_cli_can_resume_its_explicit_workspace_outside_api_roots(
+    client, tmp_path, monkeypatch,
+):
+    """Fake Agent isolates the CLI path rule from the API's allowed-root rule."""
+    import importlib
+    from types import SimpleNamespace
+
+    from agent.types import RunStatus
+
+    module = importlib.import_module("server.app")
+    outside = tmp_path.parent / f"cli-{tmp_path.name}"
+    seen = {}
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            seen["allowed_roots"] = kwargs["allowed_roots"]
+
+        def run(self, task, *, run_id, workspace, bus, resume):
+            seen["workspace"] = workspace
+            return SimpleNamespace(status=RunStatus.SUCCEEDED)
+
+    monkeypatch.setattr(module, "Agent", FakeAgent)
+    monkeypatch.setattr(module, "get_approval", lambda settings, approval_id: {
+        "task": "Write a small helper", "workspace": str(outside), "run_id": "run_cli",
+    })
+    result = module.resolve_approval(
+        get_settings(), "run_cli:call", module.ApprovalDecision(approved=True),
+        enforce_allowed_roots=False,
+    )
+    assert result["status"] == "succeeded"
+    assert seen == {"allowed_roots": None, "workspace": outside.resolve()}

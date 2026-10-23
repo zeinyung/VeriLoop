@@ -68,7 +68,7 @@ class Settings(BaseSettings):
     workspace_root: Path = Path("./workspaces")
     sandbox: Literal["docker", "local"] = "docker"
     sandbox_image: str = "aca-sandbox:latest"
-    allowed_workspace_roots: list[Path] = Field(default_factory=lambda: [Path("./workspaces")])
+    allowed_workspace_roots: list[Path] | None = None
     api_token: str = ""
     shell_timeout: int = 60
     approval_timeout_s: int = Field(default=300, gt=0)
@@ -96,6 +96,11 @@ class Settings(BaseSettings):
     @property
     def has_llm_credentials(self) -> bool:
         return bool(self.deepseek_api_key.strip())
+
+    @property
+    def effective_allowed_workspace_roots(self) -> list[Path]:
+        """The default follows workspace_root, including when that root is overridden."""
+        return self.allowed_workspace_roots or [self.workspace_root]
 
     @model_validator(mode="after")
     def _complete_prices(self) -> Settings:

@@ -32,6 +32,8 @@ def checked_workspace(tmp_path: Path) -> str:
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ACA_WORKSPACE_ROOT", str(tmp_path / "workspaces"))
+    monkeypatch.setenv("ACA_ALLOWED_WORKSPACE_ROOTS", f'["{tmp_path.as_posix()}"]')
+    monkeypatch.setenv("ACA_API_TOKEN", "test-api-token")
     monkeypatch.setenv("ACA_TRACE_DIR", str(tmp_path / "traces"))
     monkeypatch.setenv("ACA_DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "")
@@ -41,6 +43,7 @@ def client(tmp_path, monkeypatch):
 
     get_settings.cache_clear()
     with TestClient(app) as test_client:
+        test_client.headers["Authorization"] = "Bearer test-api-token"
         yield test_client
     get_settings.cache_clear()
 

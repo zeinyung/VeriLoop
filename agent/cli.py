@@ -7,6 +7,7 @@ Postgres。
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 from pathlib import Path
@@ -30,6 +31,8 @@ app = typer.Typer(
 )
 memory_app = typer.Typer(no_args_is_help=True, help="Inspect long-term memory.")
 app.add_typer(memory_app, name="memory")
+approvals_app = typer.Typer(no_args_is_help=True, help="Review paused tool calls.")
+app.add_typer(approvals_app, name="approvals")
 
 console = Console()
 
@@ -285,6 +288,66 @@ def migrate() -> None:
     console.print(f"applied [green]{len(applied)}[/] statement(s)")
 
 
+@approvals_app.command("list")
+def approvals_list() -> None:
+    """List tool calls waiting for a human decision."""
+    from server.app import list_approvals
+
+    items = list_approvals(get_settings())
+    table = Table("id", "tool", "expires_at")
+    for item in items:
+        table.add_row(item["id"], item["tool"], str(item.get("expires_at", "")))
+    console.print(table)
+
+
+@approvals_app.command("show")
+def approvals_show(approval_id: str) -> None:
+    """Show the tool, arguments and risk reasons for one pending call."""
+    from server.app import get_approval
+
+    item = get_approval(get_settings(), approval_id)
+    if item is None:
+        console.print("[red]no such pending approval[/]")
+        raise typer.Exit(1)
+    console.print_json(data=item)
+
+
+def _decide_approval(approval_id: str, approved: bool, reason: str) -> None:
+    from agent.memory.embeddings import build_embedder
+    from agent.memory.store import build_memory_store
+    from agent.rag.retriever import build_retriever
+    from server.app import ApprovalDecision, resolve_approval
+
+    settings = get_settings()
+    embedder = build_embedder(settings)
+    memory = build_memory_store(settings, embedder)
+    retriever = build_retriever(settings)
+    try:
+        outcome = resolve_approval(
+            settings, approval_id, ApprovalDecision(approved=approved, reason=reason),
+            memory=memory, retriever=retriever, enforce_allowed_roots=False,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(1) from exc
+    console.print_json(data={key: value for key, value in outcome.items()
+                             if key != "result"})
+
+
+@approvals_app.command("approve")
+def approvals_approve(approval_id: str,
+                      reason: str = typer.Option("approved by reviewer", "--reason")) -> None:
+    """Approve and resume the selected tool call."""
+    _decide_approval(approval_id, True, reason)
+
+
+@approvals_app.command("deny")
+def approvals_deny(approval_id: str,
+                   reason: str = typer.Option("denied by reviewer", "--reason")) -> None:
+    """Deny the selected tool call and resume the agent with that reason."""
+    _decide_approval(approval_id, False, reason)
+
+
 @app.command()
 def serve(
     host: str = typer.Option("127.0.0.1", "--host"),
@@ -293,6 +356,13 @@ def serve(
 ) -> None:
     """启动仪表盘和 HTTP API。"""
     import uvicorn
+
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host.lower() == "localhost"
+    if not loopback and not get_settings().api_token:
+        raise typer.BadParameter("ACA_API_TOKEN is required for non-loopback host")
 
     uvicorn.run("server.app:app", host=host, port=port, reload=reload)
 
