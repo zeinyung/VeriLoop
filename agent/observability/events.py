@@ -44,6 +44,7 @@ class EventType(str, Enum):
     CONTEXT_BUDGET = "context.budget"
     MEMORY_CANDIDATE = "memory.candidate"
     MEMORY_ACTIVATED = "memory.activated"
+    MEMORY_REJECTED = "memory.rejected"
     MEMORY_SUPERSEDED = "memory.superseded"
     RETRIEVAL = "memory.retrieval"
     MEMORY_WRITE = "memory.write"

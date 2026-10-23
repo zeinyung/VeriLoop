@@ -268,6 +268,8 @@ class Mem0Backend:
     @staticmethod
     def _record(row: dict[str, Any]) -> MemoryRecord:
         metadata = dict(row.get("metadata") or {})
+        if row.get("run_id") is not None:
+            metadata["run_id"] = str(row["run_id"])
         return MemoryRecord(
             id=str(row.get("id", "")),
             kind=str(metadata.get("kind", "lesson")),

@@ -17,14 +17,36 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from agent.memory.backend import VALID_KINDS, VALID_SOURCES, MemoryBackend, content_hash
 from agent.types import MemoryRecord
 
+if TYPE_CHECKING:
+    from agent.tools.registry import ToolContext
+
 log = logging.getLogger(__name__)
+
+
+def memory_project(project_root: str | Path, *, explicit: str = "") -> str:
+    """Use a logical project ID when supplied, else a canonical stable root."""
+    chosen = explicit.strip()
+    return chosen or os.path.normcase(str(Path(project_root).expanduser().resolve()))
+
+
+def run_scope(ctx: ToolContext) -> dict[str, str]:
+    """A run carries the same project ID through tools and the completion gate."""
+    explicit = ctx.memory_project or ctx.settings.memory_project
+    return {"project": memory_project(ctx.workspace.root, explicit=explicit)}
+
+
+def run_governance(ctx: ToolContext) -> MemoryGovernance | None:
+    """Use the governed contract; never fall back to a direct active write."""
+    return MemoryGovernance(ctx.memory) if isinstance(ctx.memory, MemoryBackend) else None
 
 # 各 kind 召回时必须匹配的作用域键；记录里为 None 的键视为跨作用域。
 _SCOPE_KEYS = {
@@ -145,7 +167,7 @@ class MemoryGovernance:
             # M3：显式偏好直接生效，任务推导事实先写候选。
             record_status = "active" if source == "user" else "pending"
 
-        if evidence_ids:
+        if evidence_ids is not None:
             payload["evidence_ids"] = list(evidence_ids)
         if run_id:
             payload["run_id"] = run_id
@@ -216,13 +238,26 @@ class MemoryGovernance:
                 break
         return picked
 
-    def activate(self, memory_id: str) -> bool:
-        """M3：gate 接受提交后把候选提升为 active。"""
-        return self.backend.update(memory_id, status="active")
+    def activate(
+        self, memory_id: str, *, evidence_ids: Sequence[str] | None = None,
+    ) -> bool:
+        """M3：gate 接受提交后把候选提升为 active，并绑定实际验收证据。"""
+        metadata = {"evidence_ids": list(evidence_ids)} if evidence_ids is not None else None
+        return self.backend.update(memory_id, status="active", metadata=metadata)
 
     def reject(self, memory_id: str) -> bool:
         """M3：验证失败或被拒时把候选标记为 rejected。"""
         return self.backend.update(memory_id, status="rejected")
+
+    def pending_for_run(
+        self, *, run_id: str, scope: dict[str, Any],
+    ) -> list[MemoryRecord]:
+        """Find durable candidates even when a checkpoint missed a tool result."""
+        records = self.backend.list(
+            scope={"project": str(scope["project"])}, statuses=["pending"], limit=1000,
+        )
+        return [record for record in records
+                if record.metadata.get("run_id") == run_id]
 
     def archive_overflow(self, *, scope: dict[str, Any], limit: int) -> list[str]:
         """M8：容量淘汰，最久未用先归档；默认不自动调用，由调用方显式触发。

@@ -297,11 +297,15 @@ def test_governance_m3_preference_is_active_and_task_fact_is_pending(
         run_id="run-1",
         evidence_ids=["evidence-1"],
     )
+    assert [record.id for record in governed.pending_for_run(
+        run_id="run-1", scope={"project": "a"},
+    )] == [pending]
     found = governed.recall(
         "pytest", scope={"project": "a", "source_digest": "d1"}
     )
     assert [record.id for record in found] == [preference]
     assert governed.activate(pending) is True
+    assert governed.pending_for_run(run_id="run-1", scope={"project": "a"}) == []
     found = governed.recall(
         "entrypoint", scope={"project": "a", "source_digest": "d1"}
     )

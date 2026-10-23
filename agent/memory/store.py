@@ -15,10 +15,13 @@ import logging
 import math
 import time
 import uuid
+from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from agent.memory import db
+from agent.memory.backend import content_hash
 from agent.memory.embeddings import Embedder, cosine
 from agent.types import MemoryRecord
 
@@ -84,8 +87,71 @@ class InMemoryStore:
         }
         return memory_id
 
+    def add(
+        self, text: str, *, kind: str = "lesson",
+        scope: dict[str, Any] | None = None, source: str = "tool",
+        subject: str | None = None, status: str = "active",
+        metadata: dict[str, Any] | None = None,
+        expires_at: datetime | None = None,
+        supersedes_id: str | None = None,
+    ) -> str:
+        """Implement the governance backend contract for local runs and tests."""
+        if not (scope or {}).get("project"):
+            raise ValueError("memory writes require a scope.project")
+        payload = {
+            **(metadata or {}), "scope": dict(scope or {}), "source": source,
+            "subject": subject, "status": status, "content_hash": content_hash(text),
+            "supersedes": supersedes_id,
+        }
+        if expires_at is not None:
+            payload["expires_at"] = expires_at.isoformat()
+        return self.write(text, kind=kind, metadata=payload)
+
+    def list(
+        self, *, scope: dict[str, Any] | None = None,
+        statuses: Sequence[str] | None = None, limit: int = 20,
+    ) -> list[MemoryRecord]:
+        rows = sorted(self._rows.values(), key=lambda row: row["created_at"], reverse=True)
+        return [self._record(row) for row in rows if self._matches(row, scope, statuses)][:limit]
+
+    def update(
+        self, memory_id: str, *, status: str | None = None,
+        metadata: dict[str, Any] | None = None, text: str | None = None,
+    ) -> bool:
+        row = self._rows.get(memory_id)
+        if row is None:
+            return False
+        row["metadata"] = {**row["metadata"], **(metadata or {})}
+        if status is not None:
+            row["metadata"]["status"] = status
+        if text is not None:
+            row["text"] = text
+            row["embedding"] = self.embedder.embed([text])[0]
+            row["metadata"]["content_hash"] = content_hash(text)
+        return True
+
+    @staticmethod
+    def _matches(
+        row: dict[str, Any], scope: dict[str, Any] | None,
+        statuses: Sequence[str] | None,
+    ) -> bool:
+        metadata = row["metadata"]
+        if scope and any(metadata.get("scope", {}).get(key) != value
+                         for key, value in scope.items()):
+            return False
+        return not statuses or metadata.get("status", "active") in statuses
+
+    @staticmethod
+    def _record(row: dict[str, Any], score: float = 0.0) -> MemoryRecord:
+        return MemoryRecord(
+            id=row["id"], kind=row["kind"], text=row["text"], score=score,
+            created_at=row["created_at"], metadata=dict(row["metadata"]),
+        )
+
     def search(self, query: str, k: int = 5,
-               kinds: list[str] | None = None) -> list[MemoryRecord]:
+               kinds: Sequence[str] | None = None, *,
+               scope: dict[str, Any] | None = None,
+               statuses: Sequence[str] | None = None) -> list[MemoryRecord]:
         if not self._rows:
             return []
         qvec = self.embedder.embed([query])[0]
@@ -94,19 +160,15 @@ class InMemoryStore:
         for row in self._rows.values():
             if kinds and row["kind"] not in kinds:
                 continue
+            if not self._matches(row, scope, statuses):
+                continue
             sim = cosine(qvec, row["embedding"])
             scored.append((rank_memory(sim, now - row["created_at"], row["use_count"]), row))
         scored.sort(key=lambda pair: pair[0], reverse=True)
         top = scored[:k]
         for _, row in top:
             row["use_count"] += 1
-        return [
-            MemoryRecord(
-                id=row["id"], kind=row["kind"], text=row["text"], score=score,
-                created_at=row["created_at"], metadata=row["metadata"],
-            )
-            for score, row in top
-        ]
+        return [self._record(row, score) for score, row in top]
 
     def recent(self, limit: int = 20) -> list[MemoryRecord]:
         rows = sorted(self._rows.values(), key=lambda r: r["created_at"], reverse=True)

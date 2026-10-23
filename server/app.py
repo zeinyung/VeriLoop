@@ -40,6 +40,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 class StartRunRequest(BaseModel):
     task: str = Field(min_length=4, max_length=4000)
     workspace: str | None = None
+    project: str | None = None
 
 
 class MemoryRequest(BaseModel):
@@ -106,7 +107,8 @@ def _approval_metadata(settings: Settings, run_id: str) -> dict[str, str]:
         if event.get("type") == "run.started":
             data = event.get("data", {})
             return {"task": data.get("task", ""),
-                    "workspace": data.get("workspace", "")}
+                    "workspace": data.get("workspace", ""),
+                    "project": data.get("project", "")}
     return {}
 
 
@@ -168,7 +170,8 @@ def resolve_approval(settings: Settings, approval_id: str,
                        if enforce_allowed_roots else None),
     )
     result = agent.run(
-        item["task"], run_id=item["run_id"], workspace=workspace, bus=bus,
+        item["task"], run_id=item["run_id"], workspace=workspace,
+        project=item.get("project") or None, bus=bus,
         resume={"approved": decision.approved, "reason": decision.reason},
     )
     return {"run_id": item["run_id"], "status": result.status.value,
@@ -240,6 +243,7 @@ async def start_run(payload: StartRunRequest) -> dict[str, Any]:
     validated = _allowed_path(workspace, app.state.settings)
     record = app.state.runs.start(
         payload.task, str(validated) if payload.workspace else None,
+        project=payload.project,
     )
     return {"id": record.id, "status": record.status.value}
 

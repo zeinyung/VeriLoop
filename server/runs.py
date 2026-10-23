@@ -34,6 +34,7 @@ class RunRecord:
     status: RunStatus = RunStatus.QUEUED
     created_at: float = field(default_factory=time.time)
     workspace: str | None = None
+    project: str | None = None
     result: RunResult | None = None
     error: str | None = None
     future: Future[RunResult] | None = None
@@ -69,9 +70,14 @@ class RunManager:
         self._runs: OrderedDict[str, RunRecord] = OrderedDict()
         self._lock = threading.Lock()
 
-    def start(self, task: str, workspace: str | None = None) -> RunRecord:
+    def start(
+        self, task: str, workspace: str | None = None, project: str | None = None,
+    ) -> RunRecord:
         run_id = new_id("run")
-        record = RunRecord(id=run_id, task=task, bus=EventBus(run_id), workspace=workspace)
+        record = RunRecord(
+            id=run_id, task=task, bus=EventBus(run_id),
+            workspace=workspace, project=project,
+        )
         with self._lock:
             self._runs[run_id] = record
             while len(self._runs) > MAX_KEPT_RUNS:
@@ -84,7 +90,8 @@ class RunManager:
         try:
             agent = self._agent_factory()
             result = agent.run(
-                record.task, run_id=record.id, workspace=record.workspace, bus=record.bus
+                record.task, run_id=record.id, workspace=record.workspace,
+                project=record.project, bus=record.bus,
             )
             record.result = result
             record.status = result.status

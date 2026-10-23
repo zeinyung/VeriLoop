@@ -24,6 +24,7 @@ from agent.graph.nodes import Deps
 from agent.graph.state import AgentState, initial_state
 from agent.graph.verification import CheckSpec, build_required_checks
 from agent.llm.base import LLMClient, build_client
+from agent.memory.governance import memory_project
 from agent.memory.store import MemoryStore
 from agent.observability.events import EventBus, EventType
 from agent.observability.metrics import RunMetrics
@@ -68,6 +69,7 @@ class Agent:
         *,
         run_id: str | None = None,
         workspace: str | Path | None = None,
+        project: str | None = None,
         bus: EventBus | None = None,
         task_checks: list[CheckSpec] | None = None,
         resume: dict[str, Any] | None = None,
@@ -79,6 +81,10 @@ class Agent:
             workspace or (self.settings.workspace_root / run_id),
             max_file_bytes=self.settings.max_file_bytes,
             allowed_roots=self.allowed_roots,
+        )
+        project_id = memory_project(
+            workspace if workspace is not None else self.settings.workspace_root,
+            explicit=project if project is not None else self.settings.memory_project,
         )
         ProtectedPaths(ws.root).assert_no_sensitive_files()
         watcher = WorkspaceWatcher(
@@ -100,6 +106,7 @@ class Agent:
             settings=self.settings,
             run_id=run_id,
             memory=self.memory,
+            memory_project=project_id,
             retriever=retriever,
             events=bus,
             scratch={"workspace_watcher": watcher},
@@ -121,6 +128,7 @@ class Agent:
                 EventType.RUN_STARTED,
                 task=task,
                 workspace=str(ws.root),
+                project=project_id,
                 model=self.settings.model,
                 tools=deps.tool_names,
             )

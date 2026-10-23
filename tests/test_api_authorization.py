@@ -55,12 +55,20 @@ def test_workspace_and_index_paths_are_confined(client, tmp_path, monkeypatch):
     assert str(tmp_path) in denied.json()["detail"]["allowed_roots"]
     assert not outside.exists()
 
-    monkeypatch.setattr(app.state.runs, "start", lambda task, workspace: type(
-        "Record", (), {"id": "run_test", "status": type("Status", (), {"value": "queued"})()}
-    )())
-    valid = client.post("/api/runs", json={**payload, "workspace": str(root)},
+    started: list[tuple[str, str | None, str | None]] = []
+
+    def fake_start(task: str, workspace: str | None, project: str | None = None):
+        started.append((task, workspace, project))
+        return type(
+            "Record", (), {"id": "run_test", "status": type("Status", (), {"value": "queued"})()}
+        )()
+
+    monkeypatch.setattr(app.state.runs, "start", fake_start)
+    valid = client.post("/api/runs", json={**payload, "workspace": str(root),
+                                           "project": "aca"},
                         headers=_auth())
     assert valid.status_code == 202
+    assert started == [(payload["task"], str(root.resolve()), "aca")]
 
     denied_index = client.post("/api/knowledge/index", json={"path": str(outside)},
                                headers=_auth())
@@ -172,14 +180,15 @@ def test_fake_api_resumes_two_approvals_one_at_a_time(client, tmp_path, monkeypa
         conn.close()
     (get_settings().trace_dir / "run_two.jsonl").write_text(json.dumps({
         "type": "run.started", "data": {"task": "Write a small helper",
-                                         "workspace": str(tmp_path)},
+                                         "workspace": str(tmp_path), "project": "aca"},
     }) + "\n", encoding="utf-8")
 
     class FakeAgent:
         def __init__(self, **kwargs):
             pass
 
-        def run(self, task, *, run_id, workspace, bus, resume):
+        def run(self, task, *, run_id, workspace, project, bus, resume):
+            assert project == "aca"
             connection = sqlite3.connect(path, check_same_thread=False)
             try:
                 state = make_graph(connection).invoke(Command(resume=resume), config)
@@ -219,8 +228,9 @@ def test_fake_cli_can_resume_its_explicit_workspace_outside_api_roots(
         def __init__(self, **kwargs):
             seen["allowed_roots"] = kwargs["allowed_roots"]
 
-        def run(self, task, *, run_id, workspace, bus, resume):
+        def run(self, task, *, run_id, workspace, project, bus, resume):
             seen["workspace"] = workspace
+            seen["project"] = project
             return SimpleNamespace(status=RunStatus.SUCCEEDED)
 
     monkeypatch.setattr(module, "Agent", FakeAgent)
@@ -232,4 +242,5 @@ def test_fake_cli_can_resume_its_explicit_workspace_outside_api_roots(
         enforce_allowed_roots=False,
     )
     assert result["status"] == "succeeded"
-    assert seen == {"allowed_roots": None, "workspace": outside.resolve()}
+    assert seen == {"allowed_roots": None, "workspace": outside.resolve(),
+                    "project": None}

@@ -2,6 +2,7 @@
 
 from agent.graph.nodes.common import ModelNode
 from agent.graph.state import AgentState, note
+from agent.memory.governance import run_governance, run_scope
 from agent.observability.events import EventType
 from agent.types import RunStatus
 
@@ -13,7 +14,10 @@ class GroundNode(ModelNode):
         context_text = ""
         citations: list[str] = []
         if self.d.memory is not None:
-            records = self.d.memory.search(task, k=4)
+            governed = run_governance(self.d.ctx)
+            if governed is None:
+                raise TypeError("long-term memory backend lacks the governance contract")
+            records = governed.recall(task, scope=run_scope(self.d.ctx), k=4)
             memories_text = "\n".join(f"- [{r.kind}] {r.text}" for r in records)
             self.d.bus.emit(EventType.RETRIEVAL, kind="memory", query=task, hits=len(records))
         if self.d.retriever is not None:

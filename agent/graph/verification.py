@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 
 from agent.errors import SandboxViolation, ToolError
 from agent.graph.protected_tests import ProtectedTests, discover_test_inputs, is_pytest_command
+from agent.memory.governance import run_governance, run_scope
 from agent.observability.events import EventType
 from agent.tools.registry import ToolContext
 from agent.tools.shell import _execute_result
@@ -876,6 +877,28 @@ class CompletionGate:
                               decision.missing_checks else "unverified",
                     "reasons": [*decision.reasons, *dict.fromkeys(issues)],
                 })
+            governed = run_governance(self.ctx)
+            if governed is not None and self.ctx.run_id:
+                scope = run_scope(self.ctx)
+                pending = governed.pending_for_run(run_id=self.ctx.run_id, scope=scope)
+                if decision.allowed:
+                    for record in pending:
+                        if not governed.activate(record.id, evidence_ids=decision.evidence_ids):
+                            raise ToolError(f"could not activate memory candidate {record.id}")
+                        if self.ctx.events is not None:
+                            self.ctx.events.emit(
+                                EventType.MEMORY_ACTIVATED, memory_id=record.id,
+                                project=scope["project"], evidence_ids=decision.evidence_ids,
+                            )
+                elif candidate is not None or final:
+                    for record in pending:
+                        if not governed.reject(record.id):
+                            raise ToolError(f"could not reject memory candidate {record.id}")
+                        if self.ctx.events is not None:
+                            self.ctx.events.emit(
+                                EventType.MEMORY_REJECTED, memory_id=record.id,
+                                project=scope["project"], reasons=decision.reasons,
+                            )
             updates.update(
                 workspace_version=latest.workspace_version,
                 workspace_digest=latest.snapshot.workspace_digest,

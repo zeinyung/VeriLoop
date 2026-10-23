@@ -36,6 +36,7 @@ class ToolContext:
     settings: Settings
     run_id: str = ""
     memory: MemoryStore | None = None
+    memory_project: str = ""
     retriever: Retriever | None = None
     events: EventBus | None = None
     scratch: dict[str, Any] = field(default_factory=dict)

@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     # --- 存储 --------------------------------------------------------------
     database_url: str = "postgresql://aca:aca@localhost:5433/aca"
     memory_backend: Literal["mem0", "pg"] = "mem0"
+    memory_project: str = ""
     mem0_database_url: str = "postgresql://aca:aca@localhost:5433/aca_mem0"
     mem0_collection: str = "memories"
 

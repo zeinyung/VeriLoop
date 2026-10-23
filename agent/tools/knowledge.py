@@ -10,6 +10,9 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from agent.errors import ToolError
+from agent.memory.governance import run_governance, run_scope
+from agent.memory.store import source_digest
+from agent.observability.events import EventType
 from agent.tools.registry import ToolContext, registry
 
 
@@ -53,6 +56,9 @@ def search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> str:
 class RecallArgs(BaseModel):
     query: str = Field(description="What to look for in past runs")
     k: int = Field(default=5, ge=1, le=10, description="How many memories to return")
+    source_path: str | None = Field(
+        default=None, description="Source file when recalling a volatile fact",
+    )
 
 
 @registry.register(RecallArgs)
@@ -64,7 +70,16 @@ def recall(ctx: ToolContext, args: RecallArgs) -> str:
     """
     if ctx.memory is None:
         raise ToolError("long-term memory is not available on this run")
-    records = ctx.memory.search(args.query, k=args.k)
+    governed = run_governance(ctx)
+    if governed is None:
+        raise ToolError("long-term memory backend lacks the governance contract")
+    scope = run_scope(ctx)
+    if args.source_path is not None:
+        path = ctx.workspace.resolve(args.source_path)
+        if not path.is_file():
+            raise ToolError("memory source_path must name an existing file")
+        scope["source_digest"] = source_digest(path)
+    records = governed.recall(args.query, scope=scope, k=args.k)
     if not records:
         return f"no memories matched {args.query!r}"
     return "\n\n".join(f"[{r.kind} - {r.score:.2f}] {r.text.strip()}" for r in records)
@@ -73,6 +88,12 @@ def recall(ctx: ToolContext, args: RecallArgs) -> str:
 class RememberArgs(BaseModel):
     text: str = Field(description="The lesson, stated so it is useful without this run's context")
     kind: str = Field(default="lesson", description="One of: lesson, fact, preference, failure")
+    source_path: str | None = Field(
+        default=None, description="Source file for a volatile fact",
+    )
+    stability: str | None = Field(
+        default=None, description="Explicitly mark a file-independent fact as stable",
+    )
 
 
 @registry.register(RememberArgs, mutating=True)
@@ -86,10 +107,29 @@ def remember(ctx: ToolContext, args: RememberArgs) -> str:
         raise ToolError("long-term memory is not available on this run")
     if len(args.text.strip()) < 12:
         raise ToolError("that memory is too thin to be useful later; be specific")
-    record_id = ctx.memory.write(
-        text=args.text.strip(), kind=args.kind, metadata={"run_id": ctx.run_id}
+    governed = run_governance(ctx)
+    if governed is None:
+        raise ToolError("long-term memory backend lacks the governance contract")
+    scope = run_scope(ctx)
+    if args.source_path is not None:
+        path = ctx.workspace.resolve(args.source_path)
+        if not path.is_file():
+            raise ToolError("memory source_path must name an existing file")
+        scope["source_digest"] = source_digest(path)
+    record_id = governed.add(
+        args.text.strip(), kind=args.kind, scope=scope, source="tool",
+        run_id=ctx.run_id, evidence_ids=[], stability=args.stability,
     )
-    return f"stored memory {record_id}"
+    pending = any(record.id == record_id for record in governed.pending_for_run(
+        run_id=ctx.run_id, scope=scope,
+    ))
+    if pending and ctx.events is not None:
+        ctx.events.emit(
+            EventType.MEMORY_CANDIDATE, memory_id=record_id,
+            kind=args.kind, project=scope["project"], run_id=ctx.run_id,
+        )
+    return (f"memory candidate {record_id} pending verification"
+            if pending else f"memory {record_id} already active")
 
 
 class SubmitArgs(BaseModel):

@@ -113,6 +113,7 @@ def main(
 def run(
     task: str = typer.Argument(..., help="What the agent should do"),
     workspace: str = typer.Option(None, "--workspace", "-w", help="Directory to work in"),
+    project: str = typer.Option(None, "--project", help="Stable memory project ID"),
     no_memory: bool = typer.Option(False, "--no-memory", help="Run without long-term memory"),
     no_retrieval: bool = typer.Option(False, "--no-retrieval", help="Run without the RAG index"),
     as_json: bool = typer.Option(False, "--json", help="Print the result as JSON"),
@@ -142,7 +143,7 @@ def run(
         console.print(Panel(task, title="task", border_style="blue"))
 
     agent = Agent(settings=settings, memory=memory, retriever=retriever)
-    result = agent.run(task, workspace=workspace, bus=bus)
+    result = agent.run(task, workspace=workspace, project=project, bus=bus)
 
     if as_json:
         console.print_json(result.model_dump_json())
