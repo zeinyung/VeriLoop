@@ -2,10 +2,45 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+
 from pydantic import BaseModel, Field
 
 from agent.errors import ToolError
 from agent.tools.registry import ToolContext, registry
+
+
+def file_intent(
+    ctx: ToolContext, tool: str, args: dict[str, object]
+) -> dict[str, str | int | None]:
+    """Describe the whole-file state before and after a proposed write."""
+    path = str(args["path"])
+    target = ctx.workspace.resolve(path)
+    before = hashlib.sha256(target.read_bytes()).hexdigest() if target.exists() else None
+    if tool == "write_file":
+        updated = str(args["content"])
+    elif tool == "edit_file":
+        original = ctx.workspace.read(path)
+        find = str(args["find"])
+        if original.count(find) != 1:
+            raise ToolError("edit precondition is not unique")
+        updated = original.replace(find, str(args["replace"]), 1)
+    elif tool == "append_file":
+        original = ctx.workspace.read(path) if target.exists() else ""
+        if original and not original.endswith("\n"):
+            original += "\n"
+        updated = original + str(args["content"])
+    else:
+        raise ValueError(f"unsupported file intent: {tool}")
+    written = updated.replace("\n", os.linesep).encode("utf-8")
+    return {
+        "path": path,
+        "before_digest": before,
+        "expected_after_digest": hashlib.sha256(written).hexdigest(),
+        "before_length": target.stat().st_size if target.exists() else None,
+        "expected_after_length": len(written),
+    }
 
 
 class ListDirArgs(BaseModel):

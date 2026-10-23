@@ -1,5 +1,6 @@
 """P6-2 graph-level tests with fake model tool calls and a real SQLite saver."""
 
+import json
 import sqlite3
 import time
 
@@ -14,6 +15,7 @@ from agent.graph.state import AgentState, initial_state
 from agent.llm.scripted import ScriptedClient
 from agent.observability.events import EventBus
 from agent.tools import registry
+from agent.tools.filesystem import file_intent
 
 
 def _graph(ctx, settings, db):
@@ -40,6 +42,33 @@ def _state(path="requirements.txt", deadline=None):
     }])]
     state["approval_deadline_at"] = deadline or time.time() + 300
     return state
+
+
+def _tool_state(tool, args, call_id="effect-1"):
+    state = initial_state("fake-run", "exercise recovery")
+    state["messages"] = [AIMessage(content="", tool_calls=[{
+        "id": call_id, "name": tool, "args": args,
+    }])]
+    return state
+
+
+def _execution_node(ctx, settings):
+    deps = Deps(
+        settings=settings, llm=ScriptedClient.demo(), registry=registry, ctx=ctx,
+        bus=EventBus(ctx.run_id), tool_names=registry.names(),
+    )
+    return Nodes(deps).tools
+
+
+def _leave_only_pre_record(settings):
+    [path] = settings.trace_dir.glob("tool-intents-*.jsonl")
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert any(item["phase"] == "pre" for item in records)
+    path.write_text(
+        "\n".join(json.dumps(item) for item in records if item["phase"] == "pre") + "\n",
+        encoding="utf-8",
+    )
+    return path
 
 
 def test_fake_approval_pauses_without_workspace_change_and_resumes_after_restart(
@@ -126,5 +155,129 @@ def test_fake_hard_deny_never_requests_approval(ctx, settings, tmp_path):
         )
         assert "__interrupt__" not in result
         assert "escapes workspace" in result["last_results"][0].error
+    finally:
+        conn.close()
+
+
+def test_fake_two_approvals_resume_in_order(ctx, settings, tmp_path):
+    graph, conn = _graph(ctx, settings, tmp_path / "two.sqlite")
+    config = {"configurable": {"thread_id": "two-approvals"}}
+    state = _state()
+    state["messages"] = [AIMessage(content="", tool_calls=[
+        {"id": "first", "name": "write_file",
+         "args": {"path": "requirements.txt", "content": "first"}},
+        {"id": "second", "name": "write_file",
+         "args": {"path": "pyproject.toml", "content": "second"}},
+    ])]
+    try:
+        first = graph.invoke(state, config)
+        assert first["__interrupt__"][0].value["call_id"] == "first"
+        assert not ctx.workspace.exists("requirements.txt")
+        second = graph.invoke(Command(resume={"approved": True}), config)
+        assert second["__interrupt__"][0].value["call_id"] == "second"
+        assert not ctx.workspace.exists("requirements.txt")
+        complete = graph.invoke(Command(resume={"approved": True}), config)
+        assert [item.ok for item in complete["last_results"]] == [True, True]
+        assert ctx.workspace.read("requirements.txt") == "first"
+        assert ctx.workspace.read("pyproject.toml") == "second"
+    finally:
+        conn.close()
+
+
+def test_fake_write_edit_append_recover_from_pre_only(ctx, settings):
+    cases = [
+        ("write_file", {"path": "a.txt", "content": "new"}, "new"),
+        ("edit_file", {"path": "a.txt", "find": "new", "replace": "edited"}, "edited"),
+        ("append_file", {"path": "a.txt", "content": "tail"}, "edited\ntail"),
+    ]
+    node = _execution_node(ctx, settings)
+    for index, (tool, args, expected) in enumerate(cases):
+        state = _tool_state(tool, args, f"file-{index}")
+        assert node(state)["last_results"][0].ok
+        assert ctx.workspace.read("a.txt") == expected
+        path = _leave_only_pre_record(settings)
+        stamp = (ctx.workspace.root / "a.txt").stat().st_mtime_ns
+        assert node(state)["last_results"][0].ok
+        assert (ctx.workspace.root / "a.txt").stat().st_mtime_ns == stamp
+        assert ctx.workspace.read("a.txt") == expected
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        assert any(item["phase"] == "post" and item["call_id"] == f"file-{index}"
+                   for item in records)
+
+
+def test_fake_submit_result_pre_only_does_not_record_twice(ctx, settings):
+    node = _execution_node(ctx, settings)
+    state = _tool_state("submit_result", {
+        "summary": "finished and checked", "artifacts": [], "confidence": 0.8,
+    }, "submit-1")
+    assert node(state)["last_results"][0].ok
+    original = ctx.scratch["submitted"]
+    _leave_only_pre_record(settings)
+    recovered = node(state)["last_results"][0]
+    assert recovered.ok
+    assert "already recorded" in recovered.content
+    assert ctx.scratch["submitted"] is original
+
+
+def test_fake_command_pre_only_pauses_for_manual_confirmation(ctx, settings, tmp_path):
+    node = _execution_node(ctx, settings)
+    state = _tool_state("run_python", {
+        "code": "open('sentinel', 'w').write('ran')",
+    }, "command-1")
+    call = state["messages"][-1].tool_calls[0]
+    node._append_intent({**node._intent_base(call), "phase": "pre", "effect": None})
+    conn = sqlite3.connect(tmp_path / "unknown.sqlite", check_same_thread=False)
+    graph = StateGraph(AgentState)
+    graph.add_node("execute_tools", node)
+    graph.set_entry_point("execute_tools")
+    graph.add_edge("execute_tools", END)
+    compiled = graph.compile(checkpointer=SqliteSaver(conn))
+    config = {"configurable": {"thread_id": "unknown-command"}}
+    try:
+        paused = compiled.invoke(state, config)
+        assert paused["__interrupt__"][0].value["kind"] == "unknown_side_effect"
+        assert not ctx.workspace.exists("sentinel")
+        result = compiled.invoke(Command(resume={"acknowledged": True}), config)
+        assert not result["last_results"][0].ok
+        assert "unknown_side_effect" in result["last_results"][0].error
+        assert not ctx.workspace.exists("sentinel")
+    finally:
+        conn.close()
+
+
+def test_fake_edit_digest_three_states(ctx, settings, tmp_path):
+    ctx.workspace.write("three.txt", "before")
+    node = _execution_node(ctx, settings)
+    args = {"path": "three.txt", "find": "before", "replace": "after"}
+    state = _tool_state("edit_file", args, "edit-before")
+    call = state["messages"][-1].tool_calls[0]
+    node._append_intent({
+        **node._intent_base(call), "phase": "pre",
+        "effect": file_intent(ctx, "edit_file", args),
+    })
+    assert node(state)["last_results"][0].ok  # current == before: execute
+    assert ctx.workspace.read("three.txt") == "after"
+
+    ctx.workspace.write("three.txt", "before")
+    divergent = _tool_state("edit_file", args, "edit-diverged")
+    call = divergent["messages"][-1].tool_calls[0]
+    node._append_intent({
+        **node._intent_base(call), "phase": "pre",
+        "effect": file_intent(ctx, "edit_file", args),
+    })
+    ctx.workspace.write("three.txt", "third value")
+    conn = sqlite3.connect(tmp_path / "diverged.sqlite", check_same_thread=False)
+    graph = StateGraph(AgentState)
+    graph.add_node("execute_tools", node)
+    graph.set_entry_point("execute_tools")
+    graph.add_edge("execute_tools", END)
+    compiled = graph.compile(checkpointer=SqliteSaver(conn))
+    config = {"configurable": {"thread_id": "diverged-edit"}}
+    try:
+        paused = compiled.invoke(divergent, config)
+        assert paused["__interrupt__"][0].value["kind"] == "unknown_side_effect"
+        result = compiled.invoke(Command(resume={"acknowledged": True}), config)
+        assert result["last_results"][0].ok is False
+        assert ctx.workspace.read("three.txt") == "third value"
     finally:
         conn.close()

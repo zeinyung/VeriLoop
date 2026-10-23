@@ -13,6 +13,19 @@ from agent.errors import ToolError
 from agent.tools.registry import ToolContext, registry
 
 
+def submission_already_recorded(
+    ctx: ToolContext, state_submission: dict | None, args: dict[str, object]
+) -> bool:
+    """The candidate is a replaceable state value, not an external write."""
+    candidate = state_submission or ctx.scratch.get("submitted")
+    return bool(
+        candidate
+        and candidate.get("summary") == args.get("summary")
+        and candidate.get("artifacts") == args.get("artifacts", [])
+        and candidate.get("confidence") == args.get("confidence", 0.8)
+    )
+
+
 class SearchKnowledgeArgs(BaseModel):
     query: str = Field(description="What you want to know, phrased as a question or a topic")
     k: int = Field(default=5, ge=1, le=12, description="How many chunks to return")
