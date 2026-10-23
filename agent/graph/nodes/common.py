@@ -9,6 +9,7 @@ from langchain_core.messages import BaseMessage, HumanMessage
 from langchain_core.tools import BaseTool
 
 from agent.config import Settings
+from agent.context.budget import DEFAULT_CONTEXT_WINDOW, ContextBudget
 from agent.graph.state import AgentState
 from agent.llm.base import LLMClient, LLMResponse
 from agent.memory.store import MemoryStore
@@ -67,8 +68,13 @@ class ModelNode:
         tools: list[BaseTool] | None = None,
         model: str | None = None,
     ) -> LLMResponse:
+        budget = ContextBudget(
+            window=getattr(self.d.settings, "context_window", DEFAULT_CONTEXT_WINDOW),
+            output_reserve=self.d.settings.max_tokens,
+        )
+        fitted, plan = budget.fit(messages, system=system, tools=tools)
         response = self.d.llm.complete(
-            system=system, messages=messages, tools=tools, model=model
+            system=system, messages=fitted, tools=tools, model=model
         )
         self.d.bus.emit(
             EventType.LLM_CALL,
@@ -79,5 +85,8 @@ class ModelNode:
             cache_read_tokens=response.usage.cache_read_tokens,
             usd=response.usage.usd,
             stop_reason=response.stop_reason,
+            context_tokens=plan.used,
+            context_dropped=plan.dropped,
+            context_budget=plan.as_dict(),
         )
         return response
