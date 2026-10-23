@@ -47,6 +47,8 @@ class Retriever:
         *,
         top_k: int = 6,
         min_score: float = 0.25,
+        min_dense: float = 0.35,
+        min_sparse: float = 0.01,
         hybrid: bool = True,
         workspace: Path | None = None,
         watcher: WorkspaceWatcher | None = None,
@@ -55,6 +57,8 @@ class Retriever:
         self.embedder = embedder
         self.top_k = top_k
         self.min_score = min_score
+        self.min_dense = min_dense
+        self.min_sparse = min_sparse
         self.hybrid = hybrid
         self.workspace = workspace.resolve() if workspace is not None else None
         self.watcher = watcher
@@ -66,6 +70,8 @@ class Retriever:
             self.embedder,
             top_k=self.top_k,
             min_score=self.min_score,
+            min_dense=self.min_dense,
+            min_sparse=self.min_sparse,
             hybrid=self.hybrid,
             workspace=root,
             watcher=watcher,
@@ -96,8 +102,21 @@ class Retriever:
         pool = k * 4
 
         qvec = self.embedder.embed([query])[0]
-        dense = self.store.vector_search(qvec, pool)
-        sparse = self.store.text_search(query, pool) if self.hybrid else []
+        # 绝对下限必须在最小—最大归一化之前：唯一弱候选归一化后会被抬成 1.0。
+        dense = [
+            chunk
+            for chunk in self.store.vector_search(qvec, pool)
+            if chunk.score >= self.min_dense
+        ]
+        sparse = (
+            [
+                chunk
+                for chunk in self.store.text_search(query, pool)
+                if chunk.score >= self.min_sparse
+            ]
+            if self.hybrid
+            else []
+        )
 
         blended: dict[str, RetrievedChunk] = {}
         for chunk, norm in zip(dense, _normalise([c.score for c in dense]), strict=True):
@@ -199,4 +218,6 @@ def build_retriever(settings: Any | None = None) -> Retriever:
         build_embedder(settings),
         top_k=settings.retrieval_top_k,
         min_score=settings.retrieval_min_score,
+        min_dense=settings.retrieval_min_dense,
+        min_sparse=settings.retrieval_min_sparse,
     )
