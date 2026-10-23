@@ -906,6 +906,20 @@ class CompletionGate:
                                  + "; ".join(decision.reasons)),
                 ]
             if self.ctx.events is not None:
+                stale_evidence = [
+                    {"check_id": check.check_id, "evidence_id": item.id}
+                    for check in self._checks if check.required
+                    if (item := self._latest(current, check)) is not None
+                    and item.status == "passed"
+                    and (
+                        item.workspace_version != latest.workspace_version
+                        or current.get("evidence_version", 0) != latest.workspace_version
+                        or (candidate is not None and (
+                            item.files_digest != candidate.get("snapshot_digest")
+                            or item.workspace_version != candidate.get("snapshot_version")
+                        ))
+                    )
+                ]
                 self.ctx.events.emit(
                     EventType.COMPLETION_DECIDED,
                     source="submission" if candidate is not None else "gate",
@@ -914,6 +928,7 @@ class CompletionGate:
                                   for rule in reason.partition(":")[0].split("/")
                                   if rule in {"G1", "G2", "G4", "G5", "G6", "G7", "G8", "G9"}}),
                     missing_checks=decision.missing_checks, invalid_checks=decision.invalid_checks,
+                    stale_evidence=stale_evidence,
                     planner_only_checks=decision.planner_only_checks,
                     evidence_ids=decision.evidence_ids, workspace_version=latest.workspace_version,
                     phase="accepted" if decision.allowed else "rejected",

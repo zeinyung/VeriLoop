@@ -139,13 +139,23 @@ def _execute_result(argv: list[str], ctx: ToolContext, timeout: float) -> Execut
 
     结构化结果保留真实退出码、超时与后端标签；探索工具经 `_execute` 复用同一入口。
     """
-    return _backend(ctx).execute(
+    result = _backend(ctx).execute(
         ExecutionRequest(
             argv=list(argv),
             cwd=str(ctx.workspace.root),
             timeout_s=max(1, int(timeout)),
         )
     )
+    if ctx.events is not None:
+        from agent.observability.events import EventType
+
+        ctx.events.emit(
+            EventType.SANDBOX_EXEC, backend=result.backend,
+            exit_code=result.exit_code, timed_out=result.timed_out,
+            oom=result.oom, duration_ms=result.duration_ms,
+            blocked_reason=result.blocked_reason,
+        )
+    return result
 
 
 def run_local_process(argv: list[str], cwd: Path, timeout: float) -> ExecutionResult:

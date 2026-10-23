@@ -11,6 +11,8 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from agent.graph.nodes import Deps, Nodes
+from agent.graph.nodes.common import ModelNode
+from agent.graph.nodes.tools import approval
 from agent.graph.state import initial_state
 from agent.graph.verification import CheckSpec, CompletionGate, run_check
 from agent.llm.scripted import ScriptedClient
@@ -19,6 +21,7 @@ from agent.observability.metrics import RunMetrics
 from agent.observability.tracing import MAX_TRACE_VALUE, Tracer, TraceWriter, read_trace, redact
 from agent.tools import registry
 from agent.tools.registry import ToolContext
+from agent.tools.shell import _execute_result
 from agent.types import Plan, RunStatus, Step, StepStatus
 
 API_KEY = "sk-fake-P16SecretKey9DoNotLeak"
@@ -196,8 +199,12 @@ def test_real_failing_pytest_emits_one_complete_verification_event_without_raw_o
         trace.attach(ctx.events)
         result = run_check(spec, ctx, workspace_version=3, files_digest="a" * 64)
     events = ctx.events.history()
-    assert len(events) == 1 and events[0].type is EventType.VERIFICATION_RECORDED
-    data = events[0].data
+    assert [event.type for event in events] == [
+        EventType.SANDBOX_EXEC, EventType.VERIFICATION_RECORDED,
+    ]
+    assert events[0].data["exit_code"] == 1
+    assert events[0].data["backend"] == "local"
+    data = events[1].data
     required = {
         "check_id",
         "status",
@@ -297,4 +304,119 @@ def test_completion_trace_shows_stale_evidence_after_real_workspace_change(
     assert record["workspace_version"] > original_version
     assert record["allowed"] is False
     assert record["missing_checks"] == ["required"]
+    assert len(record["stale_evidence"]) == 1
+    assert record["stale_evidence"][0]["check_id"] == "required"
+    assert record["stale_evidence"][0]["evidence_id"] == first["evidence"][0].id
     assert second["completion"].status == "unverified"
+
+
+def test_fake_approval_trace_records_risk_request_and_resolution(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus = EventBus(ctx.run_id)
+    deps = Deps(
+        settings=ctx.settings, llm=ScriptedClient.demo(), registry=registry,
+        ctx=ctx, bus=bus,
+    )
+    state = initial_state(ctx.run_id, "approval audit")
+    state["messages"] = [AIMessage(content="", tool_calls=[{
+        "id": "audit-approval", "name": "write_file",
+        "args": {"path": "requirements.txt", "content": API_KEY},
+    }])]
+    state["approval_deadline_at"] = 2_000_000_000.0
+    requests: list[dict[str, object]] = []
+
+    def fake_interrupt(payload: dict[str, object]) -> dict[str, object]:
+        requests.append(payload)
+        return {"approved": False, "reason": "reviewer denied"}
+
+    monkeypatch.setattr("agent.graph.nodes.tools.interrupt", fake_interrupt)
+    with TraceWriter(ctx.run_id, ctx.settings.trace_dir) as trace:
+        trace.attach(bus)
+        outcome = approval(state, deps)
+    records = read_trace(trace.path)
+    assert [record["type"] for record in records] == [
+        "risk.decision", "approval.requested", "approval.resolved",
+    ]
+    assert all(record["data"]["call_id"] == "audit-approval" for record in records)
+    assert records[0]["data"]["level"] == "approve"
+    assert records[2]["data"]["decision"] == "denied"
+    assert outcome["approval_refusals"] == {"audit-approval": "reviewer denied"}
+    assert requests[0]["args"]["content"] == API_KEY
+    assert API_KEY not in trace.path.read_text(encoding="utf-8")
+    assert not ctx.workspace.exists("requirements.txt")
+
+
+def test_real_sandbox_execution_and_fake_model_budget_events(
+    ctx: ToolContext,
+) -> None:
+    bus = EventBus(ctx.run_id)
+    ctx.events = bus
+    deps = Deps(
+        settings=ctx.settings, llm=ScriptedClient(), registry=registry,
+        ctx=ctx, bus=bus,
+    )
+    with TraceWriter(ctx.run_id, ctx.settings.trace_dir) as trace:
+        trace.attach(bus)
+        execution = _execute_result([sys.executable, "-c", "raise SystemExit(7)"], ctx, 10)
+        ModelNode(deps)._call(system="short system", user="short input", label="audit")
+    records = read_trace(trace.path)
+    assert [record["type"] for record in records] == [
+        "sandbox.exec", "context.budget", "llm.call",
+    ]
+    assert records[0]["data"]["exit_code"] == execution.exit_code == 7
+    assert records[0]["data"]["timed_out"] is False
+    assert records[0]["data"]["oom"] is False
+    assert records[0]["data"]["duration_ms"] >= 0
+    assert records[1]["data"]["phase"] == "audit"
+    assert records[1]["data"]["used"] <= records[1]["data"]["available"]
+
+
+def test_failed_run_trace_reconstructs_step_check_risk_and_approval(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx.workspace.write("test_audit.py", "def test_audit():\n    assert False\n")
+    bus = EventBus(ctx.run_id)
+    ctx.events = bus
+    deps = Deps(
+        settings=ctx.settings, llm=ScriptedClient(), registry=registry,
+        ctx=ctx, bus=bus,
+    )
+    approval_state = initial_state(ctx.run_id, "trace failed run")
+    approval_state["messages"] = [AIMessage(content="", tool_calls=[{
+        "id": "approval-1", "name": "write_file",
+        "args": {"path": "requirements.txt", "content": API_KEY},
+    }])]
+    monkeypatch.setattr(
+        "agent.graph.nodes.tools.interrupt",
+        lambda payload: {"approved": False, "reason": "reviewer denied"},
+    )  # fake reviewer; the check below runs real pytest.
+    gate_state = initial_state(ctx.run_id, "trace failed run")
+    gate_state["plan"] = Plan(
+        goal="audit", steps=[Step(description="run check", status=StepStatus.DONE)],
+    )
+    spec = CheckSpec(
+        check_id="required", name="Required", source="task_meta", tool="run_tests",
+        command_template=[sys.executable, "-m", "pytest", "-q", "test_audit.py"],
+    )
+    with TraceWriter(ctx.run_id, ctx.settings.trace_dir) as trace:
+        trace.attach(bus)
+        bus.emit(EventType.STEP_STARTED, step_id="step-1", description="run check")
+        approval(approval_state, deps)
+        outcome = CompletionGate(ctx, [spec]).evaluate(gate_state, execute=True, final=True)
+    events = read_trace(trace.path)
+    event_types = [event["type"] for event in events]
+    assert event_types[:4] == [
+        "step.started", "risk.decision", "approval.requested", "approval.resolved",
+    ]
+    assert event_types[4:-2] and set(event_types[4:-2]) == {"sandbox.exec"}
+    assert event_types[-2:] == ["verification.recorded", "completion.decided"]
+    assert events[0]["data"]["step_id"] == "step-1"
+    assert events[3]["data"]["decision"] == "denied"
+    assert any(event["data"]["exit_code"] == 1 for event in events[4:-2])
+    failed_tests = events[-2]["data"]["failed_tests"]
+    assert len(failed_tests) == 1
+    assert failed_tests[0].rsplit("/", 1)[-1] == "test_audit.py::test_audit"
+    assert events[-1]["data"]["status"] == outcome["completion"].status == "unverified"
+    assert events[-1]["data"]["stale_evidence"] == []
+    assert API_KEY not in trace.path.read_text(encoding="utf-8")

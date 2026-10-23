@@ -73,6 +73,7 @@ class ModelNode:
             output_reserve=self.d.settings.max_tokens,
         )
         fitted, plan = budget.fit(messages, system=system, tools=tools)
+        self.d.bus.emit(EventType.CONTEXT_BUDGET, phase=label, **plan.as_dict())
         response = self.d.llm.complete(
             system=system, messages=fitted, tools=tools, model=model
         )

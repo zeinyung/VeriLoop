@@ -47,12 +47,26 @@ def approval(state: AgentState, deps: Deps) -> AgentState:
     deadline = state.get("approval_deadline_at")
     for call in message.tool_calls:
         risk = classify(call["name"], call["args"], deps.ctx.workspace.root, policy)
+        deps.bus.emit(
+            EventType.RISK_DECISION, call_id=call["id"], tool=call["name"],
+            level=risk.level, reasons=list(risk.reasons),
+        )
         if risk.level == "deny":
             refusals[call["id"]] = "; ".join(risk.reasons)
         elif risk.level == "approve":
             if deadline is not None and time.time() >= deadline:
                 refusals[call["id"]] = "approval expired"
+                deps.bus.emit(
+                    EventType.APPROVAL_RESOLVED, call_id=call["id"],
+                    tool=call["name"], decision="expired",
+                    reason=refusals[call["id"]], expires_at=deadline,
+                )
                 continue
+            deps.bus.emit(
+                EventType.APPROVAL_REQUESTED, call_id=call["id"],
+                tool=call["name"], level=risk.level,
+                reasons=list(risk.reasons), expires_at=deadline,
+            )
             decision = interrupt({
                 "call_id": call["id"], "tool": call["name"], "args": call["args"],
                 "risk": {"level": risk.level, "reasons": list(risk.reasons)},
@@ -64,6 +78,12 @@ def approval(state: AgentState, deps: Deps) -> AgentState:
                     if isinstance(decision, dict) else "invalid approval response"
                 )
                 refusals[call["id"]] = str(reason)
+            deps.bus.emit(
+                EventType.APPROVAL_RESOLVED, call_id=call["id"],
+                tool=call["name"],
+                decision="denied" if call["id"] in refusals else "approved",
+                reason=refusals.get(call["id"]), expires_at=deadline,
+            )
     return AgentState(approval_refusals=refusals)
 
 
