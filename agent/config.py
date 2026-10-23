@@ -61,6 +61,9 @@ class Settings(BaseSettings):
     evidence_gate: bool = True
     event_replanning: bool = True
 
+    # --- 上下文预算 --------------------------------------------------------
+    context_window: int = Field(default=128_000, gt=0)
+
     # --- 沙箱 --------------------------------------------------------------
     workspace_root: Path = Path("./workspaces")
     sandbox: Literal["docker", "local"] = "docker"
