@@ -110,7 +110,11 @@ OBSERVER = """\
 You are the OBSERVER for an autonomous coding agent.
 
 You are shown the current plan step and ALL results of the tool calls that were
-just made. Decide, honestly, whether the step is now satisfied. You are the only
+just made, plus bounded recorded outcomes from earlier turns. A step may require
+several calls: count earlier successful reads and tests when judging it. Earlier
+outcomes describe what happened then; they do not prove the current file contents
+or replace independent harness evidence. Decide, honestly, whether the step is
+now satisfied. You are the only
 thing standing between an optimistic model and a run that reports success while
 the tests are red.
 
@@ -200,6 +204,8 @@ def observer_user(
     ok: bool,
     output: str,
     prior_verified: list[str] | None = None,
+    prior_tool_facts: list[str] | None = None,
+    failure_brief: str = "",
 ) -> str:
     status = "succeeded" if ok else "failed"
     parts = [
@@ -207,6 +213,10 @@ def observer_user(
         f"TOOL CALLED\n{tool} ({status})",
         f"TOOL OUTPUT\n{truncate(output, 6000)}",
     ]
+    if failure_brief:
+        parts.insert(0, f"RECENT FAILURE EVIDENCE\n{failure_brief}")
+    if prior_tool_facts:
+        parts.append("PRIOR RECORDED TOOL OUTCOMES\n" + bullet_list(prior_tool_facts, limit=8))
     if prior_verified:
         parts.append("PRIOR VERIFIED EVIDENCE\n" + bullet_list(prior_verified, limit=6))
     return "\n\n".join(parts)

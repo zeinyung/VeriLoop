@@ -280,6 +280,10 @@ class ToolExecutionNode:
             call: dict[str, Any] = dict(raw_call)
             started = time.perf_counter()
             key = fingerprint(call["name"], call["args"])
+            # A test rerun against changed files is a new attempt. Keep the
+            # ordinary cumulative guard for writes and command tools.
+            if call["name"] == "run_tests":
+                key = f"{key}:workspace_version={state.get('workspace_version', 0)}"
             seen[key] = seen.get(key, 0) + 1
             self.d.bus.emit(
                 EventType.TOOL_CALLED,

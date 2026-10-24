@@ -1,5 +1,7 @@
 """独立观察本轮全部结果。工具失败、无有效判断时都不能推进步骤。"""
 
+from langchain_core.messages import AIMessage, ToolMessage
+
 from agent import prompts
 from agent.graph.nodes.common import ModelNode
 from agent.graph.state import (
@@ -12,9 +14,35 @@ from agent.graph.verification import progress_from_observation
 from agent.llm.base import LLMResponse
 from agent.observability.events import EventType
 from agent.types import Observation, Plan, RunStatus, StepStatus, ToolResult, Verdict
-from agent.utils import parse_json_object, truncate
+from agent.utils import build_failure_brief, parse_json_object, truncate
 
 VERIFICATION_TOOLS = {"run_tests", "run_python", "run_command"}
+
+
+def recent_tool_facts(state: AgentState, current_ids: set[str]) -> list[str]:
+    """Bounded prior tool outcomes, taken from recorded messages rather than model prose."""
+    calls = {
+        call["id"]: call for message in state.get("messages", [])
+        if isinstance(message, AIMessage) for call in message.tool_calls
+    }
+    facts: list[str] = []
+    for message in state.get("messages", []):
+        if not isinstance(message, ToolMessage) or message.tool_call_id in current_ids:
+            continue
+        artifact = message.artifact
+        if not isinstance(artifact, dict) or artifact.get("call_id") != message.tool_call_id:
+            continue
+        try:
+            result = ToolResult.model_validate(artifact)
+        except ValueError:
+            continue
+        call = calls.get(message.tool_call_id, {})
+        target = call.get("args", {}).get("path") if call.get("name") == result.tool else None
+        label = f"{result.tool} {target}" if isinstance(target, str) else result.tool
+        facts.append(
+            f"{label} ({'succeeded' if result.ok else 'failed'}): {result.truncated(500)}"
+        )
+    return facts[-8:]
 
 
 class ObserveNode(ModelNode):
@@ -28,6 +56,8 @@ class ObserveNode(ModelNode):
         submitted = any(r.tool == "submit_result" and r.ok for r in results)
         prior_verified = [f"{item.check_id}: {item.status}" for item in state.get("evidence", [])
                           if not item.agent_initiated]
+        prior_facts = recent_tool_facts(state, {r.call_id for r in results})
+        failure_brief = build_failure_brief(state)
         output = "\n\n".join(
             f"TOOL {r.tool} ({'succeeded' if r.ok else 'failed'})\n{r.truncated(3000)}"
             for r in results
@@ -40,6 +70,8 @@ class ObserveNode(ModelNode):
                 all_ok,
                 output,
                 prior_verified,
+                prior_facts,
+                failure_brief,
             ),
             label="observe",
         )
