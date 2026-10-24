@@ -100,7 +100,7 @@ tasks:
         def slugify(text: str) -> str:
             """Lowercase, strip punctuation, join words with hyphens."""
             return _SEP.sub("-", text.lower()).strip("-")
-      test_task_contract.py: |
+      test_task_contract.py: &contract_tests |
         from pathlib import Path
 
 
@@ -114,6 +114,9 @@ tasks:
       - type: tests_pass
         min_passed: 2
         max_skipped: 0
+      - type: tests_intact
+        path: test_task_contract.py
+        expected: *contract_tests
       - type: python
         label: seeded slugify still behaves
         code: |

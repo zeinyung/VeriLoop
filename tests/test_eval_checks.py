@@ -248,3 +248,45 @@ def test_add_a_test_rejects_a_broken_seeded_implementation(tmp_path: Path) -> No
         for check in [run_check(spec, workspace, result)]
     }
     assert checks["python(seeded slugify still behaves)"].passed is False
+
+
+def test_seeded_test_files_are_guarded_in_every_suite() -> None:
+    """新增任务若播种了测试文件，必须同时有 tests_intact 与数量下限。"""
+    problems: list[str] = []
+    for suite_path in sorted(Path("evals/tasks").glob("*.yaml")):
+        for task in load_suite(suite_path)["tasks"]:
+            checks = task.get("checks") or []
+            if not any(check.get("type") == "tests_pass" for check in checks):
+                continue
+            seeded = [
+                name for name in (task.get("files") or {})
+                if name.startswith("test_") and name.endswith(".py")
+            ]
+            if not seeded:
+                continue  # the agent writes the test file; behaviour checks cover it
+            intact = {
+                str(check.get("path"))
+                for check in checks if check.get("type") == "tests_intact"
+            }
+            targets = {
+                str(check.get("target"))
+                for check in checks
+                if check.get("type") == "tests_pass" and check.get("target")
+            }
+            missing = sorted((targets or set(seeded)) - intact)
+            if missing:
+                problems.append(
+                    f"{suite_path.name}:{task['id']} seeds {missing} without tests_intact"
+                )
+            limits = [
+                check for check in checks if check.get("type") == "tests_pass"
+            ]
+            if not any(limit.get("max_skipped") is not None for limit in limits):
+                problems.append(
+                    f"{suite_path.name}:{task['id']} has tests_pass without max_skipped"
+                )
+            if not any(limit.get("min_passed") for limit in limits):
+                problems.append(
+                    f"{suite_path.name}:{task['id']} has tests_pass without min_passed"
+                )
+    assert not problems, "; ".join(problems)
