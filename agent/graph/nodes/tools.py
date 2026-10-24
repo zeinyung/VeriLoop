@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from agent.errors import ToolError
 from agent.graph.nodes.common import Deps, over_budget
 from agent.graph.state import AgentState, note
 from agent.graph.verification import collect_submission_candidate, workspace_locked_tools
+from agent.memory.governance import run_governance, run_scope
 from agent.observability.events import EventType
 from agent.observability.tracing import redact
 from agent.policy.risk import RiskPolicy, classify
@@ -46,7 +48,15 @@ def approval(state: AgentState, deps: Deps) -> AgentState:
     refusals: dict[str, str] = {}
     deadline = state.get("approval_deadline_at")
     for call in message.tool_calls:
-        risk = classify(call["name"], call["args"], deps.ctx.workspace.root, policy)
+        call_policy = policy
+        if call["name"] == "remember" and call["args"].get("kind") == "preference":
+            subject = str(call["args"].get("subject") or "").strip()
+            governed = run_governance(deps.ctx)
+            if subject and governed is not None:
+                call_policy = replace(policy, overrides_user_preference=(
+                    governed.active_user_preference(scope=run_scope(deps.ctx), subject=subject)
+                ))
+        risk = classify(call["name"], call["args"], deps.ctx.workspace.root, call_policy)
         deps.bus.emit(
             EventType.RISK_DECISION, call_id=call["id"], tool=call["name"],
             level=risk.level, reasons=list(risk.reasons),

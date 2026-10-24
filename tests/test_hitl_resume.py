@@ -18,6 +18,7 @@ from agent.graph.nodes import Deps, Nodes
 from agent.graph.nodes.tools import approval
 from agent.graph.state import AgentState, initial_state
 from agent.llm.scripted import ScriptedClient
+from agent.memory.governance import run_governance, run_scope
 from agent.observability.events import EventBus
 from agent.tools import registry
 from agent.tools.filesystem import file_intent
@@ -192,6 +193,50 @@ def _leave_only_pre_record(settings):
         encoding="utf-8",
     )
     return path
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_fake_actor_preference_override_waits_for_approval(
+    ctx, settings, tmp_path, approved,
+):
+    # fake: the scripted model is unused; real governance, SQLite checkpoint and tool run.
+    governed = run_governance(ctx)
+    scope = run_scope(ctx)
+    old = governed.add(
+        "Always show concise test output", kind="preference", scope=scope,
+        source="user", subject="test-output",
+    )
+    graph, conn = _graph(ctx, settings, tmp_path / "preference.sqlite")
+    config = {"configurable": {"thread_id": f"preference-{approved}"}}
+    state = initial_state(ctx.run_id, "exercise preference approval")
+    state["messages"] = [AIMessage(content="", tool_calls=[{
+        "id": "remember-1", "name": "remember", "args": {
+            "text": "Always use detailed test output", "kind": "preference",
+            "subject": "test-output",
+        },
+    }])]
+    state["approval_deadline_at"] = time.time() + 300
+    try:
+        before = list(ctx.workspace.root.iterdir())
+        paused = graph.invoke(state, config)
+        assert paused["__interrupt__"]
+        assert paused["workspace_version"] == 0
+        assert list(ctx.workspace.root.iterdir()) == before
+        assert paused["__interrupt__"][0].value["risk"]["level"] == "approve"
+        assert governed.pending_for_run(run_id=ctx.run_id, scope=scope) == []
+        assert [record.id for record in governed.backend.list(
+            scope=scope, statuses=["active"],
+        )] == [old]
+
+        resumed = graph.invoke(Command(resume={"approved": approved}), config)
+        assert resumed["last_results"][0].ok is approved
+        pending = governed.pending_for_run(run_id=ctx.run_id, scope=scope)
+        assert len(pending) == int(approved)
+        assert [record.id for record in governed.backend.list(
+            scope=scope, statuses=["active"],
+        )] == [old]
+    finally:
+        conn.close()
 
 
 def test_fake_approval_pauses_without_workspace_change_and_resumes_after_restart(

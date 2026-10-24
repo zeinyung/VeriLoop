@@ -126,6 +126,7 @@ class MemoryGovernance:
             raise ValueError(f"M1: source must be one of {sorted(VALID_SOURCES)}")
         kind = kind if kind in VALID_KINDS else "lesson"
         project = str(scope["project"])
+        subject = subject.strip() if subject else None
         digest = content_hash(text)
         payload = dict(metadata or {})
         if kind == "fact":
@@ -145,6 +146,11 @@ class MemoryGovernance:
         duplicate = self._find_active(project, lambda record: (
             record.metadata.get("content_hash") == digest
             and _scope_matches(record, {"project": project}, ("project",))
+            and (kind != "preference" or (
+                record.kind == kind
+                and record.metadata.get("subject") == subject
+                and (source != "user" or record.metadata.get("source") == "user")
+            ))
         ))
         if duplicate is not None:
             return duplicate.id
@@ -159,11 +165,23 @@ class MemoryGovernance:
             if previous is not None:
                 supersedes = previous.id
 
-        if supersedes is not None:
+        replaced_ids = [supersedes] if supersedes is not None else []
+        if kind == "preference" and source == "user":
+            old_tool = self._find_active(project, lambda record: (
+                record.metadata.get("content_hash") == digest
+                and record.metadata.get("source") != "user"
+            ))
+            if old_tool is not None and old_tool.id not in replaced_ids:
+                replaced_ids.append(old_tool.id)
+                supersedes = supersedes or old_tool.id
+
+        if status is not None:
+            record_status = status
+        elif source == "tool" and run_id:
+            record_status = "pending"
+        elif supersedes is not None:
             # M4：覆盖旧事实的新记录必须是可召回的 active，而不是候选。
             record_status = "active"
-        elif status is not None:
-            record_status = status
         else:
             # M3：显式偏好直接生效，任务推导事实先写候选。
             record_status = "active" if source == "user" else "pending"
@@ -186,9 +204,23 @@ class MemoryGovernance:
             expires_at=expires_at,
             supersedes_id=supersedes,
         )
-        if supersedes is not None:
-            self.backend.update(supersedes, status="superseded")
+        if record_status == "active":
+            for old_id in replaced_ids:
+                self.backend.update(old_id, status="superseded")
         return memory_id
+
+    def active_user_preference(self, *, scope: dict[str, Any], subject: str) -> bool:
+        """Conservatively detect an explicit preference before tool execution."""
+        records = self.backend.list(
+            scope={"project": str(scope["project"])}, statuses=["active"], limit=1000,
+        )
+        if any(record.kind == "preference"
+               and record.metadata.get("source") == "user"
+               and record.metadata.get("subject") == subject for record in records):
+            return True
+        if len(records) == 1000:
+            raise StoreError("cannot classify preference override: active memory scan truncated")
+        return False
 
     def recall(
         self,
@@ -296,8 +328,27 @@ class MemoryGovernance:
         self, memory_id: str, *, evidence_ids: Sequence[str] | None = None,
     ) -> bool:
         """M3：gate 接受提交后把候选提升为 active，并绑定实际验收证据。"""
+        pending = self.backend.list(statuses=["pending"], limit=1000)
+        candidate = next((record for record in pending if record.id == memory_id), None)
+        if candidate is None:
+            return False
+        subject = candidate.metadata.get("subject")
+        previous = None
+        if subject:
+            project = str(candidate.metadata.get("scope", {}).get("project", ""))
+            previous = self._find_active(project, lambda record: (
+                record.kind == candidate.kind
+                and record.metadata.get("subject") == subject
+            ))
+            if previous is not None and previous.id != candidate.metadata.get("supersedes"):
+                return False  # a newer active value appeared after the candidate
         metadata = {"evidence_ids": list(evidence_ids)} if evidence_ids is not None else None
-        return self.backend.update(memory_id, status="active", metadata=metadata)
+        if not self.backend.update(memory_id, status="active", metadata=metadata):
+            return False
+        if previous is not None and not self.backend.update(previous.id, status="superseded"):
+            self.backend.update(memory_id, status="pending")
+            raise StoreError(f"cannot supersede active memory {previous.id}")
+        return True
 
     def reject(self, memory_id: str) -> bool:
         """M3：验证失败或被拒时把候选标记为 rejected。"""
@@ -372,9 +423,11 @@ class MemoryGovernance:
 
     def _find_active(self, project: str, predicate: Any) -> MemoryRecord | None:
         active = self.backend.list(
-            scope={"project": project}, statuses=["active"], limit=100
+            scope={"project": project}, statuses=["active"], limit=1000
         )
         for record in active:
             if predicate(record):
                 return record
+        if len(active) == 1000:
+            raise StoreError("cannot inspect all active memories: scan truncated")
         return None

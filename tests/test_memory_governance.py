@@ -339,6 +339,25 @@ def test_governance_m4_supersedes_same_subject(governed: MemoryGovernance) -> No
     assert superseded == [old]
 
 
+def test_user_preference_replaces_same_content_tool_record(governed: MemoryGovernance) -> None:
+    old = governed.add(
+        "Always show concise test output", kind="lesson", scope={"project": "a"},
+        source="tool", status="active",
+    )
+    new = governed.add(
+        "Always show concise test output", kind="preference", scope={"project": "a"},
+        source="user", subject="test-output",
+    )
+    assert new != old
+    active = governed.backend.list(scope={"project": "a"}, statuses=["active"])
+    assert [record.id for record in active] == [new]
+    assert active[0].metadata["source"] == "user"
+    assert active[0].metadata["subject"] == "test-output"
+    assert [record.id for record in governed.backend.list(
+        scope={"project": "a"}, statuses=["superseded"],
+    )] == [old]
+
+
 def test_governance_m5_preference_ignores_branch_and_lesson_respects_it(
     governed: MemoryGovernance,
 ) -> None:

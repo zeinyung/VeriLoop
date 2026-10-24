@@ -136,6 +136,10 @@ def classify(tool: str, args: Mapping[str, object], workspace: Path, policy: Ris
             approve.append("timeout exceeds approval threshold")
 
     elif tool in _AUTO_TOOLS:
+        if tool == "remember" and args.get("kind") == "preference" and not str(
+            args.get("subject") or ""
+        ).strip():
+            deny.append("preferences require an explicit subject")
         if tool == "remember" and policy.overrides_user_preference:
             approve.append("overwrites an explicit user preference")
     else:

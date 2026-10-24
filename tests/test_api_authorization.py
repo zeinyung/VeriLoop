@@ -32,7 +32,8 @@ def _auth() -> dict[str, str]:
 
 
 def test_explicit_preference_write_requires_bearer_token(client):
-    payload = {"text": "Always show concise test output", "kind": "preference"}
+    payload = {"text": "Always show concise test output", "kind": "preference",
+               "subject": "test-output"}
     denied = client.post("/api/memory", json=payload)
     assert denied.status_code == 401
     allowed = client.post("/api/memory", json=payload, headers=_auth())

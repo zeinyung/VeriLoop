@@ -47,6 +47,7 @@ class MemoryRequest(BaseModel):
     text: str = Field(min_length=8, max_length=2000)
     kind: str = "fact"
     project: str | None = None
+    subject: str | None = None
 
 
 class IndexRequest(BaseModel):
@@ -365,6 +366,8 @@ async def list_memory(limit: int = 25, q: str | None = None) -> dict[str, Any]:
 @app.post("/api/memory", status_code=201)
 async def add_memory(payload: MemoryRequest) -> dict[str, Any]:
     if payload.kind == "preference":
+        if not (payload.subject or "").strip():
+            raise HTTPException(status_code=400, detail="preferences require subject")
         from agent.memory.governance import MemoryGovernance, memory_project
 
         settings = app.state.settings
@@ -373,9 +376,14 @@ async def add_memory(payload: MemoryRequest) -> dict[str, Any]:
             explicit=payload.project if payload.project is not None else settings.memory_project,
         )
         memory_id = MemoryGovernance(app.state.memory).add(
-            payload.text, kind="preference", scope={"project": project}, source="user",
+            payload.text, kind="preference", scope={"project": project},
+            source="user", subject=payload.subject.strip(),
         )
     else:
+        if payload.subject is not None:
+            raise HTTPException(
+                status_code=400, detail="subject currently applies to preferences only",
+            )
         if payload.project is not None:
             raise HTTPException(
                 status_code=400, detail="project currently applies to preferences only",

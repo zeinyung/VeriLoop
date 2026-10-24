@@ -94,6 +94,9 @@ def recall(ctx: ToolContext, args: RecallArgs) -> str:
 class RememberArgs(BaseModel):
     text: str = Field(description="The lesson, stated so it is useful without this run's context")
     kind: str = Field(default="lesson", description="One of: lesson, fact, preference, failure")
+    subject: str | None = Field(
+        default=None, description="Required stable topic key for a preference",
+    )
     source_path: str | None = Field(
         default=None, description="Source file for a volatile fact",
     )
@@ -113,6 +116,8 @@ def remember(ctx: ToolContext, args: RememberArgs) -> str:
         raise ToolError("long-term memory is not available on this run")
     if len(args.text.strip()) < 12:
         raise ToolError("that memory is too thin to be useful later; be specific")
+    if args.kind == "preference" and not (args.subject or "").strip():
+        raise ToolError("preferences require an explicit subject")
     governed = run_governance(ctx)
     if governed is None:
         raise ToolError("long-term memory backend lacks the governance contract")
@@ -125,6 +130,7 @@ def remember(ctx: ToolContext, args: RememberArgs) -> str:
         scope["source_digest"] = source_digest(path)
     record_id = governed.add(
         args.text.strip(), kind=args.kind, scope=scope, source="tool",
+        subject=args.subject.strip() if args.subject else None,
         run_id=ctx.run_id, evidence_ids=[], stability=args.stability,
     )
     pending = any(record.id == record_id for record in governed.pending_for_run(

@@ -107,6 +107,40 @@ def test_trusted_user_preference_remains_directly_active(ctx: ToolContext) -> No
     ]
 
 
+def test_actor_preference_requires_subject_and_waits_for_gate(ctx: ToolContext) -> None:
+    governed = run_governance(ctx)
+    scope = run_scope(ctx)
+    old = governed.add(
+        "Always show concise test output", kind="preference", scope=scope,
+        source="user", subject="test-output",
+    )
+    missing = registry.invoke(_call(
+        "remember", text="Always use detailed test output", kind="preference",
+    ), ctx)
+    assert not missing.ok
+    assert governed.pending_for_run(run_id=ctx.run_id, scope=scope) == []
+
+    written = registry.invoke(_call(
+        "remember", text="Always use detailed test output", kind="preference",
+        subject="test-output",
+    ), ctx)
+    assert written.ok, written.error
+    pending = governed.pending_for_run(run_id=ctx.run_id, scope=scope)
+    assert len(pending) == 1
+    assert pending[0].metadata["subject"] == "test-output"
+    assert [record.id for record in governed.backend.list(
+        scope=scope, statuses=["active"],
+    )] == [old]
+
+    assert governed.activate(pending[0].id, evidence_ids=["trusted_check"])
+    assert [record.id for record in governed.backend.list(
+        scope=scope, statuses=["active"],
+    )] == [pending[0].id]
+    assert [record.id for record in governed.backend.list(
+        scope=scope, statuses=["superseded"],
+    )] == [old]
+
+
 def test_volatile_fact_requires_matching_source_digest(ctx: ToolContext) -> None:
     ctx.workspace.write("source.py", "VALUE = 42\n")
     written = registry.invoke(

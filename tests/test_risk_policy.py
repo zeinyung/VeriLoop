@@ -40,8 +40,10 @@ def test_approval_rules(tmp_path, policy, tool, args):
 
 def test_explicit_preference_override(tmp_path, policy):
     marked = RiskPolicy(60, 10, True, overrides_user_preference=True)
-    assert classify("remember", {"kind": "preference"}, tmp_path, marked).level == "approve"
-    assert classify("remember", {"kind": "preference"}, tmp_path, policy).level == "auto"
+    args = {"kind": "preference", "subject": "test-output"}
+    assert classify("remember", args, tmp_path, marked).level == "approve"
+    assert classify("remember", args, tmp_path, policy).level == "auto"
+    assert classify("remember", {"kind": "preference"}, tmp_path, marked).level == "deny"
 
 
 @pytest.mark.parametrize("tool,args", [

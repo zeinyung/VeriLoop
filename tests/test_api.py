@@ -116,7 +116,8 @@ def test_memory_can_be_written_read_and_forgotten(client):
 def test_authenticated_user_preference_is_active_and_project_scoped(client):
     created = client.post(
         "/api/memory", json={
-            "text": "Always use concise test output", "kind": "preference", "project": "aca",
+            "text": "Always use concise test output", "kind": "preference",
+            "project": "aca", "subject": "test-output",
         },
     )
     assert created.status_code == 201
@@ -129,15 +130,24 @@ def test_authenticated_user_preference_is_active_and_project_scoped(client):
     record = app.state.memory.list(scope={"project": "aca"}, statuses=["active"])[0]
     assert record.metadata["source"] == "user"
     assert record.metadata["status"] == "active"
+    assert record.metadata["subject"] == "test-output"
 
     default = client.post(
-        "/api/memory", json={"text": "Prefer short explanations", "kind": "preference"},
+        "/api/memory", json={"text": "Prefer short explanations", "kind": "preference",
+                             "subject": "explanation-style"},
     )
     assert default.status_code == 201
     project = memory_project(app.state.settings.workspace_root)
     assert default.json()["id"] in {record.id for record in governed.recall(
         "short explanations", scope={"project": project},
     )}
+
+
+def test_authenticated_preference_requires_subject(client):
+    response = client.post("/api/memory", json={
+        "text": "Always use concise test output", "kind": "preference", "project": "aca",
+    })
+    assert response.status_code == 400
 
 
 def test_indexing_a_directory_makes_it_searchable(client, tmp_path):
