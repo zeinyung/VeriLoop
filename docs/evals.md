@@ -105,6 +105,10 @@ When adding a task, add both versions to that test before adding any live run.
 A task whose initial bug already satisfies the external checks contributes noise,
 not a measurement.
 
+Both bundled suites follow this rule: seeded test files are guarded by
+`tests_intact`, and tasks where the agent writes the test file get an independent
+behaviour assertion plus `max_skipped: 0` instead.
+
 ## The numbers
 
 `completion_rate` is the headline: tasks where every check passed, over tasks

@@ -57,7 +57,7 @@ tasks:
             for start in range(0, len(items) - size + 1, size):
                 out.append(items[start:start + size])
             return out
-      test_chunk.py: |
+      test_chunk.py: &chunk_tests |
         from chunk import chunks
 
 
@@ -74,6 +74,12 @@ tasks:
     checks:
       - type: succeeded
       - type: tests_pass
+        target: test_chunk.py
+        min_passed: 3
+        max_skipped: 0
+      - type: tests_intact
+        path: test_chunk.py
+        expected: *chunk_tests
       - type: file_contains
         path: chunk.py
         pattern: "def chunks"
@@ -106,6 +112,15 @@ tasks:
       - type: file_exists
         path: test_slugify.py
       - type: tests_pass
+        min_passed: 2
+        max_skipped: 0
+      - type: python
+        label: seeded slugify still behaves
+        code: |
+          from slugify import slugify
+          assert slugify("Hello, World!") == "hello-world"
+          assert slugify("") == ""
+          assert slugify("!!!") == ""
       - type: file_contains
         path: test_slugify.py
         pattern: "def test_"

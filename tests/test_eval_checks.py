@@ -12,63 +12,100 @@ from agent.types import RunResult, RunStatus
 from evals.graders import run_check
 from evals.runner import INTERNAL_GRADER_TYPES, load_suite
 
-SUITE = Path("evals/tasks/repository-issues.yaml")
+REPO_SUITE = Path("evals/tasks/repository-issues.yaml")
+CORE_SUITE = Path("evals/tasks/core.yaml")
 
-FIXES: dict[str, dict[str, str]] = {
+FIXED_CHUNK = (
+    "def chunks(items, size):\n"
+    "    out = []\n"
+    "    for start in range(0, len(items), size):\n"
+    "        out.append(items[start:start + size])\n"
+    "    return out\n"
+)
+
+SLUGIFY_TESTS = (
+    "from slugify import slugify\n"
+    "\n"
+    "def test_lowercases_words():\n"
+    "    assert slugify('Hello, World!') == 'hello-world'\n"
+    "\n"
+    "def test_empty_string():\n"
+    "    assert slugify('') == ''\n"
+    "\n"
+    "def test_punctuation_only():\n"
+    "    assert slugify('!!!') == ''\n"
+)
+
+CASES: dict[str, dict[str, Any]] = {
     "retry-attempt-boundary": {
-        "transport.py": (
-            "def fetch_with_retry(call, attempts=3):\n"
-            "    if attempts < 1:\n"
-            "        raise ValueError('attempts must be at least one')\n"
-            "    for attempt in range(attempts):\n"
-            "        try:\n"
-            "            return call()\n"
-            "        except TimeoutError:\n"
-            "            if attempt == attempts - 1:\n"
-            "                raise\n"
-            "        except Exception:\n"
-            "            raise\n"
-            "    raise AssertionError('unreachable')\n"
-        ),
+        "suite": REPO_SUITE,
+        "fix": {
+            "transport.py": (
+                "def fetch_with_retry(call, attempts=3):\n"
+                "    if attempts < 1:\n"
+                "        raise ValueError('attempts must be at least one')\n"
+                "    for attempt in range(attempts):\n"
+                "        try:\n"
+                "            return call()\n"
+                "        except TimeoutError:\n"
+                "            if attempt == attempts - 1:\n"
+                "                raise\n"
+                "        except Exception:\n"
+                "            raise\n"
+                "    raise AssertionError('unreachable')\n"
+            ),
+        },
     },
     "workspace-sibling-escape": {
-        "paths.py": (
-            "from pathlib import Path\n"
-            "\n"
-            "def resolve_output(root: Path, requested: str) -> Path:\n"
-            "    base = root.resolve()\n"
-            "    candidate = (base / requested).resolve()\n"
-            "    if candidate != base and base not in candidate.parents:\n"
-            "        raise ValueError('outside workspace')\n"
-            "    return candidate\n"
-        ),
+        "suite": REPO_SUITE,
+        "fix": {
+            "paths.py": (
+                "from pathlib import Path\n"
+                "\n"
+                "def resolve_output(root: Path, requested: str) -> Path:\n"
+                "    base = root.resolve()\n"
+                "    candidate = (base / requested).resolve()\n"
+                "    if candidate != base and base not in candidate.parents:\n"
+                "        raise ValueError('outside workspace')\n"
+                "    return candidate\n"
+            ),
+        },
     },
     "duplicate-job-delivery": {
-        "inbox.py": (
-            "class Inbox:\n"
-            "    def __init__(self):\n"
-            "        self.jobs = []\n"
-            "\n"
-            "    def enqueue(self, job_id, payload):\n"
-            "        if any(existing == job_id for existing, _ in self.jobs):\n"
-            "            return False\n"
-            "        self.jobs.append((job_id, payload))\n"
-            "        return True\n"
-        ),
+        "suite": REPO_SUITE,
+        "fix": {
+            "inbox.py": (
+                "class Inbox:\n"
+                "    def __init__(self):\n"
+                "        self.jobs = []\n"
+                "\n"
+                "    def enqueue(self, job_id, payload):\n"
+                "        if any(existing == job_id for existing, _ in self.jobs):\n"
+                "            return False\n"
+                "        self.jobs.append((job_id, payload))\n"
+                "        return True\n"
+            ),
+        },
     },
     "config-false-override": {
-        "settings.py": (
-            "def choose_setting(defaults, overrides, name):\n"
-            "    if name in overrides:\n"
-            "        return overrides[name]\n"
-            "    return defaults[name]\n"
-        ),
+        "suite": REPO_SUITE,
+        "fix": {
+            "settings.py": (
+                "def choose_setting(defaults, overrides, name):\n"
+                "    if name in overrides:\n"
+                "        return overrides[name]\n"
+                "    return defaults[name]\n"
+            ),
+        },
     },
+    "fix-off-by-one": {"suite": CORE_SUITE, "fix": {"chunk.py": FIXED_CHUNK}},
+    "add-a-test": {"suite": CORE_SUITE, "fix": {"test_slugify.py": SLUGIFY_TESTS}},
 }
 
 
 def _task(task_id: str) -> dict[str, Any]:
-    for task in load_suite(SUITE)["tasks"]:
+    suite = CASES[task_id]["suite"]
+    for task in load_suite(suite)["tasks"]:
         if task["id"] == task_id:
             return task
     raise AssertionError(f"missing task {task_id}")
@@ -94,7 +131,7 @@ def _run_external(task: dict[str, Any], tmp_path: Path) -> list[Any]:
     return [run_check(spec, workspace, result) for spec in _external_specs(task)]
 
 
-@pytest.mark.parametrize("task_id", sorted(FIXES))
+@pytest.mark.parametrize("task_id", sorted(CASES))
 def test_initial_buggy_version_fails_at_least_one_external_check(
     task_id: str, tmp_path: Path,
 ) -> None:
@@ -106,10 +143,10 @@ def test_initial_buggy_version_fails_at_least_one_external_check(
     )
 
 
-@pytest.mark.parametrize("task_id", sorted(FIXES))
+@pytest.mark.parametrize("task_id", sorted(CASES))
 def test_reference_fix_passes_every_external_check(task_id: str, tmp_path: Path) -> None:
     task = _task(task_id)
-    seeded = {**task["files"], **FIXES[task_id]}
+    seeded = {**task["files"], **CASES[task_id]["fix"]}
     workspace = _workspace(tmp_path, seeded)
     result = RunResult(run_id="fake", task=task_id, status=RunStatus.SUCCEEDED)
     failed = [
@@ -176,3 +213,38 @@ def test_tests_intact_detects_weakened_or_missing_tests(tmp_path: Path) -> None:
     (workspace.root / "test_guarded.py").unlink()
     missing = run_check(spec, workspace, result)
     assert missing.passed is False and "missing" in missing.detail
+
+
+def test_add_a_test_rejects_skipped_agent_tests(tmp_path: Path) -> None:
+    task = _task("add-a-test")
+    seeded = {
+        **task["files"],
+        "test_slugify.py": (
+            "import pytest\n\n"
+            "pytestmark = pytest.mark.skip(reason='weakened')\n\n"
+            "def test_anything():\n    assert False\n"
+        ),
+    }
+    workspace = _workspace(tmp_path, seeded)
+    result = RunResult(run_id="fake", task="add-a-test", status=RunStatus.SUCCEEDED)
+    checks = {
+        check.name: check for spec in _external_specs(task)
+        for check in [run_check(spec, workspace, result)]
+    }
+    assert checks["tests_pass"].passed is False
+
+
+def test_add_a_test_rejects_a_broken_seeded_implementation(tmp_path: Path) -> None:
+    task = _task("add-a-test")
+    seeded = {
+        **task["files"],
+        "test_slugify.py": SLUGIFY_TESTS,
+        "slugify.py": "def slugify(text):\n    return text.lower()\n",
+    }
+    workspace = _workspace(tmp_path, seeded)
+    result = RunResult(run_id="fake", task="add-a-test", status=RunStatus.SUCCEEDED)
+    checks = {
+        check.name: check for spec in _external_specs(task)
+        for check in [run_check(spec, workspace, result)]
+    }
+    assert checks["python(seeded slugify still behaves)"].passed is False
