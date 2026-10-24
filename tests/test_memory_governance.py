@@ -312,6 +312,43 @@ def test_governance_m3_preference_is_active_and_task_fact_is_pending(
     assert pending in {record.id for record in found}
 
 
+def test_reject_pending_for_run_is_project_scoped_and_idempotent(
+    governed: MemoryGovernance,
+) -> None:
+    target = governed.add(
+        "candidate from the abandoned run", scope={"project": "a"},
+        source="tool", run_id="run-abandoned",
+    )
+    other_run = governed.add(
+        "candidate from an active run", scope={"project": "a"},
+        source="tool", run_id="run-active",
+    )
+    other_project = governed.add(
+        "candidate in another project", scope={"project": "b"},
+        source="tool", run_id="run-abandoned",
+    )
+    active = governed.add(
+        "already verified guidance", scope={"project": "a"},
+        source="user", status="active",
+    )
+
+    assert governed.reject_pending_for_run(
+        run_id="run-abandoned", scope={"project": "a"},
+    ) == [target]
+    assert governed.reject_pending_for_run(
+        run_id="run-abandoned", scope={"project": "a"},
+    ) == []
+    assert [record.id for record in governed.backend.list(
+        scope={"project": "a"}, statuses=["rejected"],
+    )] == [target]
+    assert {record.id for record in governed.backend.list(statuses=["pending"])} == {
+        other_run, other_project,
+    }
+    assert [record.id for record in governed.backend.list(
+        scope={"project": "a"}, statuses=["active"],
+    )] == [active]
+
+
 def test_governance_m4_supersedes_same_subject(governed: MemoryGovernance) -> None:
     old = governed.add(
         "deploy listens on port 8080",

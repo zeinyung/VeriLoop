@@ -152,6 +152,7 @@ class Agent:
 
         backend = None
         checkpoint_conn = None
+        result: RunResult | None = None
         try:
             if self.settings.sandbox == "docker":
                 # 授权断言已在上面执行；这里在任务开始前启动容器并挂载遮蔽剩余敏感文件。
@@ -196,6 +197,22 @@ class Agent:
             )
             bus.emit(EventType.RUN_FINISHED, status=result.status.value, summary=result.summary)
         finally:
+            if (result is not None and result.status in {RunStatus.FAILED, RunStatus.ABORTED}
+                    and memory_governance is not None):
+                try:
+                    rejected = memory_governance.reject_pending_for_run(
+                        run_id=run_id, scope={"project": project_id},
+                    )
+                    for memory_id in rejected:
+                        bus.emit(
+                            EventType.MEMORY_REJECTED, memory_id=memory_id,
+                            project=project_id, reasons=["run ended without acceptance"],
+                        )
+                except Exception as cleanup_exc:  # noqa: BLE001 - preserve the run result
+                    log.exception("run %s could not settle pending memories", run_id)
+                    detail = f"memory cleanup failed: {type(cleanup_exc).__name__}: {cleanup_exc}"
+                    result.error = f"{result.error}; {detail}" if result.error else detail
+                    bus.emit(EventType.WARNING, message=detail)
             if backend is not None:
                 backend.stop()
             if checkpoint_conn is not None:
@@ -203,6 +220,7 @@ class Agent:
             if writer:
                 writer.close()
 
+        assert result is not None
         metrics_registry.record({**metrics.snapshot(), "status": result.status.value,
                                  "task": task})
         return result

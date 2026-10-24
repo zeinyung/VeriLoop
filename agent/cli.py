@@ -278,6 +278,33 @@ def memory_stats() -> None:
     console.print_json(json.dumps(build_memory_store().stats()))
 
 
+@memory_app.command("reject-pending")
+def memory_reject_pending(
+    run_id: str = typer.Argument(..., help="Abandoned run ID whose candidates to reject"),
+    project: str = typer.Option(None, "--project", help="Memory project ID for that run"),
+) -> None:
+    """Explicitly reject an abandoned run's pending memories in one project."""
+    from agent.memory.governance import MemoryGovernance, memory_project
+    from agent.memory.store import build_memory_store
+
+    if not run_id.strip():
+        raise typer.BadParameter("run_id must not be empty")
+    settings = get_settings()
+    store = build_memory_store(settings)
+    if store.backend != settings.memory_backend:
+        raise typer.BadParameter("durable memory backend is unavailable; no cleanup attempted")
+    project_id = memory_project(
+        settings.workspace_root,
+        explicit=project if project is not None else settings.memory_project,
+    )
+    rejected = MemoryGovernance(store).reject_pending_for_run(
+        run_id=run_id.strip(), scope={"project": project_id},
+    )
+    console.print_json(json.dumps({
+        "run_id": run_id.strip(), "project": project_id, "rejected": rejected,
+    }))
+
+
 @app.command()
 def trace(run_id: str = typer.Argument(..., help="Run id, or a path to a .jsonl trace")) -> None:
     """从追踪文件重放已经结束的运行。"""

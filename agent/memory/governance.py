@@ -361,8 +361,21 @@ class MemoryGovernance:
         records = self.backend.list(
             scope={"project": str(scope["project"])}, statuses=["pending"], limit=1000,
         )
+        if len(records) == 1000:
+            raise StoreError("cannot inspect all pending memories: scan truncated")
         return [record for record in records
                 if record.metadata.get("run_id") == run_id]
+
+    def reject_pending_for_run(
+        self, *, run_id: str, scope: dict[str, Any],
+    ) -> list[str]:
+        """Settle only this project's candidates for an explicitly ended run."""
+        rejected: list[str] = []
+        for record in self.pending_for_run(run_id=run_id, scope=scope):
+            if not self.reject(record.id):
+                raise StoreError(f"cannot reject orphan memory candidate {record.id}")
+            rejected.append(record.id)
+        return rejected
 
     def archive_overflow(self, *, scope: dict[str, Any], limit: int) -> list[str]:
         """M8：容量淘汰，最久未用先归档；默认不自动调用，由调用方显式触发。
