@@ -6,7 +6,7 @@
     python -m evals.runner --suite evals/tasks/core.yaml
     python -m evals.runner --suite evals/tasks/core.yaml --scripted   # 无需 API Key
 
-核心指标是完成率，即所有检查都通过的任务比例。任何更宽松的指标都容易被主观解释。
+完成率要求所有检查通过；外部解决率只读取独立的工作区行为检查。
 """
 
 from __future__ import annotations
@@ -29,6 +29,22 @@ from agent.observability.events import Event, EventBus, EventType
 from agent.tools.sandbox import Workspace
 from agent.types import ToolCall
 from evals.graders import CheckResult, run_check
+
+INTERNAL_GRADER_TYPES = frozenset({
+    "succeeded", "not_succeeded", "completion_status_is", "status_is",
+    "error_contains", "within_iterations", "grounding",
+})
+
+
+def _external_resolution(
+    specs: list[dict[str, Any]], checks: list[CheckResult],
+) -> bool | None:
+    """只用独立工作区检查判题；状态、摘要与步数检查不能代替外部验收。"""
+    selected = [
+        check for spec, check in zip(specs, checks, strict=True)
+        if spec.get("type") not in INTERNAL_GRADER_TYPES
+    ]
+    return all(check.passed for check in selected) if selected else None
 
 
 @dataclass
@@ -65,6 +81,7 @@ class TaskOutcome:
     completion_status: str = "unverified"
     faults: int = 0
     facts: RunFacts = field(default_factory=RunFacts)
+    external_resolved: bool | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -77,6 +94,7 @@ class TaskOutcome:
             "usd": self.usd,
             "status": self.status,
             "completion_status": self.completion_status,
+            "external_resolved": self.external_resolved,
             "faults": self.faults,
             "summary": self.summary,
             "workspace": self.workspace,
@@ -116,9 +134,12 @@ class Report:
         return round(sum(1 for c in judged if c.passed) / len(judged), 4)
 
     @property
-    def external_resolved_rate(self) -> float:
-        """外部 grader（任务 checks）判为解决的运行比例，等同于 completion_rate。"""
-        return self.completion_rate
+    def external_resolved_rate(self) -> float | None:
+        """有独立工作区检查的运行中，所有此类检查通过的比例。"""
+        judged = [o for o in self.outcomes if o.external_resolved is not None]
+        if not judged:
+            return None
+        return round(sum(o.external_resolved is True for o in judged) / len(judged), 4)
 
     @property
     def false_success_rate(self) -> float:
@@ -192,12 +213,14 @@ class Report:
             for resolved in ("resolved", "not_resolved")
         }
         for outcome in self.outcomes:
+            if outcome.external_resolved is None:
+                continue
             status = (
                 outcome.completion_status
                 if outcome.completion_status in {"verified", "executed_only", "unverified"}
                 else "unverified"
             )
-            resolved = "resolved" if outcome.passed else "not_resolved"
+            resolved = "resolved" if outcome.external_resolved else "not_resolved"
             cells[f"{status}+{resolved}"] += 1
         return cells
 
@@ -214,6 +237,7 @@ class Report:
             "tasks": len(self.outcomes),
             "completion_rate": self.completion_rate,
             "external_resolved_rate": self.external_resolved_rate,
+            "external_judged": sum(o.external_resolved is not None for o in self.outcomes),
             "grounding_rate": self.grounding_rate,
             "false_success_rate": self.false_success_rate,
             "stale_evidence_rate": self.stale_evidence_rate,
@@ -238,6 +262,8 @@ class Report:
 
     def as_markdown(self) -> str:
         recovery = "n/a" if self.recovery_rate is None else f"{self.recovery_rate:.0%}"
+        external = ("n/a" if self.external_resolved_rate is None
+                    else f"{self.external_resolved_rate:.0%}")
         lines = [
             f"# eval report - {self.suite} (ablation {self.ablation})",
             "",
@@ -249,7 +275,8 @@ class Report:
             f"event_replanning={self.event_replanning}",
             f"- completion rate: **{self.completion_rate:.0%}** "
             f"({sum(1 for o in self.outcomes if o.passed)}/{len(self.outcomes)})",
-            f"- external resolved rate: **{self.external_resolved_rate:.0%}**",
+            f"- external resolved rate: **{external}** "
+            f"({self.as_dict()['external_judged']}/{len(self.outcomes)} judged)",
             f"- false success rate: **{self.false_success_rate:.0%}**",
             f"- stale evidence rate: **{self.stale_evidence_rate:.0%}**",
             f"- recovery rate: **{recovery}**",
@@ -413,6 +440,7 @@ def run_suite(
             checks = [
                 run_check(spec, workspace, result) for spec in task.get("checks", [])
             ]
+            external_resolved = _external_resolution(task.get("checks", []), checks)
             outcome = TaskOutcome(
                 id=task_id,
                 prompt=task["prompt"],
@@ -428,6 +456,7 @@ def run_suite(
                 completion_status=result.completion_status,
                 faults=int(task.get("faults", 0) or 0),
                 facts=facts,
+                external_resolved=external_resolved,
             )
             report.outcomes.append(outcome)
             _print_outcome(outcome)
@@ -473,10 +502,12 @@ def _ablation_markdown(reports: list[Report]) -> str:
     ]
     for report in reports:
         recovery = "n/a" if report.recovery_rate is None else f"{report.recovery_rate:.0%}"
+        external = ("n/a" if report.external_resolved_rate is None
+                    else f"{report.external_resolved_rate:.0%}")
         lines.append(
             f"| {report.ablation} | {'on' if report.evidence_gate else 'off'} "
             f"| {'on' if report.event_replanning else 'off'} "
-            f"| {report.completion_rate:.0%} | {report.external_resolved_rate:.0%} "
+            f"| {report.completion_rate:.0%} | {external} "
             f"| {report.false_success_rate:.0%} | {report.stale_evidence_rate:.0%} "
             f"| {recovery} | {report.as_dict()['avg_iterations']} "
             f"| ${sum(o.usd for o in report.outcomes):.4f} |"

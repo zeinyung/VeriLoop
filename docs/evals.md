@@ -86,6 +86,15 @@ run. `grounding_rate` is reported separately because it moves for different
 reasons — prompt changes, retrieval floor changes — and averaging it into the
 headline hides that.
 
+`external_resolved_rate` uses only graders that inspect the final workspace,
+such as `tests_pass`, `python`, and file checks. It excludes run status,
+completion status, error text, iteration count, and summary grounding. A task
+with no independent workspace grader is unjudged; reports show `n/a` if all
+tasks are unjudged. The 3×2 completion cells use the same independent verdict.
+This keeps “the workspace passed its checks” separate from “the Agent finished
+with trusted evidence.” The checks still define a limited rubric, not a proof
+that every requirement was met.
+
 Reports are written as both JSON and markdown so the JSON can be diffed across
 runs and the markdown can be pasted into a PR.
 

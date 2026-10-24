@@ -1,0 +1,67 @@
+"""离线验证外部解决率与 Agent 自身完成状态相互独立。"""
+
+from evals.graders import CheckResult
+from evals.runner import Report, TaskOutcome, _external_resolution
+
+
+def _outcome(name: str, *, passed: bool, external: bool | None, completion: str) -> TaskOutcome:
+    return TaskOutcome(
+        id=name,
+        prompt=name,
+        passed=passed,
+        checks=[],
+        iterations=1,
+        duration_s=0,
+        usd=0,
+        status="succeeded" if passed else "failed",
+        summary="",
+        workspace="",
+        completion_status=completion,
+        external_resolved=external,
+    )
+
+
+def test_external_checks_ignore_run_status_and_grounding() -> None:
+    specs = [
+        {"type": "succeeded"},
+        {"type": "tests_pass"},
+        {"type": "python"},
+        {"type": "grounding"},
+    ]
+    checks = [
+        CheckResult("run_succeeded", False),
+        CheckResult("tests_pass", True),
+        CheckResult("python(extra)", True),
+        CheckResult("grounding", False),
+    ]
+    assert _external_resolution(specs, checks) is True
+    checks[2] = CheckResult("python(extra)", False)
+    assert _external_resolution(specs, checks) is False
+    assert _external_resolution([{"type": "succeeded"}], checks[:1]) is None
+    assert _external_resolution([{"type": "unknown"}], [CheckResult("unknown", False)]) is False
+
+
+def test_report_separates_completion_from_external_resolution() -> None:
+    report = Report(suite="fake-offline", started_at="2026-10-24T00:00:00Z", model="fake")
+    report.outcomes = [
+        _outcome("verified", passed=True, external=True, completion="verified"),
+        _outcome("fixed-without-evidence", passed=False, external=True, completion="unverified"),
+        _outcome("not-fixed", passed=False, external=False, completion="unverified"),
+        _outcome("no-external-grader", passed=False, external=None, completion="unverified"),
+    ]
+    assert report.completion_rate == 0.25
+    assert report.external_resolved_rate == 0.6667
+    assert report.as_dict()["external_judged"] == 3
+    assert report.completion_cells["verified+resolved"] == 1
+    assert report.completion_cells["unverified+resolved"] == 1
+    assert report.completion_cells["unverified+not_resolved"] == 1
+    assert sum(report.completion_cells.values()) == 3
+
+
+def test_no_external_grader_is_not_reported_as_zero_success() -> None:
+    report = Report(suite="fake-offline", started_at="2026-10-24T00:00:00Z", model="fake")
+    report.outcomes.append(
+        _outcome("status-only", passed=True, external=None, completion="verified")
+    )
+    assert report.external_resolved_rate is None
+    assert "external resolved rate: **n/a** (0/1 judged)" in report.as_markdown()
