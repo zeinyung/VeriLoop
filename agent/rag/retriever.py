@@ -47,7 +47,7 @@ class Retriever:
         *,
         top_k: int = 6,
         min_score: float = 0.25,
-        min_dense: float = 0.35,
+        min_dense: float = 0.50,
         min_sparse: float = 0.01,
         hybrid: bool = True,
         workspace: Path | None = None,

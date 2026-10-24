@@ -97,3 +97,14 @@ def test_floor_filters_before_normalisation() -> None:
     # 两条弱候选：最小—最大归一化会把 top1 抬成 1.0，绝对下限必须先拦截。
     retriever = build([0.2, 0.1], [])
     assert retriever.search("anything") == []
+
+
+def test_calibrated_default_rejects_overlapping_dense_noise() -> None:
+    retriever = Retriever(FakeStore([0.4601], []), FakeEmbedder())
+    assert retriever.search("unrelated") == []
+
+
+def test_calibrated_default_keeps_exact_sparse_hit() -> None:
+    retriever = Retriever(FakeStore([0.3813], [0.0991]), FakeEmbedder())
+    found = retriever.search("identifier")
+    assert [chunk.id for chunk in found] == ["s0"]

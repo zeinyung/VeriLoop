@@ -78,7 +78,7 @@ class Settings(BaseSettings):
     # --- 检索 --------------------------------------------------------------
     retrieval_top_k: int = 6
     retrieval_min_score: float = 0.25
-    retrieval_min_dense: float = 0.35
+    retrieval_min_dense: float = 0.50
     retrieval_min_sparse: float = 0.01
     chunk_tokens: int = 400
     chunk_overlap: int = 60
