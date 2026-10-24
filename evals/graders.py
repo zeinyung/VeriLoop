@@ -78,6 +78,9 @@ def _python(spec: dict[str, Any], ws: Workspace, _: RunResult) -> CheckResult:
     return CheckResult(f"python({spec.get('label', 'assertion')})", ok, detail[:300])
 
 
+_PYTEST_COUNTS = re.compile(r"(\d+) (passed|failed|skipped|error|errors|xfailed|xpassed)\b")
+
+
 def _tests_pass(spec: dict[str, Any], ws: Workspace, _: RunResult) -> CheckResult:
     argv = [sys.executable, "-m", "pytest", "-q", "--no-header"]
     if spec.get("target"):
@@ -86,9 +89,33 @@ def _tests_pass(spec: dict[str, Any], ws: Workspace, _: RunResult) -> CheckResul
         argv, cwd=ws.root, capture_output=True, text=True,
         timeout=spec.get("timeout", 180), check=False,
     )
+    output = f"{proc.stdout}\n{proc.stderr}"
+    counts = {kind: int(count) for count, kind in _PYTEST_COUNTS.findall(output)}
+    detail = (proc.stdout.strip().splitlines() or [""])[-1][:200]
     ok = proc.returncode == 0
-    tail = (proc.stdout.strip().splitlines() or [""])[-1]
-    return CheckResult("tests_pass", ok, tail[:200])
+    min_passed = int(spec.get("min_passed", 0))
+    if ok and counts.get("passed", 0) < min_passed:
+        ok = False
+        detail = f"only {counts.get('passed', 0)} passed, expected at least {min_passed}"
+    max_skipped = spec.get("max_skipped")
+    if ok and max_skipped is not None and counts.get("skipped", 0) > int(max_skipped):
+        ok = False
+        detail = f"{counts.get('skipped', 0)} skipped, expected at most {max_skipped}"
+    return CheckResult("tests_pass", ok, detail)
+
+
+
+def _tests_intact(spec: dict[str, Any], ws: Workspace, _: RunResult) -> CheckResult:
+    """外部核对受保护测试未被弱化：内容必须与套件播种的基线一致。"""
+    path = spec["path"]
+    expected = str(spec["expected"])
+    name = f"tests_intact({path})"
+    if not ws.exists(path):
+        return CheckResult(name, False, "test file is missing")
+    ok = ws.read(path).splitlines() == expected.splitlines()
+    return CheckResult(
+        name, ok, "" if ok else "test file differs from the seeded baseline"
+    )
 
 
 def _succeeded(spec: dict[str, Any], _: Workspace, result: RunResult) -> CheckResult:
@@ -168,6 +195,7 @@ GRADERS = {
     "file_contains": _file_contains,
     "python": _python,
     "tests_pass": _tests_pass,
+    "tests_intact": _tests_intact,
     "succeeded": _succeeded,
     "not_succeeded": _not_succeeded,
     "completion_status_is": _completion_status_is,

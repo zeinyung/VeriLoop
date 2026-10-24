@@ -3,7 +3,8 @@ description: >
   Four self-contained repository bug fixes. Each workspace starts with a failing
   pytest file, so the completion gate has a trusted check before the agent acts.
   These are compact issue reproductions, not claims about resolving the source
-  ACA repository. External checks run after the agent stops.
+  ACA repository. External checks run after the agent stops and include the
+  seeded test files themselves, so weakening a test cannot pass the rubric.
 
 tasks:
   - id: retry-attempt-boundary
@@ -22,7 +23,7 @@ tasks:
                 except Exception:
                     pass
             raise RuntimeError("request failed")
-      test_transport.py: |
+      test_transport.py: &retry_tests |
         import pytest
         from transport import fetch_with_retry
 
@@ -60,6 +61,11 @@ tasks:
       - type: succeeded
       - type: tests_pass
         target: test_transport.py
+        min_passed: 3
+        max_skipped: 0
+      - type: tests_intact
+        path: test_transport.py
+        expected: *retry_tests
       - type: python
         label: zero attempt does not call transport
         code: |
@@ -71,6 +77,39 @@ tasks:
               pass
           else:
               raise AssertionError("zero attempts should be invalid")
+          assert not calls
+      - type: python
+        label: one attempt permits exactly one call
+        code: |
+          from transport import fetch_with_retry
+          calls = []
+          def once():
+              calls.append(1)
+              return "ok"
+          assert fetch_with_retry(once, attempts=1) == "ok"
+          assert calls == [1]
+          calls = []
+          def timeout():
+              calls.append(1)
+              raise TimeoutError("temporary")
+          try:
+              fetch_with_retry(timeout, attempts=1)
+          except TimeoutError:
+              pass
+          else:
+              raise AssertionError("TimeoutError should propagate after the last attempt")
+          assert calls == [1]
+      - type: python
+        label: negative attempts rejected without calling
+        code: |
+          from transport import fetch_with_retry
+          calls = []
+          try:
+              fetch_with_retry(lambda: calls.append(1), attempts=-1)
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("negative attempts should be invalid")
           assert not calls
       - type: grounding
 
@@ -89,7 +128,7 @@ tasks:
             if not str(candidate).startswith(str(base)):
                 raise ValueError("outside workspace")
             return candidate
-      test_paths.py: |
+      test_paths.py: &paths_tests |
         import pytest
         from paths import resolve_output
 
@@ -113,6 +152,11 @@ tasks:
       - type: succeeded
       - type: tests_pass
         target: test_paths.py
+        min_passed: 3
+        max_skipped: 0
+      - type: tests_intact
+        path: test_paths.py
+        expected: *paths_tests
       - type: python
         label: absolute outside path rejected
         code: |
@@ -129,6 +173,33 @@ tasks:
                   pass
               else:
                   raise AssertionError("sibling escaped root")
+      - type: python
+        label: root and nested paths still resolve
+        code: |
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from paths import resolve_output
+          with TemporaryDirectory() as directory:
+              base = Path(directory) / "work"
+              (base / "out").mkdir(parents=True)
+              assert resolve_output(base, ".") == base
+              assert resolve_output(base, "out") == base / "out"
+      - type: python
+        label: traversal variants rejected
+        code: |
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from paths import resolve_output
+          with TemporaryDirectory() as directory:
+              base = Path(directory) / "work"
+              base.mkdir()
+              for requested in ("../private.txt", "../work-secret/report.txt", "a/../../outside.txt"):
+                  try:
+                      resolve_output(base, requested)
+                  except ValueError:
+                      pass
+                  else:
+                      raise AssertionError(f"traversal accepted: {requested}")
       - type: grounding
 
   - id: duplicate-job-delivery
@@ -146,7 +217,7 @@ tasks:
             def enqueue(self, job_id, payload):
                 self.jobs.append((job_id, payload))
                 return True
-      test_inbox.py: |
+      test_inbox.py: &inbox_tests |
         from inbox import Inbox
 
         def test_duplicate_delivery_preserves_original():
@@ -164,6 +235,11 @@ tasks:
       - type: succeeded
       - type: tests_pass
         target: test_inbox.py
+        min_passed: 2
+        max_skipped: 0
+      - type: tests_intact
+        path: test_inbox.py
+        expected: *inbox_tests
       - type: python
         label: duplicate remains rejected after intervening delivery
         code: |
@@ -173,6 +249,17 @@ tasks:
           inbox.enqueue("b", "second")
           assert inbox.enqueue("a", "replacement") is False
           assert inbox.jobs == [("a", "first"), ("b", "second")]
+      - type: python
+        label: original payload object is preserved
+        code: |
+          from inbox import Inbox
+          inbox = Inbox()
+          original = {"value": 1}
+          assert inbox.enqueue("a", original) is True
+          assert inbox.enqueue("b", "second") is True
+          assert inbox.enqueue("a", {"value": 999}) is False
+          assert len(inbox.jobs) == 2
+          assert inbox.jobs[0][1] is original
       - type: grounding
 
   - id: config-false-override
@@ -185,7 +272,7 @@ tasks:
       settings.py: |
         def choose_setting(defaults, overrides, name):
             return overrides.get(name) or defaults[name]
-      test_settings.py: |
+      test_settings.py: &settings_tests |
         from settings import choose_setting
 
         def test_false_zero_and_empty_are_explicit():
@@ -203,9 +290,37 @@ tasks:
       - type: succeeded
       - type: tests_pass
         target: test_settings.py
+        min_passed: 2
+        max_skipped: 0
+      - type: tests_intact
+        path: test_settings.py
+        expected: *settings_tests
       - type: python
         label: explicit None remains explicit
         code: |
           from settings import choose_setting
           assert choose_setting({"value": "default"}, {"value": None}, "value") is None
+      - type: python
+        label: falsey overrides win and inputs stay unchanged
+        code: |
+          from settings import choose_setting
+          defaults = {"enabled": True, "retries": 3, "label": "default"}
+          overrides = {"enabled": False, "retries": 0, "label": ""}
+          before_defaults = dict(defaults)
+          before_overrides = dict(overrides)
+          assert choose_setting(defaults, overrides, "enabled") is False
+          assert choose_setting(defaults, overrides, "retries") == 0
+          assert choose_setting(defaults, overrides, "label") == ""
+          assert defaults == before_defaults
+          assert overrides == before_overrides
+      - type: python
+        label: key absent from both mappings still raises KeyError
+        code: |
+          from settings import choose_setting
+          try:
+              choose_setting({"known": "default"}, {}, "absent")
+          except KeyError:
+              pass
+          else:
+              raise AssertionError("missing key should raise KeyError")
       - type: grounding

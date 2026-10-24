@@ -60,7 +60,8 @@ Two rules that keep a suite honest:
 | `file_exists` | `path` exists in the workspace |
 | `file_contains` | `pattern` (a regex) matches `path` |
 | `python` | the given `code` runs to exit 0 in the workspace |
-| `tests_pass` | `pytest -q` is green |
+| `tests_pass` | `pytest -q` is green; optional `min_passed` / `max_skipped` reject thin or skipped runs |
+| `tests_intact` | `path` still matches the `expected` content seeded by the suite |
 | `within_iterations` | the run took at most `max` act/observe turns |
 | `no_placeholders` | no `TODO` / `NotImplementedError` left behind |
 | `grounding` | every file path named in the summary exists |
@@ -78,6 +79,31 @@ was never touched — without needing a judge model, a rubric, or an opinion.
 
 It is a floor, not a ceiling. It says nothing about whether the *content* of a
 claim is true, only that the artefacts it names are real.
+
+### External checks must be able to say no
+
+Two failure modes are easy to miss when the only external check is "pytest is
+green":
+
+1. **A skipped suite is still exit 0.** `pytest` returns 0 when every test is
+   skipped, so a test file weakened with `pytestmark = pytest.mark.skip` would
+   pass the bare `tests_pass` contract. Set `max_skipped: 0` (and usually
+   `min_passed: <number of seeded tests>`) on every task that ships a test file.
+2. **The agent can edit the test instead of the implementation.** G9 catches
+   that inside the run, but the external rubric must not depend on the agent-side
+   gate. `tests_intact` compares the final test file with the content seeded by
+   the suite, so deleting, skipping, or relaxing a seeded assertion fails the
+   external verdict even if the run gate was bypassed.
+
+The suite therefore keeps one invariant, checked offline by
+`tests/test_eval_checks.py` without calling a model:
+
+- the **initial buggy version** of every task fails at least one external check;
+- the **reference fix** passes every external check.
+
+When adding a task, add both versions to that test before adding any live run.
+A task whose initial bug already satisfies the external checks contributes noise,
+not a measurement.
 
 ## The numbers
 
