@@ -41,6 +41,17 @@ def test_external_checks_ignore_run_status_and_grounding() -> None:
     assert _external_resolution([{"type": "unknown"}], [CheckResult("unknown", False)]) is False
 
 
+def test_tests_intact_counts_as_an_external_check() -> None:
+    """新增的外部 grader 必须计入 external_resolved，而不是被内部集合放行。"""
+    specs = [{"type": "tests_intact"}, {"type": "tests_pass"}]
+    checks = [CheckResult("tests_intact(test_x.py)", True), CheckResult("tests_pass", True)]
+    assert _external_resolution(specs, checks) is True
+    checks[0] = CheckResult("tests_intact(test_x.py)", False)
+    assert _external_resolution(specs, checks) is False
+    assert _external_resolution([{"type": "tests_intact"}], checks[:1]) is False
+
+
+
 def test_report_separates_completion_from_external_resolution() -> None:
     report = Report(suite="fake-offline", started_at="2026-10-24T00:00:00Z", model="fake")
     report.outcomes = [

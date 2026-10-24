@@ -117,7 +117,7 @@ reasons — prompt changes, retrieval floor changes — and averaging it into th
 headline hides that.
 
 `external_resolved_rate` uses only graders that inspect the final workspace,
-such as `tests_pass`, `python`, and file checks. It excludes run status,
+such as `tests_pass`, `python`, `tests_intact`, and file checks. It excludes run status,
 completion status, error text, iteration count, and summary grounding. A task
 with no independent workspace grader is unjudged; reports show `n/a` if all
 tasks are unjudged. The 3×2 completion cells use the same independent verdict.
