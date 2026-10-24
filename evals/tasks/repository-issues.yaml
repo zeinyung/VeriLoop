@@ -1,0 +1,211 @@
+suite: repository-issues
+description: >
+  Four self-contained repository bug fixes. Each workspace starts with a failing
+  pytest file, so the completion gate has a trusted check before the agent acts.
+  These are compact issue reproductions, not claims about resolving the source
+  ACA repository. External checks run after the agent stops.
+
+tasks:
+  - id: retry-attempt-boundary
+    prompt: >
+      The HTTP wrapper sometimes calls the transport one extra time and retries
+      errors that cannot recover. Fix fetch_with_retry so attempts is the total
+      number of calls allowed, TimeoutError may be retried, and other errors
+      propagate immediately. Preserve the returned value. Reject attempts less
+      than one without calling the transport.
+    files:
+      transport.py: |
+        def fetch_with_retry(call, attempts=3):
+            for _ in range(attempts + 1):
+                try:
+                    return call()
+                except Exception:
+                    pass
+            raise RuntimeError("request failed")
+      test_transport.py: |
+        import pytest
+        from transport import fetch_with_retry
+
+        def test_succeeds_on_last_allowed_attempt():
+            calls = 0
+            def call():
+                nonlocal calls
+                calls += 1
+                if calls < 3:
+                    raise TimeoutError("temporary")
+                return "ok"
+            assert fetch_with_retry(call, attempts=3) == "ok"
+            assert calls == 3
+
+        def test_no_extra_attempt_after_timeouts():
+            calls = 0
+            def call():
+                nonlocal calls
+                calls += 1
+                raise TimeoutError("temporary")
+            with pytest.raises(TimeoutError):
+                fetch_with_retry(call, attempts=2)
+            assert calls == 2
+
+        def test_non_retryable_error_propagates():
+            calls = 0
+            def call():
+                nonlocal calls
+                calls += 1
+                raise ValueError("bad request")
+            with pytest.raises(ValueError, match="bad request"):
+                fetch_with_retry(call, attempts=3)
+            assert calls == 1
+    checks:
+      - type: succeeded
+      - type: tests_pass
+        target: test_transport.py
+      - type: python
+        label: zero attempt does not call transport
+        code: |
+          from transport import fetch_with_retry
+          calls = []
+          try:
+              fetch_with_retry(lambda: calls.append(1), attempts=0)
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("zero attempts should be invalid")
+          assert not calls
+      - type: grounding
+
+  - id: workspace-sibling-escape
+    prompt: >
+      A workspace path guard accepts a sibling directory whose name begins with
+      the workspace name. Fix resolve_output so it accepts paths inside root and
+      rejects traversal and sibling paths. Return the resolved path on success.
+    files:
+      paths.py: |
+        from pathlib import Path
+
+        def resolve_output(root: Path, requested: str) -> Path:
+            base = root.resolve()
+            candidate = (base / requested).resolve()
+            if not str(candidate).startswith(str(base)):
+                raise ValueError("outside workspace")
+            return candidate
+      test_paths.py: |
+        import pytest
+        from paths import resolve_output
+
+        def test_nested_path_allowed(tmp_path):
+            root = tmp_path / "work"
+            root.mkdir()
+            assert resolve_output(root, "out/report.txt") == root / "out" / "report.txt"
+
+        def test_sibling_with_same_prefix_rejected(tmp_path):
+            root = tmp_path / "work"
+            root.mkdir()
+            with pytest.raises(ValueError, match="outside workspace"):
+                resolve_output(root, "../work-secret/report.txt")
+
+        def test_parent_traversal_rejected(tmp_path):
+            root = tmp_path / "work"
+            root.mkdir()
+            with pytest.raises(ValueError, match="outside workspace"):
+                resolve_output(root, "../private.txt")
+    checks:
+      - type: succeeded
+      - type: tests_pass
+        target: test_paths.py
+      - type: python
+        label: absolute outside path rejected
+        code: |
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from paths import resolve_output
+          with TemporaryDirectory() as directory:
+              base = Path(directory) / "work"
+              base.mkdir()
+              outside = Path(directory) / "work-other" / "secret.txt"
+              try:
+                  resolve_output(base, str(outside))
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError("sibling escaped root")
+      - type: grounding
+
+  - id: duplicate-job-delivery
+    prompt: >
+      The job inbox can receive the same delivery twice after a retry. Fix
+      enqueue so a repeated job_id does not add a second job or replace the
+      first payload. Preserve insertion order and return whether a new job was
+      accepted.
+    files:
+      inbox.py: |
+        class Inbox:
+            def __init__(self):
+                self.jobs = []
+
+            def enqueue(self, job_id, payload):
+                self.jobs.append((job_id, payload))
+                return True
+      test_inbox.py: |
+        from inbox import Inbox
+
+        def test_duplicate_delivery_preserves_original():
+            inbox = Inbox()
+            assert inbox.enqueue("job-1", {"value": 1}) is True
+            assert inbox.enqueue("job-1", {"value": 999}) is False
+            assert inbox.jobs == [("job-1", {"value": 1})]
+
+        def test_distinct_jobs_keep_order():
+            inbox = Inbox()
+            assert inbox.enqueue("job-1", 1) is True
+            assert inbox.enqueue("job-2", 2) is True
+            assert inbox.jobs == [("job-1", 1), ("job-2", 2)]
+    checks:
+      - type: succeeded
+      - type: tests_pass
+        target: test_inbox.py
+      - type: python
+        label: duplicate remains rejected after intervening delivery
+        code: |
+          from inbox import Inbox
+          inbox = Inbox()
+          inbox.enqueue("a", "first")
+          inbox.enqueue("b", "second")
+          assert inbox.enqueue("a", "replacement") is False
+          assert inbox.jobs == [("a", "first"), ("b", "second")]
+      - type: grounding
+
+  - id: config-false-override
+    prompt: >
+      A settings loader treats an explicit false value as if no override were
+      supplied. Fix choose_setting so a present override wins even when it is
+      False, zero, or an empty string; use the default only when the key is
+      absent, including when the override is None. Do not mutate either input mapping.
+    files:
+      settings.py: |
+        def choose_setting(defaults, overrides, name):
+            return overrides.get(name) or defaults[name]
+      test_settings.py: |
+        from settings import choose_setting
+
+        def test_false_zero_and_empty_are_explicit():
+            defaults = {"enabled": True, "retries": 3, "label": "default"}
+            overrides = {"enabled": False, "retries": 0, "label": ""}
+            assert choose_setting(defaults, overrides, "enabled") is False
+            assert choose_setting(defaults, overrides, "retries") == 0
+            assert choose_setting(defaults, overrides, "label") == ""
+            assert defaults == {"enabled": True, "retries": 3, "label": "default"}
+            assert overrides == {"enabled": False, "retries": 0, "label": ""}
+
+        def test_absent_key_uses_default():
+            assert choose_setting({"enabled": True}, {}, "enabled") is True
+    checks:
+      - type: succeeded
+      - type: tests_pass
+        target: test_settings.py
+      - type: python
+        label: explicit None remains explicit
+        code: |
+          from settings import choose_setting
+          assert choose_setting({"value": "default"}, {"value": None}, "value") is None
+      - type: grounding
