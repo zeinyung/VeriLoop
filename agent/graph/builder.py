@@ -12,6 +12,7 @@ from langgraph.graph import END, StateGraph
 from agent.graph.nodes import Deps, Nodes
 from agent.graph.nodes.common import over_budget
 from agent.graph.nodes.tools import approval as approve_tools
+from agent.graph.nodes.tools import preference_approval_targets
 from agent.graph.recovery import (
     RecoveryJudge,
     record_terminal_round,
@@ -85,6 +86,7 @@ def build_graph(
                 updates["summary"] = state["summary"]
         elif isinstance(message, AIMessage) and message.tool_calls:
             updates["approval_deadline_at"] = time.time() + settings.approval_timeout_s
+            updates["preference_approval_targets"] = preference_approval_targets(message, deps)
         return updates
 
     def approval(state: AgentState) -> AgentState:

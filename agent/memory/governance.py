@@ -211,16 +211,24 @@ class MemoryGovernance:
 
     def active_user_preference(self, *, scope: dict[str, Any], subject: str) -> bool:
         """Conservatively detect an explicit preference before tool execution."""
+        return self.active_user_preference_id(scope=scope, subject=subject) is not None
+
+    def active_user_preference_id(self, *, scope: dict[str, Any], subject: str) -> str | None:
+        """Return the sole active user preference for a subject, or fail closed."""
         records = self.backend.list(
             scope={"project": str(scope["project"])}, statuses=["active"], limit=1000,
         )
-        if any(record.kind == "preference"
-               and record.metadata.get("source") == "user"
-               and record.metadata.get("subject") == subject for record in records):
-            return True
         if len(records) == 1000:
             raise StoreError("cannot classify preference override: active memory scan truncated")
-        return False
+        matches = [record.id for record in records
+                   if record.kind == "preference"
+                   and record.metadata.get("source") == "user"
+                   and record.metadata.get("subject") == subject]
+        if len(matches) > 1:
+            raise StoreError(
+                "cannot classify preference override: multiple active user preferences"
+            )
+        return matches[0] if matches else None
 
     def recall(
         self,

@@ -33,6 +33,38 @@ _FILE_WRITES = {"write_file", "edit_file", "append_file"}
 _INTENT_TOOLS = _FILE_WRITES | {
     "submit_result", "remember", "run_command", "run_python", "run_tests",
 }
+_PREFERENCE_CHANGED = "user preference changed since tool call; request fresh approval"
+
+
+def _preference_subject(call: dict[str, Any]) -> str | None:
+    if call["name"] != "remember" or call["args"].get("kind") != "preference":
+        return None
+    return str(call["args"].get("subject") or "").strip() or None
+
+
+def _active_preference_id(subject: str, deps: Deps) -> str | None:
+    governed = run_governance(deps.ctx)
+    return (governed.active_user_preference_id(scope=run_scope(deps.ctx), subject=subject)
+            if governed is not None else None)
+
+
+def preference_approval_targets(message: AIMessage, deps: Deps) -> dict[str, str | None]:
+    """Bind each preference call to the user record visible before the checkpoint."""
+    return {call["id"]: _active_preference_id(subject, deps)
+            for call in message.tool_calls
+            if (subject := _preference_subject(call)) is not None}
+
+
+def _preference_binding_error(call: dict[str, Any], state: AgentState, deps: Deps) -> str | None:
+    subject = _preference_subject(call)
+    if subject is None:
+        return None
+    targets = state.get("preference_approval_targets", {})
+    if call["id"] not in targets:
+        return "preference approval target missing from checkpoint"
+    if _active_preference_id(subject, deps) != targets[call["id"]]:
+        return _PREFERENCE_CHANGED
+    return None
 
 
 def approval(state: AgentState, deps: Deps) -> AgentState:
@@ -48,14 +80,25 @@ def approval(state: AgentState, deps: Deps) -> AgentState:
     refusals: dict[str, str] = {}
     deadline = state.get("approval_deadline_at")
     for call in message.tool_calls:
+        binding_error = _preference_binding_error(call, state, deps)
+        if binding_error is not None:
+            refusals[call["id"]] = binding_error
+            deps.bus.emit(
+                EventType.RISK_DECISION, call_id=call["id"], tool=call["name"],
+                level="deny", reasons=[binding_error],
+            )
+            if state.get("preference_approval_targets", {}).get(call["id"]) is not None:
+                deps.bus.emit(
+                    EventType.APPROVAL_RESOLVED, call_id=call["id"],
+                    tool=call["name"], decision="denied", reason=binding_error,
+                    expires_at=deadline,
+                )
+            continue
         call_policy = policy
-        if call["name"] == "remember" and call["args"].get("kind") == "preference":
-            subject = str(call["args"].get("subject") or "").strip()
-            governed = run_governance(deps.ctx)
-            if subject and governed is not None:
-                call_policy = replace(policy, overrides_user_preference=(
-                    governed.active_user_preference(scope=run_scope(deps.ctx), subject=subject)
-                ))
+        if _preference_subject(call) is not None:
+            call_policy = replace(policy, overrides_user_preference=(
+                state["preference_approval_targets"][call["id"]] is not None
+            ))
         risk = classify(call["name"], call["args"], deps.ctx.workspace.root, call_policy)
         deps.bus.emit(
             EventType.RISK_DECISION, call_id=call["id"], tool=call["name"],
@@ -246,6 +289,8 @@ class ToolExecutionNode:
             )
             if call["id"] in refusals:
                 result = self._refused(call, refusals[call["id"]])
+            elif binding_error := _preference_binding_error(call, state, self.d):
+                result = self._refused(call, binding_error)
             elif reason:
                 result = self._refused(call, reason)
             elif seen[key] > MAX_REPEATED_CALL and call["name"] != "submit_result":

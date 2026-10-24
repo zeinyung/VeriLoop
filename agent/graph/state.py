@@ -58,6 +58,7 @@ class AgentState(TypedDict, total=False):
     last_results: list[ToolResult]
     approval_refusals: dict[str, str]
     approval_deadline_at: float | None
+    preference_approval_targets: dict[str, str | None]
     completion: CompletionDecision | None
     submission_accepted: bool
     last_observation: Observation | None
@@ -127,6 +128,7 @@ def initial_state(run_id: str, task: str) -> AgentState:
         last_results=[],
         approval_refusals={},
         approval_deadline_at=None,
+        preference_approval_targets={},
         completion=None,
         submission_accepted=False,
         last_observation=None,
