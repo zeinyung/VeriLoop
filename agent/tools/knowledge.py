@@ -78,7 +78,13 @@ def recall(ctx: ToolContext, args: RecallArgs) -> str:
         path = ctx.workspace.resolve(args.source_path)
         if not path.is_file():
             raise ToolError("memory source_path must name an existing file")
+        scope["source_path"] = path.relative_to(ctx.workspace.root).as_posix()
         scope["source_digest"] = source_digest(path)
+    watcher = ctx.scratch.get("workspace_watcher")
+    if watcher is not None:
+        change = watcher.scan(full=True)
+        if ctx.on_files_changed is not None:
+            ctx.on_files_changed(change)
     records = governed.recall(args.query, scope=scope, k=args.k)
     if not records:
         return f"no memories matched {args.query!r}"
@@ -115,6 +121,7 @@ def remember(ctx: ToolContext, args: RememberArgs) -> str:
         path = ctx.workspace.resolve(args.source_path)
         if not path.is_file():
             raise ToolError("memory source_path must name an existing file")
+        scope["source_path"] = path.relative_to(ctx.workspace.root).as_posix()
         scope["source_digest"] = source_digest(path)
     record_id = governed.add(
         args.text.strip(), kind=args.kind, scope=scope, source="tool",

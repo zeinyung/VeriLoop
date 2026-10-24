@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agent.errors import StoreError
 from agent.memory.backend import VALID_KINDS, VALID_SOURCES, MemoryBackend, content_hash
 from agent.types import MemoryRecord
 
@@ -55,7 +56,7 @@ _SCOPE_KEYS = {
     "failure": ("project", "branch"),
 }
 _FACT_STABLE_KEYS = ("project",)
-_FACT_VOLATILE_KEYS = ("project", "source_digest")
+_FACT_VOLATILE_KEYS = ("project", "source_path", "source_digest")
 
 
 def _scope_keys(kind: str, metadata: dict[str, Any]) -> tuple[str, ...]:
@@ -226,6 +227,19 @@ class MemoryGovernance:
                 continue
             if str(record.metadata.get("status", "active")) != "active":
                 continue
+            stored_scope = record.metadata.get("scope") or {}
+            if (
+                kind == "fact"
+                and record.metadata.get("stability", "volatile") == "volatile"
+                and scope.get("source_digest") is not None
+                and (
+                    stored_scope.get("source_path") is None
+                    or stored_scope.get("source_path") == scope.get("source_path")
+                )
+                and stored_scope.get("source_digest") != scope.get("source_digest")
+            ):
+                self._invalidate_source_record(record)
+                continue
             expires = record.metadata.get("expires_at")
             if expires and _is_expired(expires, now):
                 # M7：过期记录不返回，但置为 expired 保留审计，不物理删除。
@@ -237,6 +251,46 @@ class MemoryGovernance:
             if len(picked) >= k:
                 break
         return picked
+
+    def invalidate_sources(
+        self, *, scope: dict[str, Any], changed_paths: Sequence[str],
+    ) -> list[str]:
+        """Permanently retire file-bound facts after an observed source change."""
+        paths = set(changed_paths)
+        if not paths:
+            return []
+        project = str(scope["project"])
+        records_by_status: list[list[MemoryRecord]] = []
+        for status in ("active", "pending"):
+            # Mem0 filters a single status server-side; combined statuses can truncate
+            # before filtering and silently miss a candidate.
+            records = self.backend.list(
+                scope={"project": project}, statuses=[status], limit=1001,
+            )
+            if len(records) == 1001:
+                raise StoreError(
+                    f"cannot safely scan more than 1000 {status} memories for source changes"
+                )
+            records_by_status.append(records)
+        invalidated: list[str] = []
+        for records in records_by_status:
+            for record in records:
+                stored = record.metadata.get("scope") or {}
+                if (
+                    record.kind == "fact"
+                    and record.metadata.get("stability", "volatile") == "volatile"
+                    and stored.get("source_path") in paths
+                ):
+                    self._invalidate_source_record(record)
+                    invalidated.append(record.id)
+        return invalidated
+
+    def _invalidate_source_record(self, record: MemoryRecord) -> None:
+        status = "rejected" if record.metadata.get("status") == "pending" else "superseded"
+        if not self.backend.update(record.id, status=status):
+            raise StoreError(f"cannot invalidate changed-source memory {record.id}")
+        if not self.backend.update(record.id, metadata={"invalidated_by": "source_change"}):
+            raise StoreError(f"cannot audit changed-source memory {record.id}")
 
     def activate(
         self, memory_id: str, *, evidence_ids: Sequence[str] | None = None,

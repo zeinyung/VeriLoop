@@ -24,7 +24,8 @@ from agent.graph.nodes import Deps
 from agent.graph.state import AgentState, initial_state
 from agent.graph.verification import CheckSpec, build_required_checks
 from agent.llm.base import LLMClient, build_client
-from agent.memory.governance import memory_project
+from agent.memory.backend import MemoryBackend
+from agent.memory.governance import MemoryGovernance, memory_project
 from agent.memory.store import MemoryStore
 from agent.observability.events import EventBus, EventType
 from agent.observability.metrics import RunMetrics
@@ -36,7 +37,7 @@ from agent.tools.registry import ToolContext, ToolRegistry
 from agent.tools.sandbox import Workspace
 from agent.types import RunResult, RunStatus, Usage, new_id
 from agent.workspace.protected import ProtectedPaths
-from agent.workspace.watcher import WorkspaceWatcher
+from agent.workspace.watcher import WorkspaceChange, WorkspaceWatcher
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +102,21 @@ class Agent:
         if writer:
             writer.attach(bus)
 
+        memory_governance = (
+            MemoryGovernance(self.memory) if isinstance(self.memory, MemoryBackend) else None
+        )
+
+        def on_files_changed(change: WorkspaceChange) -> None:
+            if change.changed_paths and memory_governance is not None:
+                memory_governance.invalidate_sources(
+                    scope={"project": project_id}, changed_paths=change.changed_paths,
+                )
+            if retriever is not None:
+                retriever.on_files_changed(change)
+
+        if retriever is not None:
+            retriever.change_callback = on_files_changed
+
         ctx = ToolContext(
             workspace=ws,
             settings=self.settings,
@@ -110,7 +126,7 @@ class Agent:
             retriever=retriever,
             events=bus,
             scratch={"workspace_watcher": watcher},
-            on_files_changed=retriever.on_files_changed if retriever else None,
+            on_files_changed=on_files_changed,
         )
         deps = Deps(
             settings=self.settings,

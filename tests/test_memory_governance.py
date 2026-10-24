@@ -476,6 +476,70 @@ def test_scope_experiment_uncommitted_file_change_invalidates_volatile_fact(
     assert volatile not in found
 
 
+def test_scope_experiment_reverted_source_stays_invalidated(
+    governed: MemoryGovernance, tmp_path,
+) -> None:
+    source = tmp_path / "module.py"
+    original = "def answer():\n    return 42\n"
+    source.write_text(original, encoding="utf-8")
+    scope = {
+        "project": "a",
+        "source_path": "module.py",
+        "source_digest": source_digest(source),
+    }
+    active = governed.add(
+        "the answer function returns 42",
+        kind="fact", scope=scope, source="tool", status="active",
+    )
+    pending = governed.add(
+        "the answer function is in module.py",
+        kind="fact", scope=scope, source="tool", run_id="run-1",
+    )
+    stable = governed.add(
+        "the repo runs pytest",
+        kind="fact", scope={"project": "a"}, source="tool",
+        status="active", stability="stable",
+    )
+    source.write_text("def answer():\n    return 7\n", encoding="utf-8")
+    assert set(governed.invalidate_sources(
+        scope={"project": "a"}, changed_paths=["module.py"],
+    )) == {pending, active}
+    assert governed.pending_for_run(run_id="run-1", scope={"project": "a"}) == []
+    source.write_text(original, encoding="utf-8")
+    assert source_digest(source) == scope["source_digest"]
+    resumed = MemoryGovernance(governed.backend)
+    assert {record.id for record in resumed.recall("answer", scope=scope)} == {stable}
+    assert stable in {record.id for record in resumed.recall(
+        "pytest", scope={"project": "a"},
+    )}
+    assert [record.id for record in governed.backend.list(
+        scope={"project": "a"}, statuses=["superseded"],
+    )] == [active]
+    assert [record.id for record in governed.backend.list(
+        scope={"project": "a"}, statuses=["rejected"],
+    )] == [pending]
+
+
+def test_legacy_volatile_fact_without_source_path_is_retired_on_digest_mismatch(
+    governed: MemoryGovernance,
+) -> None:
+    original = {"project": "a", "source_digest": "original"}
+    memory_id = governed.add(
+        "the old fact describes source.py", kind="fact", scope=original,
+        source="tool", status="active",
+    )
+    changed = {**original, "source_path": "source.py", "source_digest": "changed"}
+    assert memory_id not in {record.id for record in governed.recall(
+        "old fact", scope=changed,
+    )}
+    assert memory_id not in {record.id for record in governed.recall(
+        "old fact", scope={**original, "source_path": "source.py"},
+    )}
+    assert [record.id for record in governed.backend.list(
+        scope={"project": "a"}, statuses=["superseded"],
+    )] == [memory_id]
+
+
 def test_scope_experiment_volatile_fact_requires_source_digest(
     governed: MemoryGovernance,
 ) -> None:

@@ -8,7 +8,11 @@ from pathlib import Path
 
 from agent.graph.state import initial_state
 from agent.graph.verification import CheckSpec, CompletionGate, collect_submission_candidate
+from agent.memory.embeddings import HashingEmbedder
 from agent.memory.governance import memory_project, run_governance, run_scope
+from agent.memory.store import source_digest
+from agent.rag.retriever import Retriever
+from agent.rag.store import InMemoryChunkStore
 from agent.tools import registry
 from agent.tools.registry import ToolContext
 from agent.types import Plan, Step, StepStatus, ToolCall
@@ -126,6 +130,46 @@ def test_volatile_fact_requires_matching_source_digest(ctx: ToolContext) -> None
         _call("recall", query="answer 42", source_path="source.py"), ctx,
     )
     assert "source.py defines" not in stale.content
+    ctx.workspace.write("source.py", "VALUE = 42\n")
+    reverted = registry.invoke(
+        _call("recall", query="answer 42", source_path="source.py"), ctx,
+    )
+    assert "source.py defines" not in reverted.content
+    assert [record.id for record in governed.backend.list(
+        scope=run_scope(ctx), statuses=["superseded"],
+    )] == [pending[0].id]
+
+
+def test_retrieval_scan_invalidates_memory_before_source_revert(ctx: ToolContext) -> None:
+    ctx.workspace.write("source.py", "VALUE = 42\n")
+    path = ctx.workspace.root / "source.py"
+    scope = {**run_scope(ctx), "source_path": "source.py", "source_digest": source_digest(path)}
+    governed = run_governance(ctx)
+    memory_id = governed.add(
+        "source.py defines the answer as 42", kind="fact", scope=scope,
+        source="tool", status="active",
+    )
+    watcher = WorkspaceWatcher(
+        ctx.workspace.root, record_path=ctx.settings.trace_dir / "retrieval-memory.workspace.jsonl",
+    )
+    retriever = Retriever(InMemoryChunkStore(), HashingEmbedder(32)).for_workspace(
+        ctx.workspace.root, watcher,
+    )
+
+    def on_files_changed(change):
+        governed.invalidate_sources(
+            scope=run_scope(ctx), changed_paths=change.changed_paths,
+        )
+        retriever.on_files_changed(change)
+
+    retriever.change_callback = on_files_changed
+    ctx.workspace.write("source.py", "VALUE = 43\n")
+    assert retriever.search("answer") == []
+    ctx.workspace.write("source.py", "VALUE = 42\n")
+    assert memory_id not in {record.id for record in governed.recall("answer", scope=scope)}
+    assert [record.id for record in governed.backend.list(
+        scope=run_scope(ctx), statuses=["superseded"],
+    )] == [memory_id]
 
 
 def test_project_identity_uses_explicit_id_or_canonical_root(tmp_path: Path) -> None:

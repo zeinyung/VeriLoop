@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,7 @@ class Retriever:
         self.hybrid = hybrid
         self.workspace = workspace.resolve() if workspace is not None else None
         self.watcher = watcher
+        self.change_callback: Callable[[WorkspaceChange], None] | None = None
 
     def for_workspace(self, root: Path, watcher: WorkspaceWatcher) -> Retriever:
         """共享索引和嵌入器，但每次运行独立持有根目录与 Watcher。"""
@@ -97,7 +99,11 @@ class Retriever:
 
     def search(self, query: str, k: int | None = None) -> list[RetrievedChunk]:
         if self.watcher is not None:
-            self.on_files_changed(self.watcher.scan(full=True))
+            change = self.watcher.scan(full=True)
+            if self.change_callback is not None:
+                self.change_callback(change)
+            else:
+                self.on_files_changed(change)
         k = k or self.top_k
         pool = k * 4
 
