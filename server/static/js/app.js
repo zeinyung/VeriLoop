@@ -7,27 +7,71 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
+let apiToken = "";
+
 const api = {
-  async get(path) {
-    const res = await fetch(path);
+  async request(path, options = {}) {
+    if (path !== "/api/health" && !apiToken) throw new Error("Enter the API token to connect");
+    const token = apiToken;
+    const res = await fetch(path, {
+      ...options,
+      headers: {
+        ...options.headers,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+    });
+    if (res.status === 401 && token === apiToken) {
+      apiToken = "";
+      $("#auth-status").textContent = "Token rejected — reconnect";
+      live.socket?.close();
+    }
     if (!res.ok) throw new Error(await describe(res));
     return res.json();
   },
+  get(path) {
+    return this.request(path);
+  },
   async post(path, body) {
-    const res = await fetch(path, {
+    return this.request(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (!res.ok) throw new Error(await describe(res));
-    return res.json();
   },
-  async del(path) {
-    const res = await fetch(path, { method: "DELETE" });
-    if (!res.ok) throw new Error(await describe(res));
-    return res.json();
+  del(path) {
+    return this.request(path, { method: "DELETE" });
   },
 };
+
+function websocketProtocols(token) {
+  const bytes = new TextEncoder().encode(token);
+  const binary = Array.from(bytes, (byte) => String.fromCharCode(byte)).join("");
+  const encoded = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return ["aca.v1", `aca.bearer.${encoded}`];
+}
+
+function initAuth() {
+  const form = $("#auth-form");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const input = $("#auth-token");
+    const token = input.value;
+    if (!token.trim()) return;
+    try {
+      const response = await fetch("/api/runs?limit=1", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) throw new Error("The API token was not accepted");
+      apiToken = token;
+      input.value = "";
+      $("#auth-status").textContent = "Connected";
+      const view = location.hash.replace("#", "") || "runs";
+      loaders[view]?.();
+    } catch (error) {
+      $("#auth-status").textContent = error.message;
+    }
+  });
+}
 
 async function describe(res) {
   try {
@@ -111,7 +155,7 @@ function show(view) {
   $$(".nav-item").forEach((b) => b.classList.toggle("is-active", b.dataset.view === view));
   $$(".view").forEach((s) => s.classList.toggle("is-active", s.dataset.view === view));
   location.hash = view;
-  loaders[view]?.();
+  if (apiToken) loaders[view]?.();
 }
 
 /* -------------------------------------------------------------------- 运行 */
@@ -219,6 +263,7 @@ function resetLive(task) {
 }
 
 function attach(runId, task) {
+  if (!apiToken) return toast("Enter the API token to connect", "error");
   if (live.socket) live.socket.close();
   live.runId = runId;
   resetLive(task);
@@ -226,7 +271,9 @@ function attach(runId, task) {
   $$(".run-item").forEach((b) => b.classList.toggle("is-selected", b.dataset.id === runId));
 
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const socket = new WebSocket(`${proto}://${location.host}/ws/runs/${runId}`);
+  const socket = new WebSocket(
+    `${proto}://${location.host}/ws/runs/${runId}`, websocketProtocols(apiToken),
+  );
   live.socket = socket;
 
   socket.addEventListener("message", (message) => {
@@ -596,6 +643,7 @@ loaders.knowledge = () => loadKnowledge();
 loaders.tools = () => loadTools();
 
 initTheme();
+initAuth();
 initNav();
 initComposer();
 initMemoryForms();

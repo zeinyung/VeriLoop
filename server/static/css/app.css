@@ -166,6 +166,8 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .nav-item.is-active .nav-dot { background: var(--accent); }
 
 .rail-foot { margin-top: auto; display: flex; flex-direction: column; gap: var(--sp-3); }
+.auth-form { display: flex; flex-direction: column; gap: var(--sp-2); }
+.auth-status { color: var(--text-faint); font-size: 11px; }
 .health { display: flex; flex-direction: column; gap: var(--sp-1); font-size: 11px; }
 .health > div { display: flex; justify-content: space-between; gap: var(--sp-2); }
 .health dt { color: var(--text-faint); }

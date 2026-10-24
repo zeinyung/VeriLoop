@@ -8,6 +8,8 @@ API 层被刻意保持轻量：负责启动运行、流式传输事件，并公�
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hmac
 import json
 import logging
@@ -59,6 +61,25 @@ class ApprovalDecision(BaseModel):
     reason: str = ""
 
 
+def _websocket_protocol_token(headers: dict[bytes, bytes]) -> str | None:
+    """Decode the browser's bearer proof without putting the token in the URL."""
+    protocols = [part.strip() for part in headers.get(b"sec-websocket-protocol", b"").decode(
+        "ascii", "replace",
+    ).split(",")]
+    if "aca.v1" not in protocols:
+        return None
+    encoded = [part.removeprefix("aca.bearer.") for part in protocols
+               if part.startswith("aca.bearer.")]
+    if len(encoded) != 1 or not encoded[0]:
+        return None
+    try:
+        padding = "=" * (-len(encoded[0]) % 4)
+        raw = base64.b64decode(encoded[0] + padding, altchars=b"-_", validate=True)
+        return raw.decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return None
+
+
 class ApiAuthMiddleware:
     """Apply the same bearer-token rule before HTTP routing and WS handshakes."""
 
@@ -74,7 +95,12 @@ class ApiAuthMiddleware:
             headers = dict(scope.get("headers", []))
             supplied = headers.get(b"authorization", b"").decode("utf-8", "replace")
             expected = f"Bearer {settings.api_token}"
-            if not settings.api_token or not hmac.compare_digest(supplied, expected):
+            authorized = bool(settings.api_token) and hmac.compare_digest(supplied, expected)
+            if scope["type"] == "websocket" and not supplied:
+                protocol_token = _websocket_protocol_token(headers)
+                authorized = (bool(settings.api_token) and protocol_token is not None
+                              and hmac.compare_digest(protocol_token, settings.api_token))
+            if not authorized:
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                 else:
@@ -312,7 +338,8 @@ def get_approval_for_run(settings: Settings, run_id: str) -> dict[str, Any] | No
 
 @app.websocket("/ws/runs/{run_id}")
 async def stream_run(websocket: WebSocket, run_id: str) -> None:
-    await websocket.accept()
+    subprotocol = "aca.v1" if "aca.v1" in websocket.scope.get("subprotocols", []) else None
+    await websocket.accept(subprotocol=subprotocol)
     record = app.state.runs.get(run_id)
     if record is None:
         await websocket.send_json({"type": "error", "detail": "no such run"})

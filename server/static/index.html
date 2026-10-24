@@ -41,6 +41,15 @@
     </nav>
 
     <div class="rail-foot">
+      <form class="auth-form" id="auth-form">
+        <label class="field" for="auth-token">
+          <span class="field-label">API token</span>
+          <input id="auth-token" type="password" autocomplete="off" required
+            placeholder="Enter token to connect" />
+        </label>
+        <button class="ghost-btn" type="submit">Connect</button>
+        <span class="auth-status" id="auth-status" role="status">Disconnected</span>
+      </form>
       <button class="ghost-btn" id="theme-toggle" type="button" aria-pressed="true">
         Theme
       </button>

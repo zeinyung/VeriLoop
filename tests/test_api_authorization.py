@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 
@@ -51,6 +52,53 @@ def test_read_routes_and_websocket_require_token(client):
     ):
         pass
     assert error.value.code == 1008
+
+
+def test_browser_websocket_subprotocol_authenticates_without_url_token(client):
+    encoded = base64.urlsafe_b64encode(b"test-secret").decode("ascii").rstrip("=")
+    protocols = ["aca.v1", f"aca.bearer.{encoded}"]
+    with client.websocket_connect("/ws/runs/run_missing", subprotocols=protocols) as ws:
+        assert ws.accepted_subprotocol == "aca.v1"
+        assert ws.receive_json() == {"type": "error", "detail": "no such run"}
+
+    with client.websocket_connect("/ws/runs/run_missing", headers=_auth()) as ws:
+        assert ws.receive_json() == {"type": "error", "detail": "no such run"}
+
+    with pytest.raises(WebSocketDisconnect) as error, client.websocket_connect(
+        "/ws/runs/run_missing", headers={"Authorization": "Bearer wrong"},
+        subprotocols=protocols,
+    ):
+        pass
+    assert error.value.code == 1008
+
+
+def test_browser_dashboard_shows_token_entry_without_exposing_token(client):
+    response = client.get("/")
+    assert response.status_code == 200
+    assert 'id="auth-token" type="password"' in response.text
+    assert "test-secret" not in response.text
+
+
+@pytest.mark.parametrize("protocols", [
+    ["aca.v1", "aca.bearer.invalid!"],
+    ["aca.v1", "aca.bearer.d3Jvbmc"],
+    ["aca.v1"],
+    ["aca.bearer.dGVzdC1zZWNyZXQ"],
+])
+def test_browser_websocket_rejects_invalid_protocol_proof(client, protocols):
+    with pytest.raises(WebSocketDisconnect) as error, client.websocket_connect(
+        "/ws/runs/run_missing", subprotocols=protocols,
+    ):
+        pass
+    assert error.value.code == 1008
+
+
+def test_browser_websocket_does_not_accept_token_in_url(client):
+    with pytest.raises(WebSocketDisconnect) as query_error, client.websocket_connect(
+        "/ws/runs/run_missing?token=test-secret",
+    ):
+        pass
+    assert query_error.value.code == 1008
 
 
 def test_workspace_and_index_paths_are_confined(client, tmp_path, monkeypatch):
