@@ -243,11 +243,26 @@ def memory_list(limit: int = typer.Option(20, "-n")) -> None:
 def memory_add(
     text: str = typer.Argument(...),
     kind: str = typer.Option("fact", "--kind"),
+    project: str = typer.Option(None, "--project", help="Stable memory project ID"),
 ) -> None:
     """手动添加一条初始记忆。"""
+    from agent.memory.governance import MemoryGovernance, memory_project
     from agent.memory.store import build_memory_store
 
-    console.print(build_memory_store().write(text, kind=kind))
+    settings = get_settings()
+    store = build_memory_store(settings)
+    if kind == "preference":
+        scope = {"project": memory_project(
+            settings.workspace_root,
+            explicit=project if project is not None else settings.memory_project,
+        )}
+        console.print(MemoryGovernance(store).add(
+            text, kind="preference", scope=scope, source="user",
+        ))
+    else:
+        if project is not None:
+            raise typer.BadParameter("--project currently applies to preferences only")
+        console.print(store.write(text, kind=kind))
 
 
 @memory_app.command("stats")

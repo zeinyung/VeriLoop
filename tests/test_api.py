@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from agent.memory.governance import MemoryGovernance, memory_project
 from server.app import app
 
 
@@ -110,6 +111,33 @@ def test_memory_can_be_written_read_and_forgotten(client):
 
     assert client.delete(f"/api/memory/{memory_id}").status_code == 200
     assert client.delete(f"/api/memory/{memory_id}").status_code == 404
+
+
+def test_authenticated_user_preference_is_active_and_project_scoped(client):
+    created = client.post(
+        "/api/memory", json={
+            "text": "Always use concise test output", "kind": "preference", "project": "aca",
+        },
+    )
+    assert created.status_code == 201
+    memory_id = created.json()["id"]
+    governed = MemoryGovernance(app.state.memory)
+    assert [record.id for record in governed.recall(
+        "concise test output", scope={"project": "aca"},
+    )] == [memory_id]
+    assert governed.recall("concise test output", scope={"project": "other"}) == []
+    record = app.state.memory.list(scope={"project": "aca"}, statuses=["active"])[0]
+    assert record.metadata["source"] == "user"
+    assert record.metadata["status"] == "active"
+
+    default = client.post(
+        "/api/memory", json={"text": "Prefer short explanations", "kind": "preference"},
+    )
+    assert default.status_code == 201
+    project = memory_project(app.state.settings.workspace_root)
+    assert default.json()["id"] in {record.id for record in governed.recall(
+        "short explanations", scope={"project": project},
+    )}
 
 
 def test_indexing_a_directory_makes_it_searchable(client, tmp_path):

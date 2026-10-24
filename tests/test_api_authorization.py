@@ -31,6 +31,14 @@ def _auth() -> dict[str, str]:
     return {"Authorization": "Bearer test-secret"}
 
 
+def test_explicit_preference_write_requires_bearer_token(client):
+    payload = {"text": "Always show concise test output", "kind": "preference"}
+    denied = client.post("/api/memory", json=payload)
+    assert denied.status_code == 401
+    allowed = client.post("/api/memory", json=payload, headers=_auth())
+    assert allowed.status_code == 201
+
+
 def test_read_routes_and_websocket_require_token(client):
     for path in ("/api/runs/run_missing", "/api/memory", "/api/knowledge",
                  "/api/metrics", "/api/approvals"):
