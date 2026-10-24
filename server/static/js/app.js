@@ -333,6 +333,42 @@ const RENDERERS = {
     detail: d.concerns?.length ? `concerns:\n- ${d.concerns.join("\n- ")}` : "",
   }),
   "memory.write": (d) => ({ kind: "info", body: `Remembered: ${esc(clip(d.text, 160))}` }),
+  "verification.recorded": (d) => ({
+    kind: d.status === "passed" ? "ok" : "warn",
+    body: `Check <code>${esc(d.check_id)}</code>: ${esc(d.status)} (exit ${esc(d.exit_code ?? "unknown")})`,
+    detail: `evidence: ${d.evidence_id ?? "unknown"}\nsandbox: ${d.sandbox ?? "unknown"}\nfailure: ${d.failure_signature ?? "none"}\nfiles digest: ${d.files_digest ?? "unknown"}`,
+  }),
+  "completion.decided": (d) => ({
+    kind: d.allowed ? "ok" : "warn",
+    body: `Completion ${d.allowed ? "accepted" : "rejected"}: ${esc(d.status)}${d.rules?.length ? ` (${esc(d.rules.join(", "))})` : ""}`,
+    detail: `reasons: ${(d.reasons ?? []).join("; ") || "none"}\nmissing checks: ${(d.missing_checks ?? []).join(", ") || "none"}\ninvalid checks: ${(d.invalid_checks ?? []).join(", ") || "none"}\nstale evidence: ${(d.stale_evidence ?? []).join(", ") || "none"}`,
+  }),
+  "risk.decision": (d) => ({
+    kind: d.level === "deny" ? "error" : d.level === "approve" ? "warn" : "info",
+    body: `Risk for <code>${esc(d.tool)}</code>: ${esc(d.level)}`,
+    detail: `call: ${d.call_id ?? "unknown"}\nreasons: ${(d.reasons ?? []).join("; ") || "none"}`,
+  }),
+  "approval.requested": (d) => ({
+    kind: "warn", body: `Approval requested for <code>${esc(d.tool)}</code>`,
+    detail: `call: ${d.call_id ?? "unknown"}\nreasons: ${(d.reasons ?? []).join("; ") || "none"}`,
+  }),
+  "approval.resolved": (d) => ({
+    kind: d.decision === "approved" ? "ok" : "warn",
+    body: `Approval ${esc(d.decision)} for <code>${esc(d.tool)}</code>`,
+    detail: `call: ${d.call_id ?? "unknown"}\nreason: ${d.reason ?? "none"}`,
+  }),
+  "sandbox.exec": (d) => ({
+    kind: d.exit_code === 0 && !d.timed_out && !d.oom ? "info" : "warn",
+    body: `Sandbox <code>${esc(d.backend)}</code>: exit ${esc(d.exit_code ?? "unknown")}, ${esc(d.duration_ms ?? "unknown")}ms`,
+    detail: `timed out: ${Boolean(d.timed_out)}\noom: ${Boolean(d.oom)}\nblocked: ${d.blocked_reason ?? "none"}`,
+  }),
+  "context.budget": (d) => ({
+    kind: "info", body: `Context budget for <code>${esc(d.phase)}</code>`,
+    detail: JSON.stringify(d, null, 2),
+  }),
+  "memory.candidate": (d) => ({ kind: "info", body: `Memory candidate <code>${esc(d.memory_id)}</code> pending verification.` }),
+  "memory.activated": (d) => ({ kind: "ok", body: `Memory <code>${esc(d.memory_id)}</code> activated.` }),
+  "memory.rejected": (d) => ({ kind: "warn", body: `Memory <code>${esc(d.memory_id)}</code> rejected.`, detail: (d.reasons ?? []).join("; ") }),
   "run.warning": (d) => ({ kind: "warn", body: esc(d.message) }),
   "run.finished": (d) => ({ kind: d.status === "succeeded" ? "ok" : "error", body: `Run ${esc(d.status)}.` }),
 };
