@@ -102,7 +102,7 @@ class MemoryGovernance:
 
     @property
     def backend_name(self) -> str:
-        return getattr(self.backend, "backend", "unknown")
+        return self.backend.backend
 
     def add(
         self,

@@ -9,7 +9,7 @@ from langchain_core.messages import BaseMessage, HumanMessage
 from langchain_core.tools import BaseTool
 
 from agent.config import Settings
-from agent.context.budget import DEFAULT_CONTEXT_WINDOW, ContextBudget
+from agent.context.budget import ContextBudget
 from agent.graph.state import AgentState
 from agent.llm.base import LLMClient, LLMResponse
 from agent.memory.backend import MemoryBackend
@@ -69,7 +69,7 @@ class ModelNode:
         model: str | None = None,
     ) -> LLMResponse:
         budget = ContextBudget(
-            window=getattr(self.d.settings, "context_window", DEFAULT_CONTEXT_WINDOW),
+            window=self.d.settings.context_window,
             output_reserve=self.d.settings.max_tokens,
         )
         fitted, plan = budget.fit(messages, system=system, tools=tools)

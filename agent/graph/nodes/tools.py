@@ -185,6 +185,12 @@ class ToolExecutionNode:
         return {"run_id": self.d.ctx.run_id, "call_id": call["id"],
                 "tool": call["name"], "key": key}
 
+    @staticmethod
+    def _file_state(target: Path) -> tuple[str | None, int | None]:
+        if not target.exists():
+            return None, None
+        return hashlib.sha256(target.read_bytes()).hexdigest(), target.stat().st_size
+
     def _recover_intent(
         self, call: dict[str, Any], state: AgentState,
     ) -> tuple[ToolResult | None, bool]:
@@ -198,9 +204,7 @@ class ToolExecutionNode:
             if tool in _FILE_WRITES and pre is not None:
                 effect = pre["effect"]
                 target = self.d.ctx.workspace.resolve(effect["path"])
-                current = (
-                    hashlib.sha256(target.read_bytes()).hexdigest(), target.stat().st_size
-                ) if target.exists() else (None, None)
+                current = self._file_state(target)
                 after = (effect["expected_after_digest"], effect["expected_after_length"])
                 if current != after:
                     confirmation = interrupt({
@@ -219,9 +223,7 @@ class ToolExecutionNode:
             if tool in _FILE_WRITES:
                 effect = pre["effect"]
                 target = self.d.ctx.workspace.resolve(effect["path"])
-                current = (
-                    hashlib.sha256(target.read_bytes()).hexdigest(), target.stat().st_size
-                ) if target.exists() else (None, None)
+                current = self._file_state(target)
                 after = (effect["expected_after_digest"], effect["expected_after_length"])
                 before = (effect["before_digest"], effect["before_length"])
                 if current == after:
