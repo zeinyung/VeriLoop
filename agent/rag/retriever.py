@@ -17,7 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agent.errors import ToolError
+from agent.errors import StaleIndexError, ToolError
 from agent.memory.embeddings import Embedder
 from agent.rag.store import ChunkStore
 from agent.types import RetrievedChunk
@@ -159,7 +159,7 @@ class Retriever:
                 "请重新索引或直接 read_file。"
             )
             if not fresh:
-                raise ToolError(message)
+                raise StaleIndexError(message)
             log.warning(message)
         ranked = sorted(fresh, key=lambda c: c.score, reverse=True)
         kept = self._diversify([c for c in ranked if c.score >= self.min_score], k)

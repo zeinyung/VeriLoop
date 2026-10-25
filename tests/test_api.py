@@ -166,6 +166,25 @@ def test_indexing_a_directory_makes_it_searchable(client, tmp_path):
     assert hits[0]["source"] == "client.py"
 
 
+def test_all_stale_knowledge_returns_conflict_and_recovers_after_reindex(client, tmp_path):
+    source = tmp_path / "stale-src"
+    source.mkdir()
+    target = source / "client.py"
+    target.write_text("def obsolete_symbol(): return 1\n", encoding="utf-8")
+    assert client.post("/api/knowledge/index", json={"path": str(source)}).status_code == 200
+
+    target.write_text("def current_symbol(): return 2\n", encoding="utf-8")
+    stale = client.get("/api/knowledge", params={"q": "obsolete_symbol"})
+    assert stale.status_code == 409
+    assert "重新索引" in stale.json()["detail"]
+    assert "return 1" not in stale.text
+
+    assert client.post("/api/knowledge/index", json={"path": str(source)}).status_code == 200
+    fresh = client.get("/api/knowledge", params={"q": "current_symbol"})
+    assert fresh.status_code == 200
+    assert any("current_symbol" in chunk["text"] for chunk in fresh.json()["chunks"])
+
+
 def test_indexing_a_missing_path_is_rejected(client):
     response = client.post("/api/knowledge/index", json={"path": "/definitely/not/here"})
     assert response.status_code == 400

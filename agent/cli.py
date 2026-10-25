@@ -20,6 +20,7 @@ from rich.table import Table
 
 from agent import __version__
 from agent.config import get_settings
+from agent.errors import StaleIndexError
 from agent.observability.events import Event, EventBus, EventType
 from agent.observability.tracing import read_trace
 from agent.types import RunStatus
@@ -214,7 +215,11 @@ def search(
     _setup_logging(False)
     from agent.rag.retriever import build_retriever
 
-    chunks = build_retriever().search(query, k=k)
+    try:
+        chunks = build_retriever().search(query, k=k)
+    except StaleIndexError as exc:
+        console.print(f"[yellow]{exc}[/]")
+        raise typer.Exit(1) from exc
     if not chunks:
         console.print("[yellow]nothing passed the relevance floor[/]")
         raise typer.Exit(1)

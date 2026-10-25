@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 
 from agent import __version__
 from agent.config import Settings, get_settings
+from agent.errors import StaleIndexError
 from agent.loop import Agent
 from agent.observability.metrics import registry as metrics_registry
 from agent.observability.tracing import read_trace
@@ -432,7 +433,10 @@ async def forget_memory(memory_id: str) -> dict[str, Any]:
 async def knowledge(q: str | None = None, k: int = 6) -> dict[str, Any]:
     retriever = app.state.retriever
     if q:
-        chunks = retriever.search(q, k=k)
+        try:
+            chunks = retriever.search(q, k=k)
+        except StaleIndexError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"query": q, "chunks": [c.model_dump(mode="json") for c in chunks]}
     return {
         "stats": retriever.store.stats(),

@@ -17,6 +17,10 @@ class ToolError(AcaError):
     """工具以模型可见且可恢复的方式执行失败。"""
 
 
+class StaleIndexError(ToolError):
+    """All matching index entries are stale; callers must not use their content."""
+
+
 class SandboxViolation(ToolError):
     """工具尝试访问工作区之外的内容。"""
 

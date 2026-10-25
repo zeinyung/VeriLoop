@@ -13,20 +13,20 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from agent.config import Settings
-from agent.errors import ToolError
+from agent.errors import StaleIndexError, ToolError
 from agent.graph.nodes import Deps, Nodes
 from agent.graph.state import initial_state
 from agent.llm.scripted import ScriptedClient
 from agent.memory import db
 from agent.memory.embeddings import HashingEmbedder
-from agent.observability.events import EventBus
+from agent.observability.events import EventBus, EventType
 from agent.rag.indexer import Indexer
 from agent.rag.retriever import Retriever
 from agent.rag.store import InMemoryChunkStore, PgChunkStore
 from agent.tools import registry
 from agent.tools.registry import ToolContext
 from agent.tools.sandbox import Workspace
-from agent.types import ToolCall
+from agent.types import RunStatus, ToolCall
 from agent.workspace.watcher import WorkspaceWatcher
 
 ADMIN_URL = os.environ.get("ACA_FRESHNESS_ADMIN_URL", "")
@@ -90,6 +90,26 @@ def test_unbound_retriever_reads_current_source_without_watcher(setup_index) -> 
     with pytest.raises(ToolError, match="重新索引"):
         retriever.search("obsolete_symbol")
     assert store.documents()[0]["stale_at"] is not None
+
+
+def test_all_stale_grounding_continues_without_old_content(setup_index, settings) -> None:
+    root, _, _, retriever, _ = setup_index
+    (root / "app.py").write_text("def current_symbol(): return 2\n", encoding="utf-8")
+    with pytest.raises(StaleIndexError, match="重新索引"):
+        retriever.search("obsolete_symbol")
+
+    bus = EventBus("run-stale")
+    ctx = ToolContext(workspace=Workspace(root), settings=settings,
+                      retriever=retriever, run_id="run-stale")
+    deps = Deps(settings=settings, llm=ScriptedClient.demo(), registry=registry,
+                ctx=ctx, bus=bus, retriever=retriever, tool_names=registry.names())
+    outcome = Nodes(deps).ground(initial_state("run-stale", "obsolete_symbol"))
+
+    assert outcome["status"] is RunStatus.PLANNING
+    assert outcome["citations"] == []
+    assert "read_file" in outcome["context"]
+    assert "return 1" not in outcome["context"]
+    assert any(event.type is EventType.WARNING for event in bus.history())
 
 
 def test_real_python_same_size_restored_mtime_full_retrieval_guarantee(setup_index) -> None:
