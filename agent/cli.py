@@ -234,12 +234,25 @@ def search(
 
 
 @memory_app.command("list")
-def memory_list(limit: int = typer.Option(20, "-n")) -> None:
-    """显示 Agent 选择保存的记忆。"""
+def memory_list(
+    limit: int = typer.Option(20, "-n"),
+    project: str = typer.Option(None, "--project", help="Stable memory project ID"),
+    status: str = typer.Option("active", "--status", help="Memory lifecycle status"),
+) -> None:
+    """显示当前项目的 active 记忆；其他状态需显式指定。"""
+    from agent.memory.manual import browse_user_memory
     from agent.memory.store import build_memory_store
 
+    settings = get_settings()
+    try:
+        records = browse_user_memory(
+            build_memory_store(settings), settings,
+            project=project, status=status, limit=limit,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     table = Table("kind", "text", "written", box=None)
-    for record in build_memory_store().recent(limit):
+    for record in records:
         table.add_row(record.kind, record.text[:100], f"{record.created_at:.0f}")
     console.print(table)
 
@@ -250,29 +263,25 @@ def memory_add(
     kind: str = typer.Option("fact", "--kind"),
     project: str = typer.Option(None, "--project", help="Stable memory project ID"),
     subject: str = typer.Option(None, "--subject", help="Required topic key for preferences"),
+    stability: str = typer.Option(None, "--stability", help="'stable' for file-independent facts"),
+    source_path: str = typer.Option(
+        None, "--source-path", help="File inside workspace root for volatile facts",
+    ),
 ) -> None:
     """手动添加一条初始记忆。"""
-    from agent.memory.governance import MemoryGovernance, memory_project
+    from agent.memory.manual import add_user_memory
     from agent.memory.store import build_memory_store
 
     settings = get_settings()
     store = build_memory_store(settings)
-    if kind == "preference":
-        if not (subject or "").strip():
-            raise typer.BadParameter("preferences require --subject")
-        scope = {"project": memory_project(
-            settings.workspace_root,
-            explicit=project if project is not None else settings.memory_project,
-        )}
-        console.print(MemoryGovernance(store).add(
-            text, kind="preference", scope=scope, source="user", subject=subject.strip(),
-        ))
-    else:
-        if subject is not None:
-            raise typer.BadParameter("--subject currently applies to preferences only")
-        if project is not None:
-            raise typer.BadParameter("--project currently applies to preferences only")
-        console.print(store.write(text, kind=kind))
+    try:
+        memory_id = add_user_memory(
+            store, settings, text, kind=kind, project=project,
+            subject=subject, stability=stability, source_path=source_path,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    console.print(memory_id)
 
 
 @memory_app.command("stats")

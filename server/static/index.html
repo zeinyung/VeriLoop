@@ -137,6 +137,17 @@
           <span class="field-label">Search memory</span>
           <input type="search" id="memory-q" placeholder="build command, flaky test, layout…" />
         </label>
+        <label class="field field-tiny">
+          <span class="field-label">Status</span>
+          <select id="memory-status">
+            <option value="active">active</option>
+            <option value="pending">pending</option>
+            <option value="rejected">rejected</option>
+            <option value="superseded">superseded</option>
+            <option value="expired">expired</option>
+            <option value="archived">archived</option>
+          </select>
+        </label>
         <button class="ghost-btn" type="submit">Search</button>
       </form>
 
@@ -154,6 +165,22 @@
             <option value="preference">preference</option>
             <option value="failure">failure</option>
           </select>
+        </label>
+        <label class="field field-narrow" id="memory-subject-field" hidden>
+          <span class="field-label">Preference subject</span>
+          <input type="text" id="memory-subject" placeholder="e.g. test-output" />
+        </label>
+        <label class="field field-narrow" id="memory-stability-field">
+          <span class="field-label">Fact basis</span>
+          <select id="memory-stability">
+            <option value="">Select basis</option>
+            <option value="stable">Stable across file changes</option>
+            <option value="volatile">Bind to a source file</option>
+          </select>
+        </label>
+        <label class="field" id="memory-source-field" hidden>
+          <span class="field-label">Source file under workspace root</span>
+          <input type="text" id="memory-source-path" placeholder="relative/path.py" />
         </label>
         <button class="primary-btn" type="submit">Save</button>
       </form>

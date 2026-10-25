@@ -200,31 +200,6 @@ class Mem0Backend:
             return False
         return True
 
-    # -- 兼容现有 MemoryStore 调用方（CLI/API/工具） ----------------------
-    # 治理接口是 add/list/search/update/forget；P3-6 把调用方切到治理接口后，
-    # 这两个薄封装可以删除。它们不引入新的检索语义，只是转发。
-
-    def write(
-        self,
-        text: str,
-        kind: str = "lesson",
-        metadata: dict[str, Any] | None = None,
-    ) -> str:
-        payload = dict(metadata or {})
-        scope = payload.get("scope") or {
-            "project": str(payload.get("project", "default"))
-        }
-        return self.add(
-            text,
-            kind=kind,
-            scope=scope,
-            source=str(payload.get("source", "tool")),
-            metadata=payload,
-        )
-
-    def recent(self, limit: int = 20) -> list[MemoryRecord]:
-        return self.list(limit=limit)
-
     def stats(self) -> dict[str, Any]:
         result = self._memory.get_all(
             filters={"agent_id": self.agent_id}, top_k=1000

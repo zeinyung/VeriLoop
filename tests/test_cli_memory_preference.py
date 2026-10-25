@@ -53,3 +53,57 @@ def test_cli_preference_requires_subject_with_fake_store(tmp_path, monkeypatch):
     ])
     assert result.exit_code != 0
     assert store.stats()["count"] == 0
+
+
+def test_cli_manual_fact_requires_basis_with_fake_store(tmp_path, monkeypatch):
+    # fake: persistence only; the real CLI and governance validate the input.
+    store = InMemoryStore(HashingEmbedder(32))
+    monkeypatch.setattr("agent.memory.store.build_memory_store", lambda settings: store)
+    monkeypatch.setenv("ACA_WORKSPACE_ROOT", str(tmp_path / "workspaces"))
+    get_settings.cache_clear()
+    runner = CliRunner()
+    try:
+        missing = runner.invoke(app, ["memory", "add", "The repository uses pytest"])
+        assert missing.exit_code != 0
+        assert store.stats()["count"] == 0
+
+        created = runner.invoke(app, [
+            "memory", "add", "The repository uses pytest", "--kind", "fact",
+            "--project", "aca", "--stability", "stable",
+        ])
+        assert created.exit_code == 0, created.output
+        record = store.list(scope={"project": "aca"}, statuses=["active"])[0]
+        assert record.metadata["source"] == "user"
+        assert record.metadata["stability"] == "stable"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_cli_list_scopes_project_and_status_with_fake_store(tmp_path, monkeypatch):
+    # fake: persistence only; Typer filtering goes through the shared browse policy.
+    store = InMemoryStore(HashingEmbedder(32))
+    monkeypatch.setattr("agent.memory.store.build_memory_store", lambda settings: store)
+    monkeypatch.setenv("ACA_WORKSPACE_ROOT", str(tmp_path / "workspaces"))
+    get_settings.cache_clear()
+    try:
+        project = memory_project(get_settings().workspace_root)
+        store.add("current guidance", scope={"project": project}, source="user")
+        store.add("pending guidance", scope={"project": project}, status="pending")
+        store.add("legacy guidance", scope={"project": "default"}, source="tool")
+        runner = CliRunner()
+
+        current = runner.invoke(app, ["memory", "list"])
+        assert current.exit_code == 0, current.output
+        assert "current guidance" in current.output
+        assert "pending guidance" not in current.output
+        assert "legacy guidance" not in current.output
+
+        pending = runner.invoke(app, ["memory", "list", "--status", "pending"])
+        assert pending.exit_code == 0, pending.output
+        assert "pending guidance" in pending.output
+
+        legacy = runner.invoke(app, ["memory", "list", "--project", "default"])
+        assert legacy.exit_code == 0, legacy.output
+        assert "legacy guidance" in legacy.output
+    finally:
+        get_settings.cache_clear()

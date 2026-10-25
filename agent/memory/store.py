@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from agent.memory import db
-from agent.memory.backend import content_hash
+from agent.memory.backend import MemoryBackend, content_hash
 from agent.memory.embeddings import Embedder, cosine
 from agent.types import MemoryRecord
 
@@ -282,7 +282,7 @@ class PgVectorStore:
 
 
 def build_memory_store(settings: Any | None = None,
-                       embedder: Embedder | None = None) -> MemoryStore:
+                       embedder: Embedder | None = None) -> MemoryBackend:
     """默认 Mem0；显式 pg 时用 pgvector 并允许内存回退，不静默切换后端。"""
     from agent.config import get_settings
     from agent.memory.embeddings import build_embedder

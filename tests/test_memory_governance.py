@@ -16,6 +16,7 @@ from agent.memory import db
 from agent.memory.backend import MemoryBackend
 from agent.memory.embeddings import HashingEmbedder, build_embedder
 from agent.memory.governance import MemoryGovernance
+from agent.memory.manual import add_user_memory, browse_user_memory
 from agent.memory.mem0_backend import Mem0Backend
 from agent.memory.pg_backend import PgMemoryBackend
 from agent.memory.store import build_memory_store, source_digest
@@ -263,6 +264,36 @@ def test_governance_m1_rejects_missing_scope_or_source(
         governed.add("no scope", scope={}, source="user")
     with pytest.raises(ValueError, match="M1"):
         governed.add("bad source", scope={"project": "a"}, source="bogus")
+
+
+def test_manual_entry_and_browse_use_governed_backend_without_legacy_bridge(
+    governed: MemoryGovernance, tmp_path,
+) -> None:
+    settings = Settings(workspace_root=tmp_path)
+    backend = governed.backend
+    assert not hasattr(backend, "write")
+    assert not hasattr(backend, "recent")
+    active = add_user_memory(
+        backend, settings, "The repository uses pytest",
+        kind="fact", project="aca", stability="stable",
+    )
+    written = backend.list(scope={"project": "aca"}, statuses=["active"])[0]
+    assert written.metadata["source"] == "user"
+    assert written.metadata["stability"] == "stable"
+    pending = backend.add(
+        "Pending task memory", scope={"project": "aca"}, status="pending",
+    )
+    legacy = backend.add(
+        "Historical default memory", scope={"project": "default"}, status="active",
+    )
+    assert browse_user_memory(backend, settings) == []
+    assert [r.id for r in browse_user_memory(backend, settings, project="aca")] == [active]
+    assert [r.id for r in browse_user_memory(
+        backend, settings, project="aca", status="pending",
+    )] == [pending]
+    assert [r.id for r in browse_user_memory(
+        backend, settings, project="default",
+    )] == [legacy]
 
 
 def test_governance_m2_dedupes_same_content(governed: MemoryGovernance) -> None:

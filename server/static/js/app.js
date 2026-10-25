@@ -488,10 +488,13 @@ async function loadMemory(query) {
   const list = $("#memory-list");
   list.innerHTML = `<li>${'<div class="skeleton"></div>'.repeat(4)}</li>`;
   try {
-    const url = query ? `/api/memory?q=${encodeURIComponent(query)}` : "/api/memory";
+    const status = $("#memory-status").value;
+    const url = `/api/memory?status=${encodeURIComponent(status)}${
+      query ? `&q=${encodeURIComponent(query)}` : ""
+    }`;
     const { memories, stats } = await api.get(url);
     $("#memory-stats").innerHTML = [
-      ["stored", stats.count],
+      ["stored (all projects)", stats.count],
       ["backend", stats.backend],
     ]
       .map(([label, value]) => `<div class="stat"><b>${esc(value)}</b><span>${esc(label)}</span></div>`)
@@ -530,6 +533,23 @@ async function loadMemory(query) {
 }
 
 function initMemoryForms() {
+  const kind = $("#memory-kind");
+  const stability = $("#memory-stability");
+  const subject = $("#memory-subject");
+  const sourcePath = $("#memory-source-path");
+  const updateFields = () => {
+    const isFact = kind.value === "fact";
+    const isPreference = kind.value === "preference";
+    $("#memory-subject-field").hidden = !isPreference;
+    $("#memory-stability-field").hidden = !isFact;
+    $("#memory-source-field").hidden = !isFact || stability.value !== "volatile";
+    subject.required = isPreference;
+    stability.required = isFact;
+    sourcePath.required = isFact && stability.value === "volatile";
+  };
+  kind.addEventListener("change", updateFields);
+  stability.addEventListener("change", updateFields);
+  updateFields();
   $("#memory-search").addEventListener("submit", (e) => {
     e.preventDefault();
     loadMemory($("#memory-q").value.trim());
@@ -539,8 +559,15 @@ function initMemoryForms() {
     const text = $("#memory-text").value.trim();
     if (text.length < 8) return toast("Write a bit more - short memories are not useful later", "error");
     try {
-      await api.post("/api/memory", { text, kind: $("#memory-kind").value });
+      const body = { text, kind: kind.value };
+      if (kind.value === "preference") body.subject = subject.value.trim();
+      if (kind.value === "fact") {
+        body.stability = stability.value;
+        if (stability.value === "volatile") body.source_path = sourcePath.value.trim();
+      }
+      await api.post("/api/memory", body);
       $("#memory-text").value = "";
+      $("#memory-status").value = "active";
       toast("Saved", "ok");
       loadMemory();
     } catch (err) {

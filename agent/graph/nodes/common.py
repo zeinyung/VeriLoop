@@ -12,7 +12,7 @@ from agent.config import Settings
 from agent.context.budget import DEFAULT_CONTEXT_WINDOW, ContextBudget
 from agent.graph.state import AgentState
 from agent.llm.base import LLMClient, LLMResponse
-from agent.memory.store import MemoryStore
+from agent.memory.backend import MemoryBackend
 from agent.observability.events import EventBus, EventType
 from agent.rag.retriever import Retriever
 from agent.tools.registry import ToolContext, ToolRegistry
@@ -28,7 +28,7 @@ class Deps:
     registry: ToolRegistry
     ctx: ToolContext
     bus: EventBus
-    memory: MemoryStore | None = None
+    memory: MemoryBackend | None = None
     retriever: Retriever | None = None
     tool_names: list[str] = field(default_factory=list)
     tools: list[BaseTool] = field(default_factory=list)

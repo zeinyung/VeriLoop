@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent.memory.governance import MemoryGovernance, memory_project
+from agent.memory.store import source_digest
 from server.app import app
 
 
@@ -101,7 +102,10 @@ def test_a_missing_run_is_a_404(client):
 
 def test_memory_can_be_written_read_and_forgotten(client):
     created = client.post(
-        "/api/memory", json={"text": "the release script must run from the repo root"}
+        "/api/memory", json={
+            "text": "the release script must run from the repo root",
+            "stability": "stable",
+        },
     )
     assert created.status_code == 201
     memory_id = created.json()["id"]
@@ -148,6 +152,75 @@ def test_authenticated_preference_requires_subject(client):
         "text": "Always use concise test output", "kind": "preference", "project": "aca",
     })
     assert response.status_code == 400
+
+
+def test_manual_fact_needs_basis_and_is_project_scoped(client):
+    text = "The project runs its checks with pytest"
+    missing = client.post("/api/memory", json={"text": text})
+    assert missing.status_code == 400
+
+    created = client.post("/api/memory", json={
+        "text": text, "kind": "fact", "project": "aca", "stability": "stable",
+    })
+    assert created.status_code == 201
+    memory_id = created.json()["id"]
+    record = app.state.memory.list(scope={"project": "aca"}, statuses=["active"])[0]
+    assert record.id == memory_id
+    assert record.metadata["source"] == "user"
+    assert record.metadata["stability"] == "stable"
+    assert client.get("/api/memory").json()["memories"] == []
+    assert [row["id"] for row in client.get(
+        "/api/memory", params={"project": "aca", "q": "pytest"},
+    ).json()["memories"]] == [memory_id]
+    assert client.get("/api/memory", params={"project": "other"}).json()["memories"] == []
+
+
+def test_manual_volatile_fact_binds_computed_digest(client):
+    root = app.state.settings.workspace_root
+    root.mkdir(parents=True, exist_ok=True)
+    source = root / "source.py"
+    source.write_text("VALUE = 1\n", encoding="utf-8")
+    created = client.post("/api/memory", json={
+        "text": "source.py currently defines VALUE as one",
+        "kind": "fact", "source_path": "source.py", "stability": "volatile",
+    })
+    assert created.status_code == 201
+    project = memory_project(root)
+    record = app.state.memory.list(scope={"project": project}, statuses=["active"])[0]
+    assert record.metadata["scope"]["source_path"] == "source.py"
+    assert record.metadata["scope"]["source_digest"] == source_digest(source)
+    assert record.metadata["stability"] == "volatile"
+
+    outside = client.post("/api/memory", json={
+        "text": "A source outside this workspace must be rejected",
+        "kind": "fact", "source_path": "../outside.py",
+    })
+    assert outside.status_code == 400
+
+
+def test_memory_browse_defaults_to_current_project_active(client):
+    store = app.state.memory
+    current = memory_project(app.state.settings.workspace_root)
+    active = store.add(
+        "current project guidance", scope={"project": current},
+        source="user", status="active",
+    )
+    pending = store.add(
+        "pending project guidance", scope={"project": current},
+        source="tool", status="pending",
+    )
+    archived = store.add(
+        "legacy default guidance", scope={"project": "default"},
+        source="tool", status="active",
+    )
+    assert [row["id"] for row in client.get("/api/memory").json()["memories"]] == [active]
+    assert [row["id"] for row in client.get(
+        "/api/memory", params={"status": "pending"},
+    ).json()["memories"]] == [pending]
+    assert [row["id"] for row in client.get(
+        "/api/memory", params={"project": "default"},
+    ).json()["memories"]] == [archived]
+    assert client.get("/api/memory", params={"status": "bogus"}).status_code == 400
 
 
 def test_indexing_a_directory_makes_it_searchable(client, tmp_path):

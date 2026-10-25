@@ -163,8 +163,11 @@ Mem0 与本项目都用 `memories` 表名，因此使用独立数据库 `aca_mem
 召回只取 `active` 并按 `kind` 分级匹配作用域；过期与显式遗忘都保留审计记录。
 
 旧 `project=default` 记忆不迁移、不自动召回；新写入必须显式带 `scope.project`。
-用户偏好入口需要鉴权，只有带 token 的 `POST /api/memory` 或本机 CLI 才能声明
-`source=user`。
+带 token 的 `POST /api/memory` 和本机 CLI 是手工记忆入口，写入时统一标为
+`source=user`。手工 `fact` 必须显式声明 `stability=stable`，或给出工作区根目录内的
+`source_path`，由程序计算文件摘要并绑定为 volatile。无依据的 fact 被拒绝。
+CLI/API 列表默认只显示当前项目的 `active`；其他项目或状态必须显式选择。
+这类管理列表与 Agent 按 M5/M6 规则进行的召回是不同操作。
 
 ## 上下文预算
 

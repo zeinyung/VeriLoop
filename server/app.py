@@ -51,6 +51,8 @@ class MemoryRequest(BaseModel):
     kind: str = "fact"
     project: str | None = None
     subject: str | None = None
+    stability: str | None = None
+    source_path: str | None = None
 
 
 class IndexRequest(BaseModel):
@@ -382,9 +384,20 @@ async def _close_quietly(websocket: WebSocket) -> None:
 # -- 记忆 ------------------------------------------------------------------
 
 @app.get("/api/memory")
-async def list_memory(limit: int = 25, q: str | None = None) -> dict[str, Any]:
+async def list_memory(
+    limit: int = 25, q: str | None = None,
+    project: str | None = None, status: str = "active",
+) -> dict[str, Any]:
+    from agent.memory.manual import browse_user_memory
+
     store = app.state.memory
-    records = store.search(q, k=limit) if q else store.recent(limit)
+    try:
+        records = browse_user_memory(
+            store, app.state.settings, project=project,
+            status=status, query=q, limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "stats": store.stats(),
         "memories": [r.model_dump(mode="json") for r in records],
@@ -393,30 +406,17 @@ async def list_memory(limit: int = 25, q: str | None = None) -> dict[str, Any]:
 
 @app.post("/api/memory", status_code=201)
 async def add_memory(payload: MemoryRequest) -> dict[str, Any]:
-    if payload.kind == "preference":
-        if not (payload.subject or "").strip():
-            raise HTTPException(status_code=400, detail="preferences require subject")
-        from agent.memory.governance import MemoryGovernance, memory_project
+    from agent.memory.manual import add_user_memory
 
-        settings = app.state.settings
-        project = memory_project(
-            settings.workspace_root,
-            explicit=payload.project if payload.project is not None else settings.memory_project,
+    try:
+        memory_id = add_user_memory(
+            app.state.memory, app.state.settings, payload.text,
+            kind=payload.kind, project=payload.project,
+            subject=payload.subject, stability=payload.stability,
+            source_path=payload.source_path,
         )
-        memory_id = MemoryGovernance(app.state.memory).add(
-            payload.text, kind="preference", scope={"project": project},
-            source="user", subject=payload.subject.strip(),
-        )
-    else:
-        if payload.subject is not None:
-            raise HTTPException(
-                status_code=400, detail="subject currently applies to preferences only",
-            )
-        if payload.project is not None:
-            raise HTTPException(
-                status_code=400, detail="project currently applies to preferences only",
-            )
-        memory_id = app.state.memory.write(payload.text, kind=payload.kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"id": memory_id}
 
 

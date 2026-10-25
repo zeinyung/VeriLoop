@@ -26,7 +26,6 @@ from agent.graph.verification import CheckSpec, build_required_checks
 from agent.llm.base import LLMClient, build_client
 from agent.memory.backend import MemoryBackend
 from agent.memory.governance import MemoryGovernance, memory_project
-from agent.memory.store import MemoryStore
 from agent.observability.events import EventBus, EventType
 from agent.observability.metrics import RunMetrics
 from agent.observability.metrics import registry as metrics_registry
@@ -48,7 +47,7 @@ class Agent:
         *,
         settings: Settings | None = None,
         llm: LLMClient | None = None,
-        memory: MemoryStore | None = None,
+        memory: MemoryBackend | None = None,
         retriever: Retriever | None = None,
         registry: ToolRegistry | None = None,
         tools: list[str] | None = None,
