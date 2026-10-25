@@ -65,17 +65,22 @@ three things observable.
 ## The loop
 
 ```
-ground → plan → act → tools → collect_results → observe
-                ↑                              │
-                ├──────────────────────────────┤ continue
-                └──── replan ←─────────────────┤ revise
-                                               └→ summarise → done
+ground → plan → act → approval → execute_tools → collect_results → observe
+                ↑                                                 │
+                ├─────────────────────────────────────────────────┤ continue
+                └──── replan ←────────────────────────────────────┤ revise
+                                                                  └→ summarise → done
 budget reached → halt → summarise
 ```
 
 Built on [LangGraph](https://github.com/langchain-ai/langgraph). Every edge out of
 `act` and `observe` runs through a router, and the routers are the only place that
 decides to stop — so there is always exactly one answer to "why did this run end".
+
+`approval` only runs when the Actor asks for tools: risky calls (`approve` level)
+pause through `interrupt` and a SQLite checkpoint, are executed by `execute_tools`
+only after consent, and `deny` level calls become failed tool results. Plain text
+turns skip the approval node.
 
 Budgets limit Actor iterations, estimated cost, and plan revisions. API usage is
 known after a request returns, so cost can exceed the limit by one request.
@@ -191,10 +196,33 @@ Two details that matter more than the ranking:
   weak chunks and letting it treat them as ground truth is precisely how an agent
   invents an API that does not exist.
 
-Embeddings come from Voyage when a key is set. Without one it uses a hashed
-bag-of-ngrams: deterministic, no network, no dependencies, and honestly lexical
-rather than semantic — it will miss a paraphrase. It exists so CI and a fresh
-clone work, and it is never chosen when a real provider is configured.
+Embeddings come from a local TEI server by default (`bge-large-zh-v1.5`, 1024
+dimensions, `http://localhost:8081/v1`). If TEI is unavailable the run fails at
+startup instead of silently degrading; `pg + hashing` must be chosen explicitly
+for an offline setup. The hashed bag-of-ngrams is deterministic, has no network
+and no dependencies, and is honestly lexical rather than semantic — it will miss
+a paraphrase. It exists so CI and a fresh clone work, and it is never chosen when
+a real provider is configured.
+
+---
+
+## Completion gate
+
+"Done" is decided by the program, not by the model saying so. A submission only
+counts when the required checks ran through the independent harness at the current
+workspace version, and the result is recorded as `verified`, `executed_only` or
+`unverified` — never a boolean. Commands the agent assembles itself, deleted or
+weakened tests, and evidence produced before the last edit do not count. See
+[docs/architecture.md](docs/architecture.md) for G1–G9.
+
+Risky tool calls go through `agent/policy/risk.py` first: `deny` becomes a failed
+tool result, `approve` pauses on an `interrupt` backed by a SQLite checkpoint, and
+only `auto` calls run directly. With `ACA_SANDBOX=docker` the tools execute in a
+container with a read-only root, no network, a non-root user, dropped capabilities
+and resource limits; nine boundary probes (network, read-only root, `.env` inside
+and outside the workspace, `~/.ssh`, fork bomb, OOM, timeout, privilege
+escalation) are blocked or masked on a real Docker daemon. Overhead and probe
+details are in [docs/sandbox-benchmark.md](docs/sandbox-benchmark.md).
 
 ---
 
@@ -242,7 +270,17 @@ machine can settle — not a vibe score:
 
 The headline number is the **completion rate**: the share of tasks where every
 check passed. Not partial credit — a task where the tests still fail is a failed
-task.
+task. Completion is separate from **external resolution**, which only uses graders
+that inspect the final workspace (`tests_pass`, `tests_intact`, `python`, file
+checks) and ignores run status, completion status, step counts and summary
+grounding. Reports show both, plus the 3×2 completion × external-resolution cells.
+
+Two graders keep the external verdict honest: `tests_pass` accepts `min_passed`
+and `max_skipped` because pytest exits 0 when every test is skipped, and
+`tests_intact` compares the test file with the content seeded by the suite, so a
+weakened test cannot pass even if the in-run gate was bypassed. Every task is
+verified offline to have its initial bug fail at least one external check and its
+reference fix pass all of them (`tests/test_eval_checks.py`).
 
 The grader I get the most out of is `grounding`. It pulls every file-path-shaped
 token out of the agent's own summary and checks the file exists. An agent that
@@ -286,11 +324,25 @@ passed down explicitly. Tests build one directly and never touch `os.environ`.
 | `ACA_LLM_MAX_RETRIES` | `4` | API retry count |
 | `ACA_INPUT_PRICE`, `ACA_OUTPUT_PRICE`, `ACA_CACHE_PRICE` | model peak rates | optional overrides; set all three together |
 | `ACA_DATABASE_URL` | `postgresql://aca:aca@localhost:5433/aca` | memory + index |
-| `ACA_EMBEDDING_PROVIDER` | `hashing` | use `voyage` with a Voyage key for semantic embeddings |
+| `ACA_MEMORY_BACKEND` | `mem0` | `pg` is the explicit rollback backend |
+| `ACA_MEMORY_PROJECT` | empty | explicit memory scope; empty derives it from the workspace |
+| `ACA_EMBEDDING_PROVIDER` | `tei` | `bge-large-zh-v1.5` on `:8081`; `pg + hashing` must be chosen explicitly |
+| `ACA_EMBEDDING_MODEL`, `ACA_EMBEDDING_DIM` | `bge-large-zh-v1.5`, `1024` | must match the index |
 | `ACA_MAX_ITERATIONS` | `24` | hard ceiling on act/observe turns |
+| `ACA_MAX_REPLANS` | `3` | plan revisions |
+| `ACA_TASK_TIMEOUT` | `900` | overall deadline in seconds |
 | `ACA_USD_BUDGET` | `1.50` | stop further requests after estimated cost reaches this limit |
-| `ACA_RETRIEVAL_MIN_SCORE` | `0.25` | the relevance floor |
+| `ACA_CONTEXT_WINDOW` | `128000` | token window used by the context budget |
+| `ACA_RETRIEVAL_TOP_K` | `6` | chunks per retrieval |
+| `ACA_RETRIEVAL_MIN_SCORE` | `0.25` | coarse relevance floor |
+| `ACA_RETRIEVAL_MIN_DENSE`, `ACA_RETRIEVAL_MIN_SPARSE` | `0.50`, `0.01` | absolute floors applied before normalisation |
+| `ACA_EVIDENCE_GATE`, `ACA_EVENT_REPLANNING` | `true` | ablation switches; keep both on outside evals |
+| `ACA_SANDBOX` | `docker` | `local` is the explicit Windows/dev fallback |
+| `ACA_SANDBOX_IMAGE` | `aca-sandbox:latest` | image used by the Docker backend |
+| `ACA_APPROVAL_TIMEOUT_S` | `300` | how long an approval may stay paused |
+| `ACA_API_TOKEN` | empty | bearer token for the HTTP API and dashboard |
 | `ACA_WORKSPACE_ROOT` | `./workspaces` | sandbox root |
+| `ACA_ALLOWED_WORKSPACE_ROOTS` | follows `workspace_root` | allow-list for `--workspace` |
 
 ---
 
@@ -300,12 +352,16 @@ passed down explicitly. Tests build one directly and never touch `os.environ`.
 agent/
   graph/          the plan-act-observe state machine (LangGraph)
     nodes/        common, ground, planning, actor, tools, observe, summarise
+  policy/         deterministic auto/approve/deny risk classification
+  sandbox/        SandboxBackend contract, LocalBackend, DockerBackend
+  context/        context budget and eviction order
+  workspace/      protected paths and sensitive-file inventory
   llm/            provider client, pricing, and a scripted stand-in
-  memory/         embeddings, pgvector store, schema
+  memory/         embeddings, Mem0/PG backends, governance, schema
   rag/            chunking, indexing, hybrid retrieval
   tools/          registry, sandbox, and the tools themselves
   observability/  event bus, traces, metrics
-  cli.py          aca run / index / search / memory / trace / serve
+  cli.py          aca run / index / search / memory / trace / approvals / serve
   loop.py         Agent.run() - the one entry point everything else uses
 server/           FastAPI app, run manager, and the dashboard
 evals/            suites, graders, report writer

@@ -7,13 +7,17 @@ ToolContext、事件总线和工具适配器。
 ## 状态图
 
 ```text
-ground → plan → act → tools → collect_results → observe
-                 ↑                              │
-                 ├──────────────────────────────┤ 继续
-                 └──── replan ←─────────────────┤ 重规划
-                                                └→ summarise → END
+ground → plan → act → approval → execute_tools → collect_results → observe
+                 ↑                                                  │
+                 ├──────────────────────────────────────────────────┤ 继续
+                 └──── replan ←─────────────────────────────────────┤ 重规划
+                                                                    └→ summarise → END
 预算耗尽 → halt → summarise
 ```
+
+`approval` 只在 Actor 返回工具调用时进入：先按工具名、参数与工作区判定风险，
+`deny` 直接生成失败结果，`approve` 通过 `interrupt` 暂停并写入 SQLite 检查点，
+批准后才交给 `execute_tools` 执行。纯文本轮次不经过审批节点。
 
 Actor 未返回工具调用时先提醒，连续两次未调用则结束运行；计划未完成时状态为失败，
 不会将自然语言回复直接认定为成功。重规划保留已完成步骤，只重新生成剩余步骤。
@@ -89,13 +93,99 @@ Actor 和 Observe 更新计划前复制对象，避免原地修改传入状态�
 ## 存储和可观测性
 
 长期记忆与 RAG 继续使用 PostgreSQL、pgvector 和全文检索，数据库不可用时降级到内存。
-短期执行状态位于 AgentState，尚未接入持久化 Checkpointer 或中断恢复。
+运行状态通过 `SqliteSaver` 持久化到 `trace_dir/checkpoints.sqlite`，`thread_id` 使用
+`run_id`，审批暂停可跨进程重启恢复。进程在工具执行中崩溃的窗口仍无法消除：
+检查点保证的是“审批状态可恢复”，不是“副作用恰好执行一次”，后者由 P6-3 的逐工具
+幂等与 P6-5 的崩溃窗口测试处理。
 
 每次运行有独立 EventBus。TraceWriter、Metrics 和 WebSocket 订阅同一条事件流。
 被策略拒绝的调用也有调用和结果事件，失败率不会因隐藏拒绝而失真。
+
+## 完成门与三态
+
+完成不是模型说“做完了”，而是由程序按 G1–G9 判定：
+
+- **G1** 必须有候选提交；**G2** 必需检查必须由独立 harness 执行，Actor 自拼命令
+  产出的结果标记 `agent_initiated`，不能当证据；**G4** 证据绑定工作区版本；
+  **G5** 失败证据必须进入 replanner 输入；**G6** 终止权归程序；
+  **G7** 状态三态；**G8** 观测不落敏感参数；**G9** 受保护测试不可被删改。
+- **三态**：`verified`（全部必需检查可信通过）、`executed_only`（部分可信必需检查
+  通过，仍有必需检查未通过或未执行）、`unverified`（没有任何可信必需检查通过）。
+  计划自带的检查不计入必需检查，只作补充。
+- **证据新鲜度**：证据与 `workspace_version` 绑定，版本变化后的旧证据标记 stale，
+  不能用于完成判定。
+- **受保护测试**：harness 从基线快照把测试文件复制到只读目录执行；当前测试文件与
+  基线摘要不一致（删除、新增 `skip`/`xfail`、删断言）时该检查判 `invalid`。
+  `local` 沙箱只能标记 `degraded`，不能阻止执行中删除后恢复。
+
+## 风险分级与审批
+
+`policy/risk.py` 是纯函数，按工具名、参数、工作区与显式策略返回
+`auto` / `approve` / `deny`：
+
+| 级别 | 触发 |
+|---|---|
+| `auto` | 工作区内读写、`search_knowledge`/`recall`/`submit_result`、容器内测试与 Python |
+| `approve` | 修改 `.env`/CI/依赖清单、`git` 写操作、超过阈值的 `timeout`、覆盖用户显式偏好 |
+| `deny` | 越界路径、`--privileged`、挂载 Docker socket、读取 `.env`/`~/.ssh`、密钥注入子进程、超配额、拒绝清单命令、需要网络的命令、工作区存在未遮蔽敏感文件 |
+
+两条规则写死：越界只有 `deny` 一种处理；联网命令第一期直接拒绝，因为容器以
+`--network none` 创建，审批不能给已创建容器加网络。拒绝与审批原因写入
+`ToolResult.error` 或审批载荷，模型和人都能据此改变方法。
+
+审批状态（截止时间、拒绝原因）随检查点保存；重复 resume 不会重复写入同一文件，
+但崩溃窗口内的副作用三态判定仍待 P6-5 的崩溃测试覆盖。
 
 ## 安全边界
 
 文件工具检查工作区路径、路径穿越和符号链接；命令工具使用白名单、shell=False
 和超时，并从子进程环境中删除 DeepSeek、Voyage 等已知模型密钥。
-这些属于应用层约束。Python 和命令仍以宿主权限运行，不提供容器级隔离。
+
+`--sandbox docker` 时命令与测试改由 `DockerBackend` 执行：工作区可写挂载、
+根文件系统只读、`--network none`、非 root 用户、`cap-drop ALL`、
+`no-new-privileges`、内存/CPU/PID 限制；启动时仍存在的敏感文件用
+`-v /dev/null:<path>:ro` 遮蔽。9 项边界探针（网络、只读根、工作区外 `.env`、
+工作区 `.env`、`~/.ssh`、fork bomb、OOM、超时、提权）在真实 Docker 上全部
+阻断或遮蔽，开销与口径见 `docs/sandbox-benchmark.md`。
+
+`local` 后端保留给 Windows 开发与回归，不提供容器级隔离，证据标记
+`isolation=degraded`；Docker 不可用时直接失败，不静默回退。
+
+## 记忆治理
+
+默认后端是 `mem0 + tei`，TEI 不可用即启动失败；`pg + hashing` 仅显式选择。
+Mem0 与本项目都用 `memories` 表名，因此使用独立数据库 `aca_mem0` 并在启动时
+校验表归属。
+
+治理协议 M1–M9 固定在 `memory/governance.py`：写入必须带 `scope.project` 与合法
+`source`；同内容幂等去重；`source=user` 的显式偏好直接 `active`，Actor 写入一律
+`pending`，由 gate 激活或拒绝；同 `scope+kind+subject` 的新事实 supersede 旧记录；
+召回只取 `active` 并按 `kind` 分级匹配作用域；过期与显式遗忘都保留审计记录。
+
+旧 `project=default` 记忆不迁移、不自动召回；新写入必须显式带 `scope.project`。
+用户偏好入口需要鉴权，只有带 token 的 `POST /api/memory` 或本机 CLI 才能声明
+`source=user`。
+
+## 上下文预算
+
+`context/budget.py` 按段配额裁剪：系统与工具 schema 不裁剪，历史、检索、记忆、
+失败证据各有权重；失败证据 ① 层 100% 保留。`fit()` 处理消息混合，`fit_segments()`
+供结构化调用方使用。计数按字符/4 近似；系统指令加 schema 超过窗口 60% 时直接报
+`ConfigError`，不静默截断。每次 LLM 调用把 `context_tokens`/`context_dropped`/
+`context_segments` 写入 `LLM_CALL` 事件，指标层计算溢出率。
+
+## 评测口径
+
+`evals/runner.py` 每个任务使用全新工作区与空记忆，避免上一次运行的记忆让本次
+看起来更好。外部解决率只由检查最终工作区的 grader 判定（`tests_pass`、
+`tests_intact`、`python`、文件检查），不含运行状态、完成状态、步数与摘要
+grounding；没有外部 grader 时记 `n/a`，不记 0。
+
+`tests_pass` 支持 `min_passed`/`max_skipped`：pytest 在全 skip 时仍返回 0，只判
+退出码会放行被弱化的测试文件。`tests_intact` 用套件播种内容核对测试文件未被删改，
+不依赖运行内的 G9。每条任务的不变量是“初始 bug 版至少一条外部检查失败、参考修复版
+全过”，由 `tests/test_eval_checks.py` 离线验证，不调用模型。
+
+消融是 2×2 因子（证据门控 × 事件重规划）与 3×2 六格（三态 × 外部解决），
+`--ablation` 只供评测使用，默认全开。真实模型运行需单独批准预算，报告同时给出
+完成率与外部解决率，避免把“没有假成功”当成“任务已解决”。
