@@ -65,35 +65,21 @@ three things observable.
 ## The loop
 
 ```
-                    ┌──────────┐
-                    │  ground  │  memory + retrieval, once, before planning
-                    └────┬─────┘
-                         ▼
-                    ┌──────────┐
-        ┌──────────▶│   plan   │  2-6 concrete steps, last one is verification
-        │           └────┬─────┘
-        │                ▼
-        │           ┌──────────┐
-        │      ┌───▶│   act    │  one tool call per turn, in a sandbox
-        │      │    └────┬─────┘
-        │      │         ▼
-        │      │    ┌──────────┐
-        │      └────│ observe  │  did that actually work? evidence only
-        │           └────┬─────┘
-        │   replan       │  finish / budget hit
-        └────────────────┼──────────────┐
-                         ▼              ▼
-                    ┌──────────┐   ┌──────────┐
-                    │  halt    │──▶│summarise │──▶ done
-                    └──────────┘   └──────────┘
+ground → plan → act → tools → collect_results → observe
+                ↑                              │
+                ├──────────────────────────────┤ continue
+                └──── replan ←─────────────────┤ revise
+                                               └→ summarise → done
+budget reached → halt → summarise
 ```
 
 Built on [LangGraph](https://github.com/langchain-ai/langgraph). Every edge out of
 `act` and `observe` runs through a router, and the routers are the only place that
 decides to stop — so there is always exactly one answer to "why did this run end".
 
-Budgets are hard: an iteration ceiling, a dollar ceiling, and a cap on how many
-times the plan may be rewritten. See [`agent/graph/builder.py`](agent/graph/builder.py).
+Budgets limit Actor iterations, estimated cost, and plan revisions. API usage is
+known after a request returns, so cost can exceed the limit by one request.
+See [`agent/graph/builder.py`](agent/graph/builder.py).
 
 ---
 
@@ -120,7 +106,7 @@ make serve   # http://localhost:8000
 
 ```bash
 cp .env.example .env
-# set ANTHROPIC_API_KEY, and VOYAGE_API_KEY if you want real embeddings
+# 在 .env 中配置 DEEPSEEK_API_KEY；使用真实嵌入时再配置 VOYAGE_API_KEY
 make db-up          # postgres + pgvector on :5433
 make migrate
 aca index ~/code/some-project        # optional: give it something to cite
@@ -223,10 +209,10 @@ never knows who is watching.
   Replay one with `aca trace <run_id>`.
 - **Metrics** — tool failure rate, retrieval hit rate, prompt-cache hit rate,
   replans, tokens, and cost per run.
-- **Cost** — the system prompt and tool schemas are marked with `cache_control`.
-  They are identical on every turn, so the cache read is nearly free and the input
-  bill on a long run drops by roughly an order of magnitude. The dashboard shows
-  the cache hit rate so you can tell when it stops working.
+- **Cost** — DeepSeek usage metadata separates cached and uncached input tokens.
+  The client counts each token once and estimates cost using peak rates. Prices
+  can be overridden for proxy endpoints; actual charges depend on the provider.
+  The dashboard displays cache hit rate, total tokens, and estimated cost.
 
 ---
 
@@ -291,13 +277,18 @@ passed down explicitly. Tests build one directly and never touch `os.environ`.
 
 | variable | default | what it does |
 | --- | --- | --- |
-| `ANTHROPIC_API_KEY` | – | unset means the scripted client, not a crash |
-| `ACA_MODEL` | `claude-sonnet-5` | the acting and observing model |
-| `ACA_PLANNER_MODEL` | `claude-opus-5` | planning and replanning |
+| `DEEPSEEK_API_KEY` | – | unset means the scripted client |
+| `ACA_DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | DeepSeek-compatible endpoint |
+| `ACA_MODEL` | `deepseek-v4-flash` | acting, observing, and summarising |
+| `ACA_PLANNER_MODEL` | `deepseek-v4-flash` | planning and replanning |
+| `ACA_THINKING` | `false` | enable thinking mode, preserving full AIMessage metadata |
+| `ACA_LLM_TIMEOUT` | `60` | request timeout in seconds |
+| `ACA_LLM_MAX_RETRIES` | `4` | API retry count |
+| `ACA_INPUT_PRICE`, `ACA_OUTPUT_PRICE`, `ACA_CACHE_PRICE` | model peak rates | optional overrides; set all three together |
 | `ACA_DATABASE_URL` | `postgresql://aca:aca@localhost:5433/aca` | memory + index |
-| `ACA_EMBEDDING_PROVIDER` | `voyage` | or `hashing` for offline |
+| `ACA_EMBEDDING_PROVIDER` | `hashing` | use `voyage` with a Voyage key for semantic embeddings |
 | `ACA_MAX_ITERATIONS` | `24` | hard ceiling on act/observe turns |
-| `ACA_USD_BUDGET` | `1.50` | hard ceiling on spend per run |
+| `ACA_USD_BUDGET` | `1.50` | stop further requests after estimated cost reaches this limit |
 | `ACA_RETRIEVAL_MIN_SCORE` | `0.25` | the relevance floor |
 | `ACA_WORKSPACE_ROOT` | `./workspaces` | sandbox root |
 
@@ -308,6 +299,7 @@ passed down explicitly. Tests build one directly and never touch `os.environ`.
 ```
 agent/
   graph/          the plan-act-observe state machine (LangGraph)
+    nodes/        common, ground, planning, actor, tools, observe, summarise
   llm/            provider client, pricing, and a scripted stand-in
   memory/         embeddings, pgvector store, schema
   rag/            chunking, indexing, hybrid retrieval
@@ -325,6 +317,12 @@ use, and every dependency is an optional constructor argument. That is what make
 the whole thing testable — a scripted client and an in-memory store run the entire
 loop in milliseconds, with no network and no database.
 
+The actor uses `ChatDeepSeek.bind_tools()` and stores standard LangChain
+`AIMessage`/`ToolMessage` objects. The tools node delegates execution to
+LangGraph `ToolNode`, sequentially, while retaining the registry, repeat guard,
+workspace checks and metrics. See [the migration guide](docs/deepseek-migration.md)
+for Windows setup, configuration, module responsibilities and verification.
+
 ---
 
 ## Development
@@ -337,9 +335,11 @@ make db-up     # postgres with pgvector, on :5433
 make eval      # run the core suite
 ```
 
-The suite runs without an API key and without Postgres — the pgvector tests skip
-themselves when nothing is listening on `:5433`, and CI brings the real image up
-so they run for real there.
+The suite runs without an API key and without Postgres. The pgvector tests use
+the isolated `aca_test` database on `:5433` and skip when it is unavailable.
+CI provisions this database and sets `ACA_REQUIRE_POSTGRES=1` so a connection
+failure cannot silently skip integration tests. See the
+[database test setup](docs/deepseek-migration.md#postgresql-集成测试隔离).
 
 ---
 

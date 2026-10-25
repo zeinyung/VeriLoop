@@ -1,109 +1,101 @@
-# Architecture
+# 架构
 
-Notes on why the pieces are shaped the way they are. The README covers what it
-does; this covers the decisions I would otherwise have to re-explain.
+CLI、HTTP API 和评测框架都通过 `Agent.run(task)` 进入同一条执行链路。
+模型、工具、记忆和检索依赖在一次运行开始时注入；不同运行分别持有工作区、
+ToolContext、事件总线和工具适配器。
 
-## One entry point
+## 状态图
 
-`Agent.run(task)` is the only way in. The CLI calls it, the HTTP API calls it,
-the eval harness calls it. Every dependency — the model client, the memory store,
-the retriever, the tool registry — is an optional constructor argument that falls
-back to a real implementation.
+```text
+ground → plan → act → tools → collect_results → observe
+                 ↑                              │
+                 ├──────────────────────────────┤ 继续
+                 └──── replan ←─────────────────┤ 重规划
+                                                └→ summarise → END
+预算耗尽 → halt → summarise
+```
 
-That single decision is what makes the loop testable. `tests/test_loop.py` drives
-budget exhaustion, replanning, and the repeated-call guard with a queue of canned
-responses, no network, and no database, in under two seconds.
+Actor 未返回工具调用时先提醒，连续两次未调用则结束运行；计划未完成时状态为失败，
+不会将自然语言回复直接认定为成功。重规划保留已完成步骤，只重新生成剩余步骤。
 
-## Why a separate observer call
+## 节点模块
 
-The obvious design has one model call per turn: give it the tools, let it decide
-when it is finished. It fails in a specific way — a context window that has just
-spent six turns doing work is heavily primed to conclude the work is done, and it
-will read a traceback as "nearly working".
+- `graph/nodes/common.py`：依赖契约、统一模型调用与预算规则。
+- `ground.py`：召回长期记忆、检索知识库。
+- `planning.py`：初次规划、重规划和计划解析。
+- `actor.py`：请求模型，返回工具调用，不直接执行工具。
+- `tools.py`：工具执行策略、标准 ToolNode 调用及结果汇总。
+- `observe.py`：独立观察本轮全部工具结果并推进计划。
+- `summarise.py`：根据状态和证据生成运行报告。
+- `graph/builder.py`：节点装配、条件边与终止路由。
 
-So `observe` is its own call with its own prompt. It sees the current step and
-the raw tool output, and nothing else — not the agent's commentary, not the
-history of how hard the run has been. It grades on evidence: exit code, expected
-output present, no traceback.
+`plan` 和 `replan` 共用解析与状态处理，因此放在同一个规划模块。
 
-Two guards on top of the model's judgement, in `nodes.py`:
+## 模型与消息
 
-- `step_satisfied` is ANDed with `result.ok`. A failed tool can never satisfy a
-  step, no matter what the observer says.
-- If the observer returns unparseable output, the fallback is the tool's exit
-  status, not the observer's prose.
+`llm/deepseek_client.py` 使用 `ChatDeepSeek` 请求 API，仅 Actor 绑定执行工具。
+`bind_tools` 接收的工具对象与 ToolNode 执行的工具对象来自同一份运行级列表。
+模型重试只交给集成包处理，避免项目与 SDK 两层重试叠加。
 
-It costs an extra call per turn. It is the cheapest reliability I have found here.
+`AgentState.messages` 使用 `Annotated[list[AnyMessage], add_messages]`。
+节点仅返回新增消息，完整保留模型的工具调用 ID、推理字段和其他附加元数据。
+工具结果通过 `ToolMessage.tool_call_id` 与原调用匹配，不再手工拼接供应商协议块。
 
-## Why LangGraph, and where it stops
+规划、观察和总结采用独立的一次性模型调用，不将 Actor 的全部历史传给它们。
+`LLMResponse` 只封装文本、Usage 与原始 AIMessage，供事件采集和离线测试使用。
 
-The graph gives three things worth having: nodes as pure functions of state,
-conditional edges as first-class objects, and a recursion limit that is enforced
-rather than remembered.
+## 工具执行
 
-What it does not give is a policy for stopping, so that lives in the routers in
-`graph/builder.py`. Every edge out of `act` and `observe` goes through one, and
-budget checks happen there and nowhere else. If a run ends, exactly one router
-call decided it — which means the answer to "why did this stop?" is always in one
-place.
+现有注册表保留工具函数、Pydantic 参数模型与 mutating 标记。
+`tools/langchain.py` 将注册项转换为 `StructuredTool`，通过闭包注入
+ToolContext，工作区和数据库连接不会成为模型可填写的参数。
 
-## State
+工具层对每个调用依次执行：
 
-`AgentState` is a flat `TypedDict`. Nested models inside it would serialise more
-prettily; flat survives being printed at 3am. Nodes return only the keys they
-changed and LangGraph merges, so no node can accidentally clobber a sibling's
-work by returning a stale copy of the whole state.
+1. 记录调用事件并计算参数指纹。
+2. 检查成本预算和重复调用次数。
+3. 将允许的调用交给 ToolNode，完成参数校验和工具分发。
+4. 将注册表结构化返回值转换为正确的成功或失败 ToolMessage。
+5. 为被拒绝、未知或参数错误的调用同样生成匹配 ID 的结果。
+6. 汇总本轮全部结果，记录耗时和事件，交给 Observe。
 
-One sharp edge: `plan` is a mutable pydantic model held in the state, and `act`
-and `observe` mutate step statuses in place. That is deliberate — reconstructing
-the plan on every turn to change one enum was noise — but it does mean the plan
-object is shared, so treat it as owned by those two nodes only.
+同批工具串行执行，避免写文件与测试并发产生竞态。此策略属于项目执行层；
+ToolNode 本身仍采用官方实现。新增需要并行的工具，应显式划分只读任务与写入任务。
 
-## The message conversation
+## 验证与终止
 
-`act` maintains a real Anthropic tool-use conversation: assistant turn with
-`tool_use` blocks, user turn with matching `tool_result` blocks. Every tool_use
-must get a result block, including the ones the repeat-guard refuses — the
-refusal is delivered *as* a tool result with `is_error: true`, so the model reads
-it as feedback in the normal way instead of the request 400ing on a missing
-block.
+Observe 只看到当前步骤和本轮全部工具结果。只有模型返回明确的布尔值 true，
+且本轮每个工具都成功时，才允许将步骤标记为完成。无法解析的观察结果按未验证处理。
+命令工具在退出码非零时返回失败，保留退出码、标准输出和标准错误。
 
-`plan`, `observe`, and `summarise` are one-shot calls with no history. They do not
-need it, and keeping them stateless means a bad turn cannot poison them.
+`submit_result` 保存候选报告和产物列表，产物存在并不等于任务正确。
+其结果仍经过 Observe，只有计划完成且观察通过后才可结束。
+所有计划步骤被观察确认后，也可直接进入总结。
 
-## Storage
+Actor 和 Observe 更新计划前复制对象，避免原地修改传入状态。
+本项目仍依赖 LLM 对业务正确性作出判断，不等价于形式化验证。
 
-Postgres holds three things: `memories`, `documents` + `chunks`, and `runs`.
-Vectors go over the wire as literals cast with `::vector` rather than through an
-adapter — one fewer dependency, and the SQL in the logs is the SQL that ran.
+## 预算
 
-Every store has an in-memory twin implementing the same protocol. They are not
-mocks; they are the fallback path that a fresh clone and CI actually take, which
-is why they are exercised by the same tests.
+迭代预算统计 Actor 请求次数；工具执行、观察和总结不是额外的 Actor 迭代。
+最后一次允许的 Actor 请求可完成对应工具和观察，随后不再开始下一次迭代。
+成本预算检查使用统一函数；已超预算的待执行调用返回失败消息后再停止，
+避免破坏工具调用与结果的配对。
 
-Vector indexes are HNSW, not ivfflat. An ivfflat index built on an empty table
-has no trained centroids and index scans against it silently return nothing -
-which is a very confusing bug when the rows are visibly in the table. These
-tables are always created empty, so ivfflat was the wrong choice; CI caught it.
+模型请求结束后才能得到真实 token 用量，因此费用可能超过阈值一次请求。
+预算终止后总结使用已有信息，不再请求模型。
+费用按官网峰时单价估算；代理服务可同时覆盖输入、输出与缓存三项单价。
 
-The vector column width cannot be a bind parameter, so `schema.sql` is templated
-with the embedding dimension at migration time. Change `ACA_EMBEDDING_DIM` after
-you have indexed something and you will need to re-migrate and re-index. There is
-no dimension-mismatch detection yet; that is a real gap.
+## 存储和可观测性
 
-## Events
+长期记忆与 RAG 继续使用 PostgreSQL、pgvector 和全文检索，数据库不可用时降级到内存。
+短期执行状态位于 AgentState，尚未接入持久化 Checkpointer 或中断恢复。
 
-One bus per run. Subscribers are called synchronously and their exceptions are
-swallowed and logged, because a dashboard that disconnected mid-run must not take
-the run down with it.
+每次运行有独立 EventBus。TraceWriter、Metrics 和 WebSocket 订阅同一条事件流。
+被策略拒绝的调用也有调用和结果事件，失败率不会因隐藏拒绝而失真。
 
-`EventBus.__bool__` returns `True` explicitly. Without it, `__len__` makes an
-empty bus falsy, and `bus = bus or EventBus(run_id)` silently discards the bus
-the caller passed in — which is exactly the bug that shipped once and cost an
-afternoon of "why is the dashboard empty".
+## 安全边界
 
-## Costing
-
-`llm/pricing.py` holds per-model rates and falls back to the mid-tier rate for an
-unknown model rather than reporting zero. A run that claims it cost $0.00 is
-worse than one that admits to an approximation, because you will believe it.
+文件工具检查工作区路径、路径穿越和符号链接；命令工具使用白名单、shell=False
+和超时，并从子进程环境中删除 DeepSeek、Voyage 等已知模型密钥。
+这些属于应用层约束。Python 和命令仍以宿主权限运行，不提供容器级隔离。

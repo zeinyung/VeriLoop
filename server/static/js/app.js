@@ -661,7 +661,7 @@ async function loadHealth() {
       .map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`)
       .join("");
     if (!health.llm_configured) {
-      toast("No ANTHROPIC_API_KEY set — runs will use the scripted demo client", "error");
+      toast("No DEEPSEEK_API_KEY set — runs will use the scripted demo client", "error");
     }
   } catch {
     $("#health").innerHTML = "<div><dt>api</dt><dd>offline</dd></div>";
