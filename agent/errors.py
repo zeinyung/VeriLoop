@@ -29,5 +29,19 @@ class LLMError(AcaError):
     """模型供应商调用在重试后仍然失败。"""
 
 
+class StructuredOutputError(LLMError):
+    """模型连续返回不符合约定 Schema 的结构化结果。"""
+
+    def __init__(self, schema_name: str, attempts: int, issues: list[str]) -> None:
+        self.schema_name = schema_name
+        self.attempts = attempts
+        self.issues = issues
+        detail = "; ".join(issues) if issues else "unknown validation error"
+        super().__init__(
+            f"structured output {schema_name!r} remained invalid after "
+            f"{attempts} attempts: {detail}"
+        )
+
+
 class StoreError(AcaError):
     """向量存储不可访问，或返回了无法使用的结果。"""

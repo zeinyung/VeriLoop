@@ -19,6 +19,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from agent.config import Settings, get_settings
+from agent.errors import StructuredOutputError
 from agent.graph.builder import build_graph
 from agent.graph.nodes import Deps
 from agent.graph.state import AgentState, initial_state
@@ -183,13 +184,28 @@ class Agent:
             else:
                 result = self._to_result(run_id, task, final, started)
         except Exception as exc:  # noqa: BLE001 - 单次运行失败不能拖垮服务器
-            log.exception("run %s crashed", run_id)
-            bus.emit(EventType.WARNING, message=f"run crashed: {exc}")
+            if isinstance(exc, StructuredOutputError):
+                log.warning("run %s stopped on invalid structured output: %s", run_id, exc)
+                summary = (
+                    f"The model returned invalid {exc.schema_name} output after "
+                    f"{exc.attempts} attempts."
+                )
+            else:
+                log.exception("run %s crashed", run_id)
+                summary = f"The run crashed: {exc}"
+            bus.emit(EventType.WARNING, message=summary)
             result = RunResult(
                 run_id=run_id,
                 task=task,
                 status=RunStatus.ABORTED,
-                summary=f"The run crashed: {exc}",
+                summary=summary,
+                usage=Usage(
+                    input_tokens=metrics.input_tokens,
+                    output_tokens=metrics.output_tokens,
+                    cache_read_tokens=metrics.cache_read_tokens,
+                    requests=metrics.llm_requests,
+                    usd=metrics.usd,
+                ),
                 error=f"{type(exc).__name__}: {exc}",
                 started_at=started,
                 finished_at=time.time(),

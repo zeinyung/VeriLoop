@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from agent.errors import StructuredOutputError
 from agent.graph.builder import build_graph
 from agent.graph.nodes import Deps
 from agent.graph.recovery import (
@@ -131,11 +132,12 @@ def test_give_up_is_only_a_suggestion(ctx, settings, source):
         response("replan", tool_calls=[ToolCall(name="write_file", arguments={})]),
     ],
 )
-def test_invalid_or_tool_using_judgement_cannot_finish_or_replan(ctx, settings, bad):
-    deps = dependencies(ctx, settings, [bad])
-    update = RecoveryJudge(deps)(state_for_judge())
-    assert update["recovery_decision"] is RecoveryDecision.CONTINUE
-    assert not update.get("finished")
+def test_invalid_or_tool_using_judgement_exhausts_one_repair(ctx, settings, bad):
+    deps = dependencies(ctx, settings, [bad, bad])
+    with pytest.raises(StructuredOutputError, match="after 2 attempts"):
+        RecoveryJudge(deps)(state_for_judge())
+    assert len(deps.llm.calls) == 2
+    assert deps.bus.history()[-1].type is EventType.STRUCTURED_OUTPUT_EXHAUSTED
 
 
 @pytest.mark.parametrize("invalid", [False, True])

@@ -48,6 +48,27 @@ class ScriptedClient:
             return self.responder(system, messages)
         return LLMResponse(text="", stop_reason="end_turn", usage=Usage(requests=1))
 
+    def complete_structured(
+        self,
+        *,
+        system: str,
+        messages: list[Message],
+        schema_name: str,
+        schema: dict[str, Any],
+        model: str | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+    ) -> LLMResponse:
+        response = self.complete(
+            system=system,
+            messages=messages,
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        self.calls[-1].update(schema_name=schema_name, schema=schema)
+        return response
+
     # -- 预设场景 -----------------------------------------------------------
 
     @classmethod

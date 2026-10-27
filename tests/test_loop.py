@@ -122,6 +122,7 @@ def test_the_trace_file_is_written(settings, tmp_path):
 
 
 def test_repeating_an_identical_tool_call_is_blocked(settings, tmp_path):
+    settings.event_replanning = False
     queue = [plan_response("look around")]
     for _ in range(6):
         queue.append(tool_response("list_dir", path="."))
@@ -221,28 +222,26 @@ def test_prose_instead_of_a_tool_call_gets_one_nudge_then_stops(settings, tmp_pa
     assert result.summary == "Really, we are done"
 
 
-def test_an_unparseable_plan_falls_back_to_a_single_step(settings, tmp_path):
-    queue = [
-        LLMResponse(text="here is a plan, trust me"),
-        tool_response("write_file", path="a.py", content="1\n"),
-        observation(satisfied=True, verdict="finish"),
-        LLMResponse(text="done"),
-    ]
-    bus = EventBus()
-    warnings: list[str] = []
-    bus.subscribe(
-        lambda e: warnings.append(e.data.get("message", ""))
-        if e.type is EventType.WARNING
-        else None
+def test_an_invalid_plan_aborts_after_one_repair_attempt(settings, tmp_path):
+    llm = ScriptedClient(
+        queue=[
+            LLMResponse(text="here is a plan, trust me", usage=Usage(requests=1)),
+            LLMResponse(text='{"steps": []}', usage=Usage(requests=1)),
+        ]
     )
+    bus = EventBus()
 
-    result = agent_with(queue, settings, retriever=None).run(
+    result = Agent(settings=settings, llm=llm, retriever=None).run(
         "the task", workspace=tmp_path / "ws", bus=bus
     )
 
-    assert any("unparseable" in w or "usable JSON" in w for w in warnings)
-    assert result.plan is not None
-    assert len(result.plan.steps) == 1
+    assert result.status is RunStatus.ABORTED
+    assert result.completion_status == "unverified"
+    assert result.usage.requests == len(llm.calls) == 2
+    assert not (tmp_path / "ws" / "a.py").exists()
+    event_types = [event.type for event in bus.history()]
+    assert event_types.count(EventType.STRUCTURED_OUTPUT_INVALID) == 1
+    assert event_types.count(EventType.STRUCTURED_OUTPUT_EXHAUSTED) == 1
 
 
 def test_a_failed_tool_cannot_satisfy_a_step(settings, tmp_path):
@@ -405,20 +404,20 @@ def test_one_verified_tool_can_cover_the_adjacent_verification_step(settings, tm
     assert result.iterations == 2
 
 
-def test_unparseable_observer_cannot_satisfy_a_step(settings, tmp_path):
-    llm = ScriptedClient(queue=[
-        plan_response("write a file"),
-        tool_response("list_dir", path="."),
-        LLMResponse(text="it probably worked"),
-        tool_response("write_file", path="ok.py", content="1"),
-        observation(satisfied=True, verdict="finish"),
-        LLMResponse(text="verified"),
-    ])
-    result = Agent(settings=settings, llm=llm).run(
-        "write a file", workspace=tmp_path / "ws"
+def test_invalid_observer_aborts_after_one_repair_attempt(settings, tmp_path):
+    llm = ScriptedClient(
+        queue=[
+            plan_response("write a file"),
+            tool_response("list_dir", path="."),
+            LLMResponse(text="it probably worked"),
+            LLMResponse(text='{"summary": "missing fields"}'),
+        ]
     )
-    assert result.status is RunStatus.SUCCEEDED
-    assert result.iterations == 2
+    result = Agent(settings=settings, llm=llm).run("write a file", workspace=tmp_path / "ws")
+    assert result.status is RunStatus.ABORTED
+    assert result.completion_status == "unverified"
+    assert "StructuredOutputError" in (result.error or "")
+    assert not (tmp_path / "ws" / "ok.py").exists()
 
 
 def test_planning_cost_is_checked_before_starting_actor(settings, tmp_path):

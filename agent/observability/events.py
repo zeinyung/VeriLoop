@@ -49,6 +49,8 @@ class EventType(str, Enum):
     RETRIEVAL = "memory.retrieval"
     MEMORY_WRITE = "memory.write"
     LLM_CALL = "llm.call"
+    STRUCTURED_OUTPUT_INVALID = "structured_output.invalid"
+    STRUCTURED_OUTPUT_EXHAUSTED = "structured_output.exhausted"
     BUDGET = "run.budget"
     WARNING = "run.warning"
 

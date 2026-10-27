@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
-from langchain_core.messages import BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.tools import BaseTool
+from pydantic import BaseModel, ValidationError
 
 from agent.config import Settings
 from agent.context.budget import ContextBudget
+from agent.errors import StructuredOutputError
 from agent.graph.state import AgentState
 from agent.llm.base import LLMClient, LLMResponse
 from agent.memory.backend import MemoryBackend
@@ -17,6 +19,9 @@ from agent.observability.events import EventBus, EventType
 from agent.rag.retriever import Retriever
 from agent.tools.registry import ToolContext, ToolRegistry
 from agent.types import Usage
+
+StructuredModel = TypeVar("StructuredModel", bound=BaseModel)
+STRUCTURED_OUTPUT_ATTEMPTS = 2
 
 
 @dataclass
@@ -77,6 +82,74 @@ class ModelNode:
         response = self.d.llm.complete(
             system=system, messages=fitted, tools=tools, model=model
         )
+        self._emit_llm_call(label, model, response, plan.as_dict())
+        return response
+
+    def _call_structured(
+        self,
+        *,
+        system: str,
+        user: str,
+        label: str,
+        output_model: type[StructuredModel],
+        schema_name: str,
+        model: str | None = None,
+    ) -> tuple[StructuredModel, Usage]:
+        messages: list[BaseMessage] = [HumanMessage(content=user)]
+        schema = output_model.model_json_schema()
+        total = Usage()
+        issues: list[str] = []
+        for attempt in range(1, STRUCTURED_OUTPUT_ATTEMPTS + 1):
+            budget = ContextBudget(
+                window=self.d.settings.context_window,
+                output_reserve=self.d.settings.max_tokens,
+            )
+            fitted, plan = budget.fit(messages, system=system, response_schema=schema)
+            self.d.bus.emit(EventType.CONTEXT_BUDGET, phase=label, **plan.as_dict())
+            response = self.d.llm.complete_structured(
+                system=system,
+                messages=fitted,
+                schema_name=schema_name,
+                schema=schema,
+                model=model,
+            )
+            total += response.usage
+            self._emit_llm_call(label, model, response, plan.as_dict())
+            issues = _response_issues(response)
+            if not issues:
+                try:
+                    return output_model.model_validate_json(response.text), total
+                except ValidationError as exc:
+                    issues = _validation_issues(exc)
+            event = (
+                EventType.STRUCTURED_OUTPUT_INVALID
+                if attempt < STRUCTURED_OUTPUT_ATTEMPTS
+                else EventType.STRUCTURED_OUTPUT_EXHAUSTED
+            )
+            self.d.bus.emit(
+                event,
+                phase=label,
+                schema=schema_name,
+                attempt=attempt,
+                max_attempts=STRUCTURED_OUTPUT_ATTEMPTS,
+                issues=issues,
+            )
+            if attempt < STRUCTURED_OUTPUT_ATTEMPTS:
+                messages.extend(
+                    [
+                        AIMessage(content=response.text),
+                        HumanMessage(content=_repair_prompt(issues)),
+                    ]
+                )
+        raise StructuredOutputError(schema_name, STRUCTURED_OUTPUT_ATTEMPTS, issues)
+
+    def _emit_llm_call(
+        self,
+        label: str,
+        model: str | None,
+        response: LLMResponse,
+        budget: dict[str, Any],
+    ) -> None:
         self.d.bus.emit(
             EventType.LLM_CALL,
             phase=label,
@@ -86,8 +159,33 @@ class ModelNode:
             cache_read_tokens=response.usage.cache_read_tokens,
             usd=response.usage.usd,
             stop_reason=response.stop_reason,
-            context_tokens=plan.used,
-            context_dropped=plan.dropped,
-            context_budget=plan.as_dict(),
+            context_tokens=budget["used"],
+            context_dropped=budget["dropped"],
+            context_budget=budget,
         )
-        return response
+
+
+def _response_issues(response: LLMResponse) -> list[str]:
+    if response.tool_calls:
+        return ["response: unexpected tool calls"]
+    if response.stop_reason not in {"stop", "completed"}:
+        return [f"response: incomplete ({response.stop_reason})"]
+    return []
+
+
+def _validation_issues(error: ValidationError) -> list[str]:
+    issues: list[str] = []
+    for item in error.errors(include_url=False)[:8]:
+        location = ".".join(str(part) for part in item["loc"]) or "response"
+        issues.append(f"{location}: {item['msg']} [{item['type']}]")
+    return issues
+
+
+def _repair_prompt(issues: list[str]) -> str:
+    details = "\n".join(f"- {issue}" for issue in issues)
+    return (
+        "Your previous response did not satisfy the required JSON Schema.\n"
+        f"Validation errors:\n{details}\n"
+        "Return one corrected JSON object only. Preserve the intended decision and do not "
+        "add commentary or tool calls."
+    )

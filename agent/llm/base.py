@@ -53,6 +53,18 @@ class LLMClient(Protocol):
         temperature: float | None = None,
     ) -> LLMResponse: ...
 
+    def complete_structured(
+        self,
+        *,
+        system: str,
+        messages: list[BaseMessage],
+        schema_name: str,
+        schema: dict[str, Any],
+        model: str | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+    ) -> LLMResponse: ...
+
 
 def build_client(settings: Any | None = None) -> LLMClient:
     """配置 DeepSeek Key 时使用真实模型，否则保留离线演示。"""

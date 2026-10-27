@@ -11,10 +11,10 @@ from agent.graph.state import (
     step_requires_submission,
 )
 from agent.graph.verification import progress_from_observation
-from agent.llm.base import LLMResponse
+from agent.llm.structured import ObservationOutput
 from agent.observability.events import EventType
 from agent.types import Observation, Plan, RunStatus, StepStatus, ToolResult, Verdict
-from agent.utils import build_failure_brief, parse_json_object, truncate
+from agent.utils import build_failure_brief, truncate
 
 VERIFICATION_TOOLS = {"run_tests", "run_python", "run_command"}
 
@@ -58,24 +58,26 @@ class ObserveNode(ModelNode):
                           if not item.agent_initiated]
         prior_facts = recent_tool_facts(state, {r.call_id for r in results})
         failure_brief = build_failure_brief(state)
-        output = "\n\n".join(
+        tool_output = "\n\n".join(
             f"TOOL {r.tool} ({'succeeded' if r.ok else 'failed'})\n{r.truncated(3000)}"
             for r in results
         )
-        response = self._call(
+        decision, usage = self._call_structured(
             system=prompts.OBSERVER,
             user=prompts.observer_user(
                 step.description if step else state["task"],
                 ", ".join(r.tool for r in results),
                 all_ok,
-                output,
+                tool_output,
                 prior_verified,
                 prior_facts,
                 failure_brief,
             ),
             label="observe",
+            output_model=ObservationOutput,
+            schema_name="observation",
         )
-        observation = self._parse(response, step.id if step else None, results)
+        observation = self._observation_from(decision, step.id if step else None, results)
         # 此处只识别实际提交步骤；是否通过可信检查、是否完成由 gate 决定。
         submission_ready = (
             submitted
@@ -123,7 +125,7 @@ class ObserveNode(ModelNode):
         updates = AgentState(
             plan=plan,
             last_observation=observation,
-            usage=merge_usage(state, response.usage),
+            usage=merge_usage(state, usage),
             status=RunStatus.OBSERVING,
             history=note(state, f"observed: {truncate(observation.summary, 160)}"),
         )
@@ -143,30 +145,20 @@ class ObserveNode(ModelNode):
                 return False
         return found
 
-    def _parse(
-        self, response: LLMResponse, step_id: str | None, results: list[ToolResult]
+    @staticmethod
+    def _observation_from(
+        output: ObservationOutput, step_id: str | None, results: list[ToolResult]
     ) -> Observation:
-        payload = parse_json_object(response.text)
-        if not payload:
-            return Observation(
-                step_id=step_id,
-                summary=truncate(response.text or "observer returned nothing", 300),
-                step_satisfied=False,
-                concerns=["observer did not return usable JSON; completion is unverified"],
-            )
-        try:
-            verdict = Verdict(str(payload.get("verdict", "continue")).lower())
-        except ValueError:
-            verdict = Verdict.CONTINUE
-        satisfied = payload.get("step_satisfied") is True and all(r.ok for r in results)
+        verdict = Verdict(output.verdict)
+        satisfied = output.step_satisfied and all(r.ok for r in results)
         # 模型声称结束也不能越过工具失败或缺少证据的代码级约束。
         if verdict is Verdict.FINISH and not satisfied:
             verdict = Verdict.CONTINUE
         return Observation(
             step_id=step_id,
-            summary=str(payload.get("summary", "")).strip() or "(no summary)",
+            summary=output.summary,
             step_satisfied=satisfied,
             verdict=verdict,
-            evidence=[str(e) for e in payload.get("evidence", [])][:6],
-            concerns=[str(c) for c in payload.get("concerns", [])][:6],
+            evidence=output.evidence,
+            concerns=output.concerns,
         )

@@ -2,8 +2,8 @@
 
 口径（写进报告，不声称是 tokenizer 精确值）：
 - token 估算按字符数 / 4，中英混排只是近似；
-- 可用输入 = 窗口 − 输出预留 − 安全余量 − 系统指令与工具 schema 实占；
-- 系统指令 + 工具 schema 超过窗口 60% 直接报错，不静默截断系统指令；
+- 可用输入 = 窗口 − 输出预留 − 安全余量 − 系统指令、工具与响应 schema 实占；
+- 固定 schema 超过窗口 60% 直接报错，不静默截断系统指令；
 - 裁剪从最旧消息开始，遇到工具调用块会一并丢弃孤立的 ToolMessage，保持协议合法。
 """
 
@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
@@ -179,14 +180,30 @@ class ContextBudget:
         if self.safety is None:
             self.safety = max(SAFETY_FLOOR, self.window // 64)
 
-    def fixed_tokens(self, system: str, tools: list[BaseTool] | None) -> int:
-        return estimate_tokens(system) + tool_schema_tokens(tools)
+    def fixed_tokens(
+        self,
+        system: str,
+        tools: list[BaseTool] | None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> int:
+        schema_tokens = (
+            estimate_tokens(json.dumps(response_schema, ensure_ascii=False))
+            if response_schema
+            else 0
+        )
+        return estimate_tokens(system) + tool_schema_tokens(tools) + schema_tokens
 
-    def validate(self, *, system: str, tools: list[BaseTool] | None) -> None:
-        fixed = self.fixed_tokens(system, tools)
+    def validate(
+        self,
+        *,
+        system: str,
+        tools: list[BaseTool] | None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> None:
+        fixed = self.fixed_tokens(system, tools, response_schema)
         if fixed > self.window * SYSTEM_SHARE_LIMIT:
             raise ConfigError(
-                f"system prompt + tool schema occupy about {fixed} tokens, over "
+                f"system prompt + schemas occupy about {fixed} tokens, over "
                 f"{SYSTEM_SHARE_LIMIT:.0%} of the {self.window}-token window; "
                 "shrink the prompt or the tool schema instead of truncating it silently"
             )
@@ -197,9 +214,10 @@ class ContextBudget:
         *,
         system: str = "",
         tools: list[BaseTool] | None = None,
+        response_schema: dict[str, Any] | None = None,
     ) -> tuple[list[BaseMessage], BudgetPlan]:
-        self.validate(system=system, tools=tools)
-        fixed = self.fixed_tokens(system, tools)
+        self.validate(system=system, tools=tools, response_schema=response_schema)
+        fixed = self.fixed_tokens(system, tools, response_schema)
         available = max(0, self.window - self.output_reserve - (self.safety or 0) - fixed)
         kept: list[BaseMessage] = []
         used = 0

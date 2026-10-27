@@ -12,9 +12,10 @@ from agent.graph.nodes.common import ModelNode, over_budget
 from agent.graph.replan_policy import ReplanTrigger, record_tool_outcomes
 from agent.graph.state import AgentState, CachedRecovery, merge_usage, note
 from agent.graph.verification import ProgressSignal, RecoveryDecision
+from agent.llm.structured import RecoveryOutput
 from agent.observability.events import EventType
 from agent.types import ToolCall, Usage, Verdict
-from agent.utils import parse_json_object, truncate
+from agent.utils import truncate
 
 RECOVERY_SYSTEM = """You are the RECOVERY_JUDGE. Reassess the current failure without tools.
 Return only JSON with decision (continue, retry, adjust, replan) and one sentence reason.
@@ -148,12 +149,13 @@ class RecoveryJudge(ModelNode):
         stop = terminal_reason(state, self.d.settings)
         if stop:
             return AgentState(program_stop_reason=stop, recovery_decision=None)
-        cache = dict(state.get("recovery_cache", {}))
+        cache: dict[str, CachedRecovery] = dict(state.get("recovery_cache", {}))
         judged = list(state.get("recovery_judgements", []))
         usage = Usage()
         cached = trigger.trigger_key in cache
+        outcome: CachedRecovery
         if cached:
-            outcome = dict(cache[trigger.trigger_key])
+            outcome = cache[trigger.trigger_key]
         elif len(judged) >= self.d.settings.max_judgements:
             outcome = CachedRecovery(
                 decision=RecoveryDecision.CONTINUE,
@@ -179,13 +181,14 @@ class RecoveryJudge(ModelNode):
                     give_up_suggested=False,
                 )
             else:
-                response = self._call(
+                output, usage = self._call_structured(
                     system=RECOVERY_SYSTEM,
                     user=self._input(state, trigger),
                     label="recovery_judge",
+                    output_model=RecoveryOutput,
+                    schema_name="recovery_decision",
                 )
-                usage = response.usage
-                outcome = self._parse(response.text, bool(response.tool_calls))
+                outcome = self._outcome_from(output)
             cache[trigger.trigger_key] = outcome
             judged.append(trigger.trigger_key)
         decision = outcome["decision"]
@@ -234,25 +237,16 @@ class RecoveryJudge(ModelNode):
         )
 
     @staticmethod
-    def _parse(text: str, has_tools: bool) -> CachedRecovery:
-        payload = parse_json_object(text) or {}
-        raw = str(payload.get("decision", "")).lower()
-        reason = truncate(str(payload.get("reason", "")).strip(), 300)
-        if has_tools or raw not in {item.value for item in RecoveryDecision} or not reason:
+    def _outcome_from(output: RecoveryOutput) -> CachedRecovery:
+        if output.decision == RecoveryDecision.GIVE_UP.value:
             return CachedRecovery(
                 decision=RecoveryDecision.CONTINUE,
-                reason="Unusable judgement; continue gathering evidence.",
-                give_up_suggested=False,
-            )
-        if raw == RecoveryDecision.GIVE_UP.value:
-            return CachedRecovery(
-                decision=RecoveryDecision.CONTINUE,
-                reason=reason,
+                reason=output.reason,
                 give_up_suggested=True,
             )
         return CachedRecovery(
-            decision=RecoveryDecision(raw),
-            reason=reason,
+            decision=RecoveryDecision(output.decision),
+            reason=output.reason,
             give_up_suggested=False,
         )
 

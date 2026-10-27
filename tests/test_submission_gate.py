@@ -357,7 +357,15 @@ def test_tool001_four_turn_reproduction_succeeds_with_trusted_input(
         return LLMResponse(tool_calls=[ToolCall(name=name, arguments=arguments)])
 
     def observation(satisfied: bool) -> LLMResponse:
-        return LLMResponse(text=json.dumps({"summary": "checked", "step_satisfied": satisfied}))
+            return LLMResponse(
+                text=json.dumps(
+                    {
+                        "summary": "checked",
+                        "step_satisfied": satisfied,
+                        "verdict": "continue",
+                    }
+                )
+            )
 
     script = [
         LLMResponse(
