@@ -7,6 +7,7 @@ import pytest
 from langchain_core.messages import HumanMessage
 from pydantic import ValidationError
 
+from agent import prompts
 from agent.context.budget import ContextBudget
 from agent.llm.base import LLMResponse
 from agent.llm.deepseek_client import DeepSeekClient
@@ -136,3 +137,11 @@ def test_local_validation_is_strict_and_schema_counts_against_context_budget():
     )
     assert structured.system_tokens > plain.system_tokens
     assert structured.available < plain.available
+
+
+def test_plan_schema_matches_prompt_step_bounds():
+    steps = PlanOutput.model_json_schema()["properties"]["steps"]
+
+    assert steps["minItems"] == 1
+    assert steps["maxItems"] == 8
+    assert "Between 1 and 8 steps" in prompts.PLANNER

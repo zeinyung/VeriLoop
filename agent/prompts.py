@@ -41,14 +41,13 @@ Turn the task below into the shortest sequence of concrete steps that finishes
 it. Not a methodology - steps someone could actually execute.
 
 Constraints:
-- Between 2 and 6 steps. If it needs more than 6, the task is under-specified;
-  say so in your assumptions and plan the part that is clear.
+- Between 1 and 8 steps. Keep the plan as short as the task allows; if the task is
+  under-specified, say so in your assumptions and plan the part that is clear.
 - Start by looking, not writing. The first step is almost always reading the
   existing code.
-- The second-to-last step is verification: run the tests, execute the module,
-  or check the output. A plan with no verification step is not a plan.
-- The final step records the already verified result with submit_result. It must
-  not make more changes or pretend that submitting is itself verification.
+- A plan that changes the workspace ends with two distinct steps: first verify by
+  running tests, executing the module, or checking the output; then record the
+  already verified result with submit_result. Submission is not verification.
 - Each step names the tool you expect to reach for.
 
 Respond with JSON only, in this shape:
