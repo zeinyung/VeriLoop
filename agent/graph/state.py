@@ -210,6 +210,8 @@ def plan_requires_submission(plan: Plan | None) -> bool:
 
 def as_dict(state: AgentState) -> dict[str, Any]:
     plan = state.get("plan")
+    completion = state.get("completion")
+    replan_snapshot = state.get("replan_snapshot")
     return {
         "run_id": state.get("run_id"),
         "task": state.get("task"),
@@ -222,8 +224,7 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "artifacts": state.get("artifacts", []),
         "usage": state.get("usage", Usage()).model_dump(),
         "error": state.get("error"),
-        "completion": (state["completion"].model_dump(mode="json")
-                       if state.get("completion") else None),
+        "completion": completion.model_dump(mode="json") if completion is not None else None,
         "workspace_version": state.get("workspace_version", 0),
         "workspace_digest": state.get("workspace_digest", ""),
         "evidence": [item.model_dump(mode="json") for item in state.get("evidence", [])],
@@ -247,8 +248,7 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "files_changed_since_step": state.get("files_changed_since_step", False),
         "last_success_tool_seq": state.get("last_success_tool_seq", 0),
         "digest_history": state.get("digest_history", []),
-        "replan_snapshot": (dict(state["replan_snapshot"])
-                            if state.get("replan_snapshot") is not None else None),
+        "replan_snapshot": dict(replan_snapshot) if replan_snapshot is not None else None,
         "recovery_trigger": (vars(state["recovery_trigger"])
                              if state.get("recovery_trigger") else None),
         "recovery_results": [result.model_dump(mode="json")

@@ -255,12 +255,12 @@ class Agent:
         self, run_id: str, task: str, final: dict[str, Any], started: float
     ) -> RunResult:
         state = cast(AgentState, final)  # LangGraph 返回合并后的状态字典
+        completion = state.get("completion")
         return RunResult(
             run_id=run_id,
             task=task,
             status=state.get("status", RunStatus.FAILED),
-            completion_status=(state["completion"].status
-                               if state.get("completion") else "unverified"),
+            completion_status=completion.status if completion is not None else "unverified",
             summary=state.get("summary", ""),
             iterations=state.get("iterations", 0),
             plan=state.get("plan"),

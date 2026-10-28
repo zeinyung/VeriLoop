@@ -65,7 +65,7 @@ def _snapshot(state: AgentState) -> ReplanSnapshot:
     previous = state.get("replan_snapshot")
     iteration = state.get("iterations", 0)
     if previous is not None and iteration <= previous["iteration"]:
-        return dict(previous)
+        return previous.copy()
     plan = state.get("plan")
     step = plan.current if plan else None
     step_id = step.id if step else None
@@ -94,14 +94,20 @@ def _snapshot(state: AgentState) -> ReplanSnapshot:
         "iteration": iteration,
         "step_id": step_id,
         "step_evidence_version": (
-            previous["step_evidence_version"] if same_step else evidence_version
+            previous["step_evidence_version"]
+            if previous is not None and same_step
+            else evidence_version
         ),
         "evidence_count": evidence_count,
         "evidence_ids": evidence_ids,
         "workspace_version": state.get("workspace_version", 0),
         "step_progress_version": state.get("step_progress_version", 0),
         "success_tool_seq": success_seq,
-        "stagnant_rounds": ((previous["stagnant_rounds"] if same_step else 0) + 1 if quiet else 0),
+        "stagnant_rounds": (
+            (previous["stagnant_rounds"] if previous is not None and same_step else 0) + 1
+            if quiet
+            else 0
+        ),
     }
 
 

@@ -18,6 +18,7 @@ class SummariseNode(ModelNode):
         outcome = state.get("error") or status.value
         summary = state.get("summary", "")
         usage = state.get("usage", Usage())
+        completion = state.get("completion")
         if not summary:
             if over_budget(state, self.d.settings) or state.get("error"):
                 summary = submitted.get("summary") or outcome
@@ -37,8 +38,7 @@ class SummariseNode(ModelNode):
             summary=summary,
             iterations=state.get("iterations", 0),
             usd=usage.usd,
-            completion_status=(state["completion"].status
-                               if state.get("completion") else "unverified"),
+            completion_status=completion.status if completion is not None else "unverified",
         )
         return AgentState(
             summary=summary,
