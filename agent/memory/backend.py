@@ -10,9 +10,11 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypeAlias, runtime_checkable
 
 from agent.types import MemoryRecord
+
+MemoryRecordList: TypeAlias = list[MemoryRecord]
 
 VALID_KINDS = {"lesson", "fact", "preference", "failure"}
 VALID_STATUSES = {
@@ -59,7 +61,7 @@ class MemoryBackend(Protocol):
         scope: dict[str, Any] | None = None,
         statuses: Sequence[str] | None = None,
         limit: int = 20,
-    ) -> list[MemoryRecord]: ...
+    ) -> MemoryRecordList: ...
 
     def search(
         self,
@@ -69,7 +71,7 @@ class MemoryBackend(Protocol):
         kinds: Sequence[str] | None = None,
         scope: dict[str, Any] | None = None,
         statuses: Sequence[str] | None = None,
-    ) -> list[MemoryRecord]: ...
+    ) -> MemoryRecordList: ...
 
     def update(
         self,

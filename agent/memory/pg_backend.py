@@ -13,7 +13,7 @@ import time
 import uuid
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeAlias
 
 from agent.memory import db
 from agent.memory.backend import (
@@ -28,6 +28,9 @@ from agent.types import MemoryRecord
 log = logging.getLogger(__name__)
 
 DEFAULT_STATUSES = ("active",)
+MemoryRecordList: TypeAlias = list[MemoryRecord]
+WhereClauses: TypeAlias = list[str]
+QueryParameters: TypeAlias = list[Any]
 
 
 class PgMemoryBackend:
@@ -103,7 +106,7 @@ class PgMemoryBackend:
         scope: dict[str, Any] | None = None,
         statuses: Sequence[str] | None = None,
         limit: int = 20,
-    ) -> list[MemoryRecord]:
+    ) -> MemoryRecordList:
         sql = (
             "SELECT id, kind, text, metadata, EXTRACT(EPOCH FROM created_at) "
             "FROM memories"
@@ -134,7 +137,7 @@ class PgMemoryBackend:
         kinds: Sequence[str] | None = None,
         scope: dict[str, Any] | None = None,
         statuses: Sequence[str] | None = None,
-    ) -> list[MemoryRecord]:
+    ) -> MemoryRecordList:
         vector = db.vector_literal(self.embedder.embed([query])[0])
         where, params = self._filters(scope, statuses or DEFAULT_STATUSES)
         if kinds:
@@ -222,7 +225,7 @@ class PgMemoryBackend:
             "by_status": by_status,
         }
 
-    def _touch(self, ids: list[str]) -> None:
+    def _touch(self, ids: Sequence[str]) -> None:
         with db.connect(self.url) as conn:
             conn.execute(
                 "UPDATE memories SET use_count = use_count + 1, last_used_at = now() "
@@ -233,9 +236,9 @@ class PgMemoryBackend:
     @staticmethod
     def _filters(
         scope: dict[str, Any] | None, statuses: Sequence[str] | None
-    ) -> tuple[list[str], list[Any]]:
-        where: list[str] = []
-        params: list[Any] = []
+    ) -> tuple[WhereClauses, QueryParameters]:
+        where: WhereClauses = []
+        params: QueryParameters = []
         if statuses:
             where.append("status = ANY(%s)")
             params.append(list(statuses))

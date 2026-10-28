@@ -18,7 +18,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypeAlias, runtime_checkable
 
 from agent.memory import db
 from agent.memory.backend import MemoryBackend, content_hash
@@ -26,6 +26,8 @@ from agent.memory.embeddings import Embedder, cosine
 from agent.types import MemoryRecord
 
 log = logging.getLogger(__name__)
+
+MemoryRecordList: TypeAlias = list[MemoryRecord]
 
 VALID_KINDS = {"lesson", "fact", "preference", "failure"}
 HALF_LIFE_DAYS = 45.0
@@ -110,7 +112,7 @@ class InMemoryStore:
     def list(
         self, *, scope: dict[str, Any] | None = None,
         statuses: Sequence[str] | None = None, limit: int = 20,
-    ) -> list[MemoryRecord]:
+    ) -> MemoryRecordList:
         rows = sorted(self._rows.values(), key=lambda row: row["created_at"], reverse=True)
         return [self._record(row) for row in rows if self._matches(row, scope, statuses)][:limit]
 
@@ -151,7 +153,7 @@ class InMemoryStore:
     def search(self, query: str, k: int = 5,
                kinds: Sequence[str] | None = None, *,
                scope: dict[str, Any] | None = None,
-               statuses: Sequence[str] | None = None) -> list[MemoryRecord]:
+               statuses: Sequence[str] | None = None) -> MemoryRecordList:
         if not self._rows:
             return []
         qvec = self.embedder.embed([query])[0]
@@ -170,7 +172,7 @@ class InMemoryStore:
             row["use_count"] += 1
         return [self._record(row, score) for score, row in top]
 
-    def recent(self, limit: int = 20) -> list[MemoryRecord]:
+    def recent(self, limit: int = 20) -> MemoryRecordList:
         rows = sorted(self._rows.values(), key=lambda r: r["created_at"], reverse=True)
         return [
             MemoryRecord(id=r["id"], kind=r["kind"], text=r["text"],

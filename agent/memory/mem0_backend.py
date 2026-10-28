@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeAlias
 from urllib.parse import urlsplit
 
 from agent.errors import StoreError
@@ -20,6 +20,8 @@ from agent.memory.embeddings import Embedder
 from agent.types import MemoryRecord
 
 log = logging.getLogger(__name__)
+
+MemoryRecordList: TypeAlias = list[MemoryRecord]
 
 
 class Mem0Backend:
@@ -136,7 +138,7 @@ class Mem0Backend:
         scope: dict[str, Any] | None = None,
         statuses: Sequence[str] | None = None,
         limit: int = 20,
-    ) -> list[MemoryRecord]:
+    ) -> MemoryRecordList:
         filters = self._filters(scope, statuses)
         result = self._memory.get_all(filters=filters or None, top_k=max(limit, 1))
         records = [self._record(row) for row in (result or {}).get("results", [])]
@@ -154,7 +156,7 @@ class Mem0Backend:
         kinds: Sequence[str] | None = None,
         scope: dict[str, Any] | None = None,
         statuses: Sequence[str] | None = None,
-    ) -> list[MemoryRecord]:
+    ) -> MemoryRecordList:
         active = tuple(statuses) if statuses else ("active",)
         filters = self._filters(scope, active)
         result = self._memory.search(
@@ -216,7 +218,7 @@ class Mem0Backend:
             "collection": self.collection,
         }
 
-    def _touch(self, records: list[MemoryRecord]) -> None:
+    def _touch(self, records: MemoryRecordList) -> None:
         now = datetime.now(UTC).isoformat(timespec="seconds")
         for record in records:
             merged = {

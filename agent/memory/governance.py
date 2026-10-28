@@ -120,7 +120,7 @@ class MemoryGovernance:
         stability: str | None = None,
     ) -> str:
         """M1 校验 → M2 去重 → M4 覆盖 → 写候选/激活记录。"""
-        if not (scope or {}).get("project"):
+        if scope is None or not scope.get("project"):
             raise ValueError("M1: memory writes require scope.project")
         if source not in VALID_SOURCES:
             raise ValueError(f"M1: source must be one of {sorted(VALID_SOURCES)}")
