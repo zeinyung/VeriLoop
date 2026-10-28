@@ -158,6 +158,11 @@ Actor 和 Observe 更新计划前复制对象，避免原地修改传入状态�
 
 ## 记忆治理
 
+长期记忆写入流水线的目标设计、身份分类、失败语义、实施拆分与验收矩阵见
+[`docs/long-term-memory-write-architecture.md`](long-term-memory-write-architecture.md)。该文档明确区分
+当前已实现的 M1–M9 治理与尚待实施的事件预筛、Structured Outputs 候选提取、
+Subject Resolver 和 Memory Write Gate。
+
 默认后端是 `mem0 + tei`，TEI 不可用即启动失败；`pg + hashing` 仅显式选择。
 Mem0 与本项目都用 `memories` 表名，因此使用独立数据库 `aca_mem0` 并在启动时
 校验表归属。
