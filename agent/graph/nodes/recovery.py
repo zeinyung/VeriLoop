@@ -1,4 +1,4 @@
-"""轻量恢复裁决、结果缓存与程序终止；模型建议不拥有终止权。"""
+"""恢复裁决、结果缓存与程序终止；模型建议不拥有终止权。"""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
 
-from agent.graph.nodes.common import ModelNode, over_budget
+from agent.graph.nodes.common import Deps, ModelNode, over_budget
 from agent.graph.replan_policy import ReplanTrigger, record_tool_outcomes
 from agent.graph.state import AgentState, CachedRecovery, merge_usage, note
 from agent.graph.verification import ProgressSignal, RecoveryDecision
 from agent.llm.structured import RecoveryOutput
 from agent.observability.events import EventType
-from agent.types import ToolCall, Usage, Verdict
+from agent.types import StepStatus, ToolCall, Usage, Verdict
 from agent.utils import truncate
 
 RECOVERY_SYSTEM = """You are the RECOVERY_JUDGE. Reassess the current failure without tools.
@@ -40,10 +40,12 @@ def record_tool_batch(state: AgentState) -> AgentState:
     )
     if message is None:
         return {}
-    calls = [
-        ToolCall(id=call["id"], name=call["name"], arguments=call["args"])
-        for call in message.tool_calls
-    ]
+    calls: list[ToolCall] = []
+    for raw_call in message.tool_calls:
+        call = dict(raw_call)
+        calls.append(
+            ToolCall(id=call["id"], name=call["name"], arguments=call["args"])
+        )
     results = state.get("last_results", [])
     counts = record_tool_outcomes(state.get("consecutive_failures", {}), calls, results)
     deny = state.get("hard_deny", False)
@@ -285,3 +287,37 @@ class RecoveryJudge(ModelNode):
             },
             ensure_ascii=False,
         )
+
+
+class RecoveryNode:
+    """执行恢复裁决，并把可重试的失败步骤恢复为活动状态。"""
+
+    def __init__(self, deps: Deps) -> None:
+        self.judge = RecoveryJudge(deps)
+
+    def __call__(self, state: AgentState) -> AgentState:
+        updates = self.judge(state)
+        if updates.get("recovery_decision") not in {
+            RecoveryDecision.RETRY,
+            RecoveryDecision.ADJUST,
+        }:
+            return updates
+        observation = state.get("last_observation")
+        if observation is None or not state.get("plan"):
+            return updates
+        plan = state["plan"].model_copy(deep=True)
+        for step in plan.steps:
+            if step.id == observation.step_id and step.status is StepStatus.FAILED:
+                step.status = StepStatus.ACTIVE
+                updates["plan"] = plan
+        return updates
+
+
+__all__ = [
+    "RecoveryJudge",
+    "RecoveryNode",
+    "record_terminal_round",
+    "record_tool_batch",
+    "terminal_by_program",
+    "terminal_reason",
+]

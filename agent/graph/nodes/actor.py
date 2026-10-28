@@ -1,10 +1,15 @@
-"""Actor 只请求模型并记录 AIMessage，不再执行工具或拼接供应商消息块。"""
+"""Actor 请求模型、记录轮次，并为可能的工具审批建立快照。"""
+
+import time
 
 from langchain_core.messages import HumanMessage
 
 from agent import prompts
+from agent.graph.nodes.approval import preference_approval_targets
 from agent.graph.nodes.common import ModelNode
+from agent.graph.nodes.recovery import record_terminal_round
 from agent.graph.state import AgentState, merge_usage, note
+from agent.graph.verification import ProgressSignal
 from agent.observability.events import EventType
 from agent.types import RunStatus, StepStatus
 from agent.utils import truncate
@@ -46,6 +51,12 @@ class ActorNode(ModelNode):
         )
         if message.tool_calls:
             updates["idle_turns"] = 0
+            updates["approval_deadline_at"] = (
+                time.time() + self.d.settings.approval_timeout_s
+            )
+            updates["preference_approval_targets"] = preference_approval_targets(
+                message, self.d
+            )
             return updates
         idle = state.get("idle_turns", 0) + 1
         updates["idle_turns"] = idle
@@ -54,13 +65,22 @@ class ActorNode(ModelNode):
             updates["history"] = note(
                 state, "stopped calling tools without verified completion"
             )
-            return updates
-        updates["messages"] = [
-            message,
-            HumanMessage(
-                content="You did not call a tool. If the task is finished, call submit_result "
-                "with what you did and how you verified it. Otherwise call the next tool."
-            ),
-        ]
-        updates["history"] = note(state, "no tool call - nudged the agent back to the plan")
+        else:
+            updates["messages"] = [
+                message,
+                HumanMessage(
+                    content="You did not call a tool. If the task is finished, call submit_result "
+                    "with what you did and how you verified it. Otherwise call the next tool."
+                ),
+            ]
+            updates["history"] = note(
+                state, "no tool call - nudged the agent back to the plan"
+            )
+
+        # Prose 轮不经过 Observer/gate；清空轮次信号，禁止复用旧正进展。
+        updates["progress"] = ProgressSignal()
+        updates.update(record_terminal_round(AgentState(**{**state, **updates})))
+        # 空响应不能抹掉已有摘要；两次 prose 本身不再拥有终止力。
+        if not updates.get("summary") and state.get("summary"):
+            updates["summary"] = state["summary"]
         return updates

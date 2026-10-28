@@ -11,8 +11,8 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from agent.graph.nodes import Deps, Nodes
+from agent.graph.nodes.approval import approval
 from agent.graph.nodes.common import ModelNode
-from agent.graph.nodes.tools import approval
 from agent.graph.state import initial_state
 from agent.graph.verification import CheckSpec, CompletionGate, run_check
 from agent.llm.scripted import ScriptedClient
@@ -330,7 +330,7 @@ def test_fake_approval_trace_records_risk_request_and_resolution(
         requests.append(payload)
         return {"approved": False, "reason": "reviewer denied"}
 
-    monkeypatch.setattr("agent.graph.nodes.tools.interrupt", fake_interrupt)
+    monkeypatch.setattr("agent.graph.nodes.approval.interrupt", fake_interrupt)
     with TraceWriter(ctx.run_id, ctx.settings.trace_dir) as trace:
         trace.attach(bus)
         outcome = approval(state, deps)
@@ -388,7 +388,7 @@ def test_failed_run_trace_reconstructs_step_check_risk_and_approval(
         "args": {"path": "requirements.txt", "content": API_KEY},
     }])]
     monkeypatch.setattr(
-        "agent.graph.nodes.tools.interrupt",
+        "agent.graph.nodes.approval.interrupt",
         lambda payload: {"approved": False, "reason": "reviewer denied"},
     )  # fake reviewer; the check below runs real pytest.
     gate_state = initial_state(ctx.run_id, "trace failed run")

@@ -27,11 +27,16 @@ Actor 未返回工具调用时先提醒，连续两次未调用则结束运行�
 - `graph/nodes/common.py`：依赖契约、统一模型调用与预算规则。
 - `ground.py`：召回长期记忆、检索知识库。
 - `planning.py`：初次规划、重规划和计划解析。
-- `actor.py`：请求模型，返回工具调用，不直接执行工具。
-- `tools.py`：工具执行策略、标准 ToolNode 调用及结果汇总。
+- `actor.py`：请求模型、记录轮次并建立工具审批快照，不直接执行工具。
+- `approval.py`：风险分级、偏好绑定复核与人工审批暂停。
+- `tools.py`：标准 ToolNode 调用、intent 恢复及结果汇总。
 - `observe.py`：独立观察本轮全部工具结果并推进计划。
+- `completion.py`：可信完成门、重规划触发与最终检查。
+- `recovery.py`：恢复裁决、工具结果计数与程序终止条件。
+- `lifecycle.py`：运行初始化与终止状态落盘。
 - `summarise.py`：根据状态和证据生成运行报告。
-- `graph/builder.py`：节点装配、条件边与终止路由。
+- `graph/routing.py`：无副作用的条件路由规则。
+- `graph/builder.py`：只声明节点、边与 checkpointer 装配。
 
 `plan` 和 `replan` 共用解析与状态处理，因此放在同一个规划模块。
 

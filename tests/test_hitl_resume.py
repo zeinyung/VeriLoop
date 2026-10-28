@@ -15,7 +15,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.types import Command
 
 from agent.graph.nodes import Deps, Nodes
-from agent.graph.nodes.tools import approval, preference_approval_targets
+from agent.graph.nodes.approval import approval, preference_approval_targets
 from agent.graph.state import AgentState, initial_state
 from agent.llm.scripted import ScriptedClient
 from agent.memory.governance import run_governance, run_scope
@@ -38,7 +38,7 @@ from langgraph.types import Command
 
 from agent.config import Settings
 from agent.graph.nodes import Deps, Nodes
-from agent.graph.nodes.tools import approval
+from agent.graph.nodes.approval import approval
 from agent.graph.state import AgentState, initial_state
 from agent.llm.scripted import ScriptedClient
 from agent.observability.events import EventBus

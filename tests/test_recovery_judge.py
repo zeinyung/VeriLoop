@@ -12,7 +12,7 @@ import pytest
 from agent.errors import StructuredOutputError
 from agent.graph.builder import build_graph
 from agent.graph.nodes import Deps
-from agent.graph.recovery import (
+from agent.graph.nodes.recovery import (
     RecoveryJudge,
     record_terminal_round,
     record_tool_batch,
@@ -595,7 +595,7 @@ def test_deadline_crossed_by_actor_refuses_every_requested_tool(ctx, settings):
 
     real_time = time.time
     with patch(
-        "agent.graph.recovery.time.time",
+        "agent.graph.nodes.recovery.time.time",
         side_effect=lambda: (
             real_time() + 2000 if ctx.scratch.get("test_deadline_crossed") else real_time()
         ),

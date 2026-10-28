@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import time
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,13 +15,13 @@ from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
 from agent.errors import ToolError
-from agent.graph.nodes.common import Deps, over_budget
+from agent.graph.nodes.approval import preference_binding_error
+from agent.graph.nodes.common import Deps
+from agent.graph.nodes.recovery import record_tool_batch, terminal_reason
 from agent.graph.state import AgentState, note
 from agent.graph.verification import collect_submission_candidate, workspace_locked_tools
-from agent.memory.governance import run_governance, run_scope
 from agent.observability.events import EventType
 from agent.observability.tracing import redact
-from agent.policy.risk import RiskPolicy, classify
 from agent.tools.filesystem import file_intent
 from agent.tools.knowledge import submission_already_recorded
 from agent.types import ToolResult
@@ -33,111 +32,6 @@ _FILE_WRITES = {"write_file", "edit_file", "append_file"}
 _INTENT_TOOLS = _FILE_WRITES | {
     "submit_result", "remember", "run_command", "run_python", "run_tests",
 }
-_PREFERENCE_CHANGED = "user preference changed since tool call; request fresh approval"
-
-
-def _preference_subject(call: dict[str, Any]) -> str | None:
-    if call["name"] != "remember" or call["args"].get("kind") != "preference":
-        return None
-    return str(call["args"].get("subject") or "").strip() or None
-
-
-def _active_preference_id(subject: str, deps: Deps) -> str | None:
-    governed = run_governance(deps.ctx)
-    return (governed.active_user_preference_id(scope=run_scope(deps.ctx), subject=subject)
-            if governed is not None else None)
-
-
-def preference_approval_targets(message: AIMessage, deps: Deps) -> dict[str, str | None]:
-    """Bind each preference call to the user record visible before the checkpoint."""
-    return {call["id"]: _active_preference_id(subject, deps)
-            for call in message.tool_calls
-            if (subject := _preference_subject(call)) is not None}
-
-
-def _preference_binding_error(call: dict[str, Any], state: AgentState, deps: Deps) -> str | None:
-    subject = _preference_subject(call)
-    if subject is None:
-        return None
-    targets = state.get("preference_approval_targets", {})
-    if call["id"] not in targets:
-        return "preference approval target missing from checkpoint"
-    if _active_preference_id(subject, deps) != targets[call["id"]]:
-        return _PREFERENCE_CHANGED
-    return None
-
-
-def approval(state: AgentState, deps: Deps) -> AgentState:
-    """Classify calls and pause for consent; never invoke a tool here."""
-    message = state["messages"][-1]
-    if not isinstance(message, AIMessage):
-        raise TypeError("approval requires an AIMessage")
-    policy = RiskPolicy(
-        timeout_threshold_s=deps.settings.shell_timeout,
-        disk_quota_bytes=deps.settings.max_file_bytes,
-        sensitive_files_masked=not bool(deps.ctx.workspace.sensitive_files()),
-    )
-    refusals: dict[str, str] = {}
-    deadline = state.get("approval_deadline_at")
-    for call in message.tool_calls:
-        binding_error = _preference_binding_error(call, state, deps)
-        if binding_error is not None:
-            refusals[call["id"]] = binding_error
-            deps.bus.emit(
-                EventType.RISK_DECISION, call_id=call["id"], tool=call["name"],
-                level="deny", reasons=[binding_error],
-            )
-            if state.get("preference_approval_targets", {}).get(call["id"]) is not None:
-                deps.bus.emit(
-                    EventType.APPROVAL_RESOLVED, call_id=call["id"],
-                    tool=call["name"], decision="denied", reason=binding_error,
-                    expires_at=deadline,
-                )
-            continue
-        call_policy = policy
-        if _preference_subject(call) is not None:
-            call_policy = replace(policy, overrides_user_preference=(
-                state["preference_approval_targets"][call["id"]] is not None
-            ))
-        risk = classify(call["name"], call["args"], deps.ctx.workspace.root, call_policy)
-        deps.bus.emit(
-            EventType.RISK_DECISION, call_id=call["id"], tool=call["name"],
-            level=risk.level, reasons=list(risk.reasons),
-        )
-        if risk.level == "deny":
-            refusals[call["id"]] = "; ".join(risk.reasons)
-        elif risk.level == "approve":
-            if deadline is not None and time.time() >= deadline:
-                refusals[call["id"]] = "approval expired"
-                deps.bus.emit(
-                    EventType.APPROVAL_RESOLVED, call_id=call["id"],
-                    tool=call["name"], decision="expired",
-                    reason=refusals[call["id"]], expires_at=deadline,
-                )
-                continue
-            deps.bus.emit(
-                EventType.APPROVAL_REQUESTED, call_id=call["id"],
-                tool=call["name"], level=risk.level,
-                reasons=list(risk.reasons), expires_at=deadline,
-            )
-            decision = interrupt({
-                "call_id": call["id"], "tool": call["name"], "args": call["args"],
-                "risk": {"level": risk.level, "reasons": list(risk.reasons)},
-                "expires_at": deadline,
-            })
-            if not isinstance(decision, dict) or decision.get("approved") is not True:
-                reason = (
-                    decision.get("reason", "denied by reviewer")
-                    if isinstance(decision, dict) else "invalid approval response"
-                )
-                refusals[call["id"]] = str(reason)
-            deps.bus.emit(
-                EventType.APPROVAL_RESOLVED, call_id=call["id"],
-                tool=call["name"],
-                decision="denied" if call["id"] in refusals else "approved",
-                reason=refusals.get(call["id"]), expires_at=deadline,
-            )
-    return AgentState(approval_refusals=refusals)
 
 
 class ToolExecutionNode:
@@ -273,10 +167,12 @@ class ToolExecutionNode:
         message = state["messages"][-1]
         if not isinstance(message, AIMessage):
             raise TypeError("the tools node requires an AIMessage")
+        reason = terminal_reason(state, self.d.settings, check_iterations=False)
+        if reason is not None:
+            return self._terminal_refusal(message, reason)
         seen = dict(state.get("seen_calls", {}))
         messages: list[AnyMessage] = []
         results: list[ToolResult] = []
-        reason = over_budget(state, self.d.settings, check_iterations=False)
         refusals = state.get("approval_refusals", {})
         for raw_call in message.tool_calls:
             call: dict[str, Any] = dict(raw_call)
@@ -295,10 +191,8 @@ class ToolExecutionNode:
             )
             if call["id"] in refusals:
                 result = self._refused(call, refusals[call["id"]])
-            elif binding_error := _preference_binding_error(call, state, self.d):
+            elif binding_error := preference_binding_error(call, state, self.d):
                 result = self._refused(call, binding_error)
-            elif reason:
-                result = self._refused(call, reason)
             elif seen[key] > MAX_REPEATED_CALL and call["name"] != "submit_result":
                 error = (
                     f"You have already made this identical call to {call['name']} "
@@ -379,6 +273,47 @@ class ToolExecutionNode:
                 self.d.bus.emit(EventType.MEMORY_WRITE, text=call["args"].get("text", ""))
         return AgentState(messages=messages, last_results=results, seen_calls=seen)
 
+    def _terminal_refusal(self, message: AIMessage, reason: str) -> AgentState:
+        """为已发出的每个调用生成失败结果，且不执行任何副作用。"""
+        calls = [dict(raw_call) for raw_call in message.tool_calls]
+        results = [
+            ToolResult(
+                call_id=call["id"], tool=call["name"], ok=False, error=reason
+            )
+            for call in calls
+        ]
+        for call, result in zip(calls, results, strict=True):
+            self.d.bus.emit(
+                EventType.TOOL_CALLED,
+                call_id=call["id"],
+                tool=call["name"],
+                arguments=call["args"],
+            )
+            self.d.bus.emit(
+                EventType.TOOL_RESULT,
+                call_id=result.call_id,
+                tool_call_id=result.call_id,
+                tool=result.tool,
+                ok=False,
+                duration_ms=0,
+                exit_code=None,
+                evidence_id=None,
+                preview=reason,
+            )
+        return AgentState(
+            last_results=results,
+            messages=[
+                ToolMessage(
+                    content=reason,
+                    tool_call_id=result.call_id,
+                    name=result.tool,
+                    status="error",
+                    artifact=result.model_dump(),
+                )
+                for result in results
+            ],
+        )
+
     @staticmethod
     def _refused(call: dict[str, Any], error: str) -> ToolResult:
         return ToolResult(
@@ -388,7 +323,7 @@ class ToolExecutionNode:
     def collect_results(self, state: AgentState) -> AgentState:
         results = state.get("last_results", [])
         candidate = collect_submission_candidate(self.d.ctx, state)
-        return AgentState(
+        updates = AgentState(
             **candidate,
             history=note(
                 state,
@@ -398,3 +333,5 @@ class ToolExecutionNode:
                 ),
             ),
         )
+        updates.update(record_tool_batch(state))
+        return updates
