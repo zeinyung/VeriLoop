@@ -13,10 +13,11 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from agent.errors import ToolError
 from agent.tools.registry import ToolContext
@@ -51,7 +52,7 @@ def discover_test_inputs(root: Path) -> list[str]:
     ]
 
 
-def _digest(files: dict[str, bytes | None]) -> str:
+def _digest(files: Mapping[str, bytes | None]) -> str:
     return hashlib.sha256(
         json.dumps(
             [
@@ -159,7 +160,7 @@ class ProtectedExecution:
     """一次执行的隔离事实与前后复核结果。"""
 
     command: list[str]
-    isolation: str
+    isolation: Literal["readonly", "degraded"]
     issues: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 

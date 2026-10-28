@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import importlib
 import json
 import logging
 import os
@@ -44,6 +45,25 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def _set_descriptor_lock(descriptor: int, *, acquire: bool) -> None:
+    """Apply the native advisory lock without importing Unix modules on Windows."""
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        operation = msvcrt.LK_NBLCK if acquire else msvcrt.LK_UNLCK
+        msvcrt.locking(descriptor, operation, 1)
+        return
+
+    fcntl = importlib.import_module("fcntl")
+    operation = (
+        fcntl.LOCK_EX | fcntl.LOCK_NB
+        if acquire
+        else fcntl.LOCK_UN
+    )
+    fcntl.flock(descriptor, operation)
+
+
 @contextmanager
 def exclusive_workspace(ctx: ToolContext) -> Iterator[None]:
     """同一工作区的执行与验收共用操作系统排他锁；运行内允许同线程嵌套。"""
@@ -66,15 +86,7 @@ def exclusive_workspace(ctx: ToolContext) -> Iterator[None]:
         deadline = time.monotonic() + max(0, ctx.settings.step_timeout)
         while True:
             try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    os.lseek(descriptor, 0, os.SEEK_SET)
-                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _set_descriptor_lock(descriptor, acquire=True)
                 acquired = True
                 break
             except OSError as exc:
@@ -89,15 +101,7 @@ def exclusive_workspace(ctx: ToolContext) -> Iterator[None]:
         if ctx.scratch.get("workspace_lease") == (*owner, descriptor):
             ctx.scratch.pop("workspace_lease", None)
         if acquired:
-            if os.name == "nt":
-                import msvcrt
-
-                os.lseek(descriptor, 0, os.SEEK_SET)
-                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            _set_descriptor_lock(descriptor, acquire=False)
         os.close(descriptor)
 
 
@@ -155,16 +159,21 @@ def record_submission_candidate(
         return "candidate recorded; acceptance is pending verification"
 
 
-def collect_submission_candidate(ctx: ToolContext, state: AgentState) -> dict[str, object]:
+def collect_submission_candidate(ctx: ToolContext, state: AgentState) -> AgentState:
     """把本批工具登记的候选移入 state，保留拒绝时恢复计划游标所需的步骤 ID。"""
+    from agent.graph.state import AgentState
+
     pending = ctx.scratch.get("submitted")
     if pending is None or ctx.scratch.get("submission_accepted"):
-        return {}
+        return AgentState()
     candidate = {**ctx.scratch.pop("submitted"), "artifacts": list(pending["artifacts"])}
     plan = state.get("plan")
     candidate["step_id"] = plan.current.id if plan is not None and plan.current else None
-    return {"submission": candidate, "submission_accepted": False,
-            "artifacts": list(candidate["artifacts"])}
+    return AgentState(
+        submission=candidate,
+        submission_accepted=False,
+        artifacts=list(candidate["artifacts"]),
+    )
 
 
 class CheckSpec(BaseModel):
@@ -542,6 +551,7 @@ def _run_check(
                 log.warning("check %s has no usable pytest report: %s", spec.check_id, exc)
 
     executed = len(passed | failed)
+    status: Literal["passed", "failed", "invalid"]
     if execution.timed_out or execution.exit_code == 1:
         status = "failed"
     elif execution.exit_code == 0 and (not is_pytest or executed > 0):
@@ -819,7 +829,11 @@ class CompletionGate:
             allowed=allowed,
             status="verified" if allowed else "executed_only" if partial else "unverified",
             reasons=reasons,
-            evidence_ids=[self._latest(state, check).id for check in passed],
+            evidence_ids=[
+                item.id
+                for check in passed
+                if (item := self._latest(state, check)) is not None
+            ],
             missing_checks=missing,
             invalid_checks=invalid,
         )
@@ -837,7 +851,8 @@ class CompletionGate:
         from agent.graph.state import AgentState
 
         with exclusive_workspace(self.ctx):
-            current = AgentState(**{**state, **collect_submission_candidate(self.ctx, state)})
+            current = AgentState(**state)
+            current.update(collect_submission_candidate(self.ctx, state))
             candidate = current.get("submission")
             initial = scan_submission_workspace(self.ctx)
 
@@ -857,8 +872,8 @@ class CompletionGate:
             current["last_results"] = batch_results
             # 此处再次全量读取，不能把检查开始时的版本当作接受时版本。
             latest = scan_submission_workspace(self.ctx)
-            current.update(workspace_version=latest.workspace_version,
-                           workspace_digest=latest.snapshot.workspace_digest)
+            current["workspace_version"] = latest.workspace_version
+            current["workspace_digest"] = latest.snapshot.workspace_digest
             progress = progress_from_gate(
                 state,
                 evidence=current.get("evidence", []),
@@ -899,22 +914,22 @@ class CompletionGate:
                                 EventType.MEMORY_REJECTED, memory_id=record.id,
                                 project=scope["project"], reasons=decision.reasons,
                             )
-            updates.update(
+            updates.update(AgentState(
                 workspace_version=latest.workspace_version,
                 workspace_digest=latest.snapshot.workspace_digest,
                 completion=decision, finished=False, submission_accepted=False,
-            )
+            ))
             if decision.allowed:
-                updates.update(finished=True, status=RunStatus.SUCCEEDED)
+                updates.update(AgentState(finished=True, status=RunStatus.SUCCEEDED))
                 if candidate is not None:
                     accepted = {**candidate, "artifacts": list(candidate["artifacts"])}
                     self.ctx.scratch["submitted"] = accepted
                     self.ctx.scratch["submission_accepted"] = True
-                    updates.update(submission=accepted, submission_accepted=True)
+                    updates.update(AgentState(submission=accepted, submission_accepted=True))
             elif candidate is not None:
                 if not self.ctx.scratch.get("submission_accepted"):
                     self.ctx.scratch.pop("submitted", None)
-                updates.update(submission=None, artifacts=[])
+                updates.update(AgentState(submission=None, artifacts=[]))
                 plan = current.get("plan")
                 if plan is not None:
                     restored = plan.model_copy(deep=True)
