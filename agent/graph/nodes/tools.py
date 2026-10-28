@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
+from langchain_core.messages.tool import ToolCall as MessageToolCall
 from langgraph.prebuilt import ToolNode
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
 from agent.errors import ToolError
-from agent.graph.nodes.approval import preference_binding_error
+from agent.graph.nodes.approval import preference_binding_error, required_tool_call_id
 from agent.graph.nodes.common import Deps
 from agent.graph.nodes.recovery import record_tool_batch, terminal_reason
 from agent.graph.state import AgentState, note
@@ -54,7 +55,9 @@ class ToolExecutionNode:
             stream.flush()
             os.fsync(stream.fileno())
 
-    def _intent_history(self, call: dict[str, Any]) -> tuple[dict | None, dict | None]:
+    def _intent_history(
+        self, call: MessageToolCall,
+    ) -> tuple[dict | None, dict | None]:
         path = self._intent_path()
         if not path.exists():
             return None, None
@@ -66,7 +69,10 @@ class ToolExecutionNode:
                     record = json.loads(line)
                 except json.JSONDecodeError:
                     continue  # an interrupted final append is not a committed intent
-                if record.get("call_id") != call["id"] or record.get("key") != key:
+                if (
+                    record.get("call_id") != required_tool_call_id(call)
+                    or record.get("key") != key
+                ):
                     continue
                 if record.get("phase") == "pre":
                     pre, post = record, None
@@ -74,9 +80,9 @@ class ToolExecutionNode:
                     post = record
         return pre, post
 
-    def _intent_base(self, call: dict[str, Any]) -> dict[str, Any]:
+    def _intent_base(self, call: MessageToolCall) -> dict[str, Any]:
         key = hashlib.sha256(fingerprint(call["name"], call["args"]).encode()).hexdigest()
-        return {"run_id": self.d.ctx.run_id, "call_id": call["id"],
+        return {"run_id": self.d.ctx.run_id, "call_id": required_tool_call_id(call),
                 "tool": call["name"], "key": key}
 
     @staticmethod
@@ -86,10 +92,11 @@ class ToolExecutionNode:
         return hashlib.sha256(target.read_bytes()).hexdigest(), target.stat().st_size
 
     def _recover_intent(
-        self, call: dict[str, Any], state: AgentState,
+        self, call: MessageToolCall, state: AgentState,
     ) -> tuple[ToolResult | None, bool]:
         """Return a recovered result, or whether an executable pre-record exists."""
         tool = call["name"]
+        call_id = required_tool_call_id(call)
         if tool not in _INTENT_TOOLS:
             return None, False
         base = self._intent_base(call)
@@ -102,7 +109,7 @@ class ToolExecutionNode:
                 after = (effect["expected_after_digest"], effect["expected_after_length"])
                 if current != after:
                     confirmation = interrupt({
-                        "kind": "unknown_side_effect", "call_id": call["id"], "tool": tool,
+                        "kind": "unknown_side_effect", "call_id": call_id, "tool": tool,
                         "reason": "file changed after recorded execution",
                     })
                     reason = (
@@ -122,7 +129,7 @@ class ToolExecutionNode:
                 before = (effect["before_digest"], effect["before_length"])
                 if current == after:
                     result = ToolResult(
-                        call_id=call["id"], tool=tool, ok=True,
+                        call_id=call_id, tool=tool, ok=True,
                         content=f"{tool} already applied; recovered from intent log",
                     )
                     self._append_intent({**base, "phase": "post", "result": result.model_dump()})
@@ -133,7 +140,7 @@ class ToolExecutionNode:
                 self.d.ctx, state.get("submission"), call["args"],
             ):
                 result = ToolResult(
-                    call_id=call["id"], tool=tool, ok=True,
+                    call_id=call_id, tool=tool, ok=True,
                     content="candidate already recorded; recovered from intent log",
                 )
                 self._append_intent({**base, "phase": "post", "result": result.model_dump()})
@@ -141,7 +148,7 @@ class ToolExecutionNode:
             elif tool == "submit_result":
                 return None, True  # only replaces a graph/scratch candidate
             confirmation = interrupt({
-                "kind": "unknown_side_effect", "call_id": call["id"], "tool": tool,
+                "kind": "unknown_side_effect", "call_id": call_id, "tool": tool,
                 "reason": "execution started but no durable result was recorded",
             })
             reason = (
@@ -174,8 +181,8 @@ class ToolExecutionNode:
         messages: list[AnyMessage] = []
         results: list[ToolResult] = []
         refusals = state.get("approval_refusals", {})
-        for raw_call in message.tool_calls:
-            call: dict[str, Any] = dict(raw_call)
+        for call in message.tool_calls:
+            call_id = required_tool_call_id(call)
             started = time.perf_counter()
             key = fingerprint(call["name"], call["args"])
             # A test rerun against changed files is a new attempt. Keep the
@@ -185,12 +192,12 @@ class ToolExecutionNode:
             seen[key] = seen.get(key, 0) + 1
             self.d.bus.emit(
                 EventType.TOOL_CALLED,
-                call_id=call["id"],
+                call_id=call_id,
                 tool=call["name"],
                 arguments=call["args"],
             )
-            if call["id"] in refusals:
-                result = self._refused(call, refusals[call["id"]])
+            if call_id in refusals:
+                result = self._refused(call, refusals[call_id])
             elif binding_error := preference_binding_error(call, state, self.d):
                 result = self._refused(call, binding_error)
             elif seen[key] > MAX_REPEATED_CALL and call["name"] != "submit_result":
@@ -211,7 +218,7 @@ class ToolExecutionNode:
                     # 每个调用独立交给 ToolNode，绝不截掉模型返回的其余调用。
                     try:
                         output = self.node.invoke(
-                            {"messages": [AIMessage(content="", tool_calls=[raw_call])]},
+                            {"messages": [AIMessage(content="", tool_calls=[call])]},
                             runtime=runtime if runtime is not None else Runtime(),
                         )
                     finally:
@@ -225,13 +232,13 @@ class ToolExecutionNode:
                     if isinstance(artifact, dict) and "ok" in artifact:
                         result = ToolResult.model_validate({
                             **artifact,
-                            "call_id": call["id"],
+                            "call_id": call_id,
                             "tool": call["name"],
                         })
                     else:
                         content = str(tool_message.content)
                         result = ToolResult(
-                            call_id=call["id"], tool=call["name"],
+                            call_id=call_id, tool=call["name"],
                             ok=tool_message.status != "error",
                             content=content if tool_message.status != "error" else "",
                             error=content if tool_message.status == "error" else None,
@@ -275,10 +282,13 @@ class ToolExecutionNode:
 
     def _terminal_refusal(self, message: AIMessage, reason: str) -> AgentState:
         """为已发出的每个调用生成失败结果，且不执行任何副作用。"""
-        calls = [dict(raw_call) for raw_call in message.tool_calls]
+        calls = list(message.tool_calls)
         results = [
             ToolResult(
-                call_id=call["id"], tool=call["name"], ok=False, error=reason
+                call_id=required_tool_call_id(call),
+                tool=call["name"],
+                ok=False,
+                error=reason,
             )
             for call in calls
         ]
@@ -315,9 +325,12 @@ class ToolExecutionNode:
         )
 
     @staticmethod
-    def _refused(call: dict[str, Any], error: str) -> ToolResult:
+    def _refused(call: MessageToolCall, error: str) -> ToolResult:
         return ToolResult(
-            call_id=call["id"], tool=call["name"], ok=False, error=error
+            call_id=required_tool_call_id(call),
+            tool=call["name"],
+            ok=False,
+            error=error,
         )
 
     def collect_results(self, state: AgentState) -> AgentState:

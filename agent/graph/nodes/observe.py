@@ -36,8 +36,8 @@ def recent_tool_facts(state: AgentState, current_ids: set[str]) -> list[str]:
             result = ToolResult.model_validate(artifact)
         except ValueError:
             continue
-        call = calls.get(message.tool_call_id, {})
-        target = call.get("args", {}).get("path") if call.get("name") == result.tool else None
+        call = calls.get(message.tool_call_id)
+        target = call["args"].get("path") if call and call["name"] == result.tool else None
         label = f"{result.tool} {target}" if isinstance(target, str) else result.tool
         facts.append(
             f"{label} ({'succeeded' if result.ok else 'failed'}): {result.truncated(500)}"

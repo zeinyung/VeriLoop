@@ -41,10 +41,12 @@ def record_tool_batch(state: AgentState) -> AgentState:
     if message is None:
         return {}
     calls: list[ToolCall] = []
-    for raw_call in message.tool_calls:
-        call = dict(raw_call)
+    for call in message.tool_calls:
+        call_id = call["id"]
+        if not call_id:
+            raise TypeError("tool call requires a non-empty matching call ID")
         calls.append(
-            ToolCall(id=call["id"], name=call["name"], arguments=call["args"])
+            ToolCall(id=call_id, name=call["name"], arguments=call["args"])
         )
     results = state.get("last_results", [])
     counts = record_tool_outcomes(state.get("consecutive_failures", {}), calls, results)

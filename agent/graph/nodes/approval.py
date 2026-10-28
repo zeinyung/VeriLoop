@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
-from typing import Any
 
 from langchain_core.messages import AIMessage
+from langchain_core.messages.tool import ToolCall as MessageToolCall
 from langgraph.types import interrupt
 
 from agent.graph.nodes.common import Deps
@@ -19,7 +19,15 @@ from agent.policy.risk import RiskPolicy, classify
 _PREFERENCE_CHANGED = "user preference changed since tool call; request fresh approval"
 
 
-def _preference_subject(call: dict[str, Any]) -> str | None:
+def required_tool_call_id(call: MessageToolCall) -> str:
+    """Return the protocol ID required to pair a tool call with its result."""
+    call_id = call["id"]
+    if not call_id:
+        raise TypeError("tool call requires a non-empty matching call ID")
+    return call_id
+
+
+def _preference_subject(call: MessageToolCall) -> str | None:
     if call["name"] != "remember" or call["args"].get("kind") != "preference":
         return None
     return str(call["args"].get("subject") or "").strip() or None
@@ -39,24 +47,24 @@ def preference_approval_targets(
 ) -> dict[str, str | None]:
     """Bind each preference call to the user record visible before the checkpoint."""
     targets: dict[str, str | None] = {}
-    for raw_call in message.tool_calls:
-        call = dict(raw_call)
+    for call in message.tool_calls:
         subject = _preference_subject(call)
         if subject is not None:
-            targets[call["id"]] = _active_preference_id(subject, deps)
+            targets[required_tool_call_id(call)] = _active_preference_id(subject, deps)
     return targets
 
 
 def preference_binding_error(
-    call: dict[str, Any], state: AgentState, deps: Deps
+    call: MessageToolCall, state: AgentState, deps: Deps
 ) -> str | None:
     subject = _preference_subject(call)
     if subject is None:
         return None
     targets = state.get("preference_approval_targets", {})
-    if call["id"] not in targets:
+    call_id = required_tool_call_id(call)
+    if call_id not in targets:
         return "preference approval target missing from checkpoint"
-    if _active_preference_id(subject, deps) != targets[call["id"]]:
+    if _active_preference_id(subject, deps) != targets[call_id]:
         return _PREFERENCE_CHANGED
     return None
 
@@ -73,22 +81,22 @@ def approval(state: AgentState, deps: Deps) -> AgentState:
     )
     refusals: dict[str, str] = {}
     deadline = state.get("approval_deadline_at")
-    for raw_call in message.tool_calls:
-        call = dict(raw_call)
+    for call in message.tool_calls:
+        call_id = required_tool_call_id(call)
         binding_error = preference_binding_error(call, state, deps)
         if binding_error is not None:
-            refusals[call["id"]] = binding_error
+            refusals[call_id] = binding_error
             deps.bus.emit(
                 EventType.RISK_DECISION,
-                call_id=call["id"],
+                call_id=call_id,
                 tool=call["name"],
                 level="deny",
                 reasons=[binding_error],
             )
-            if state.get("preference_approval_targets", {}).get(call["id"]) is not None:
+            if state.get("preference_approval_targets", {}).get(call_id) is not None:
                 deps.bus.emit(
                     EventType.APPROVAL_RESOLVED,
-                    call_id=call["id"],
+                    call_id=call_id,
                     tool=call["name"],
                     decision="denied",
                     reason=binding_error,
@@ -100,34 +108,34 @@ def approval(state: AgentState, deps: Deps) -> AgentState:
             call_policy = replace(
                 policy,
                 overrides_user_preference=(
-                    state["preference_approval_targets"][call["id"]] is not None
+                    state["preference_approval_targets"][call_id] is not None
                 ),
             )
         risk = classify(call["name"], call["args"], deps.ctx.workspace.root, call_policy)
         deps.bus.emit(
             EventType.RISK_DECISION,
-            call_id=call["id"],
+            call_id=call_id,
             tool=call["name"],
             level=risk.level,
             reasons=list(risk.reasons),
         )
         if risk.level == "deny":
-            refusals[call["id"]] = "; ".join(risk.reasons)
+            refusals[call_id] = "; ".join(risk.reasons)
         elif risk.level == "approve":
             if deadline is not None and time.time() >= deadline:
-                refusals[call["id"]] = "approval expired"
+                refusals[call_id] = "approval expired"
                 deps.bus.emit(
                     EventType.APPROVAL_RESOLVED,
-                    call_id=call["id"],
+                    call_id=call_id,
                     tool=call["name"],
                     decision="expired",
-                    reason=refusals[call["id"]],
+                    reason=refusals[call_id],
                     expires_at=deadline,
                 )
                 continue
             deps.bus.emit(
                 EventType.APPROVAL_REQUESTED,
-                call_id=call["id"],
+                call_id=call_id,
                 tool=call["name"],
                 level=risk.level,
                 reasons=list(risk.reasons),
@@ -135,7 +143,7 @@ def approval(state: AgentState, deps: Deps) -> AgentState:
             )
             decision = interrupt(
                 {
-                    "call_id": call["id"],
+                    "call_id": call_id,
                     "tool": call["name"],
                     "args": call["args"],
                     "risk": {"level": risk.level, "reasons": list(risk.reasons)},
@@ -148,13 +156,13 @@ def approval(state: AgentState, deps: Deps) -> AgentState:
                     if isinstance(decision, dict)
                     else "invalid approval response"
                 )
-                refusals[call["id"]] = str(reason)
+                refusals[call_id] = str(reason)
             deps.bus.emit(
                 EventType.APPROVAL_RESOLVED,
-                call_id=call["id"],
+                call_id=call_id,
                 tool=call["name"],
-                decision="denied" if call["id"] in refusals else "approved",
-                reason=refusals.get(call["id"]),
+                decision="denied" if call_id in refusals else "approved",
+                reason=refusals.get(call_id),
                 expires_at=deadline,
             )
     return AgentState(approval_refusals=refusals)
@@ -172,4 +180,9 @@ class ApprovalNode:
         return approval(state, self.d)
 
 
-__all__ = ["ApprovalNode", "approval", "preference_approval_targets"]
+__all__ = [
+    "ApprovalNode",
+    "approval",
+    "preference_approval_targets",
+    "required_tool_call_id",
+]
