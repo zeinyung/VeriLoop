@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from agent.errors import StoreError
 from agent.memory import db
-from agent.memory.backend import VALID_KINDS, VALID_STATUSES, content_hash
+from agent.memory.backend import IDEMPOTENCY_BLOCKING_STATUSES, prepare_memory_write
 from agent.memory.embeddings import Embedder
 from agent.types import MemoryRecord
 
@@ -100,37 +100,79 @@ class Mem0Backend:
         expires_at: datetime | None = None,
         supersedes_id: str | None = None,
     ) -> str:
-        project = (scope or {}).get("project")
-        if not project:
-            raise ValueError("memory writes require a scope.project")
-        kind = kind if kind in VALID_KINDS else "lesson"
-        status = status if status in VALID_STATUSES else "active"
-        payload = {
-            **(metadata or {}),
-            "kind": kind,
-            "status": status,
-            "scope": dict(scope or {}),
-            "source": source,
-            "content_hash": content_hash(text),
-            "subject": subject,
-            "supersedes": supersedes_id,
-        }
+        write = prepare_memory_write(
+            text,
+            kind=kind,
+            scope=scope,
+            source=source,
+            subject=subject,
+            status=status,
+            metadata=metadata,
+            expires_at=expires_at,
+            supersedes_id=supersedes_id,
+        )
+        existing = self._find_write_key(
+            project=write.project,
+            candidate_id=write.candidate_id,
+            idempotency_key=write.idempotency_key,
+        )
+        if existing is not None:
+            return existing
+        payload = {**write.metadata, "kind": write.kind}
         options: dict[str, Any] = {
-            "user_id": str(project),
+            "user_id": write.project,
             "agent_id": self.agent_id,
             "metadata": payload,
             "infer": False,
         }
         if payload.get("run_id"):
             options["run_id"] = str(payload["run_id"])
-        if expires_at is not None:
+        if write.expires_at is not None:
             # Mem0 的 expiration_date 只接受 YYYY-MM-DD，ISO 时间戳会抛 ValueError。
-            options["expiration_date"] = expires_at.astimezone(UTC).strftime("%Y-%m-%d")
-        result = self._memory.add([{"role": "user", "content": text}], **options)
+            options["expiration_date"] = write.expires_at.astimezone(UTC).strftime(
+                "%Y-%m-%d"
+            )
+        result = self._memory.add(
+            [{"role": "user", "content": write.text}], **options
+        )
         rows = (result or {}).get("results") or []
         if not rows:
             raise StoreError("mem0 did not return an id for the new memory")
         return str(rows[0]["id"])
+
+    def _find_write_key(
+        self,
+        *,
+        project: str,
+        candidate_id: str | None,
+        idempotency_key: str | None,
+    ) -> str | None:
+        """Mem0 无原子唯一约束；单实例写入前按同一项目检查幂等键。"""
+        if candidate_id is None and idempotency_key is None:
+            return None
+        matches: set[str] = set()
+        for status in IDEMPOTENCY_BLOCKING_STATUSES:
+            for field, value in (
+                ("candidate_id", candidate_id),
+                ("idempotency_key", idempotency_key),
+            ):
+                result = self._memory.get_all(
+                    filters={
+                        "agent_id": self.agent_id,
+                        "user_id": project,
+                        "status": status,
+                        field: value,
+                    },
+                    top_k=2,
+                )
+                matches.update(
+                    str(row["id"]) for row in (result or {}).get("results", [])
+                )
+        if len(matches) > 1:
+            raise StoreError(
+                "candidate_id and idempotency_key identify different memories"
+            )
+        return next(iter(matches), None)
 
     def list(
         self,
@@ -164,7 +206,10 @@ class Mem0Backend:
         )
         records = [self._record(row) for row in (result or {}).get("results", [])]
         records = [
-            record for record in records if record.metadata.get("status") in active
+            record
+            for record in records
+            if record.metadata.get("status") in active
+            and record.metadata.get("schema_version") is not None
         ]
         if kinds:
             records = [record for record in records if record.kind in kinds]

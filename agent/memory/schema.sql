@@ -35,6 +35,31 @@ ALTER TABLE memories ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS memories_content_hash_idx ON memories (content_hash);
 CREATE INDEX IF NOT EXISTS memories_status_idx ON memories (status);
 
+-- Write Gate 记录契约（MEM-WRITE-006）：旧行保留 NULL，不反推身份或项目。
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS schema_version TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS identity_mode TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS canonical_subject TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS candidate_id TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS evidence_event_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS gate_decision TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS gate_reasons JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS problem_signature TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS action TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS outcome TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS environment JSONB NOT NULL DEFAULT '{{}}'::jsonb;
+CREATE INDEX IF NOT EXISTS memories_candidate_idx ON memories (candidate_id);
+DROP INDEX IF EXISTS memories_project_candidate_unique;
+DROP INDEX IF EXISTS memories_project_idempotency_unique;
+CREATE UNIQUE INDEX IF NOT EXISTS memories_project_candidate_live_unique
+    ON memories ((scope ->> 'project'), candidate_id)
+    WHERE candidate_id IS NOT NULL
+      AND status IN ('pending', 'active', 'superseded');
+CREATE UNIQUE INDEX IF NOT EXISTS memories_project_idempotency_live_unique
+    ON memories ((scope ->> 'project'), idempotency_key)
+    WHERE idempotency_key IS NOT NULL
+      AND status IN ('pending', 'active', 'superseded');
+
 -- -------------------------------------------------------------------- 文档 --
 CREATE TABLE IF NOT EXISTS documents (
     id         TEXT PRIMARY KEY,

@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
@@ -64,10 +66,18 @@ def test_pg_backend_satisfies_memory_backend_protocol(clean: str) -> None:
 def test_pg_backend_scope_isolates_projects(clean: str) -> None:
     store = backend(clean)
     first = store.add(
-        "project A runs pytest", kind="fact", scope={"project": "a"}, source="user"
+        "project A runs pytest",
+        kind="fact",
+        scope={"project": "a"},
+        source="user",
+        metadata={"schema_version": "1"},
     )
     second = store.add(
-        "project B runs unittest", kind="fact", scope={"project": "b"}, source="user"
+        "project B runs unittest",
+        kind="fact",
+        scope={"project": "b"},
+        source="user",
+        metadata={"schema_version": "1"},
     )
     assert [record.id for record in store.list(scope={"project": "a"})] == [first]
     assert [record.id for record in store.search("pytest", scope={"project": "b"})] == [
@@ -115,6 +125,18 @@ def test_pg_migration_adds_governance_columns(clean: str) -> None:
         "subject",
         "supersedes_id",
         "expires_at",
+        "schema_version",
+        "identity_mode",
+        "canonical_subject",
+        "candidate_id",
+        "idempotency_key",
+        "evidence_event_ids",
+        "gate_decision",
+        "gate_reasons",
+        "problem_signature",
+        "action",
+        "outcome",
+        "environment",
     } <= columns
 
 
@@ -199,10 +221,18 @@ def test_mem0_backend_satisfies_memory_backend_protocol(
 @pytest.mark.skipif(not MEM0_AVAILABLE, reason="mem0 测试库或 TEI 不可达")
 def test_mem0_backend_scope_isolates_projects(empty_mem0: Mem0Backend) -> None:
     first = empty_mem0.add(
-        "project A runs pytest", kind="fact", scope={"project": "a"}, source="user"
+        "project A runs pytest",
+        kind="fact",
+        scope={"project": "a"},
+        source="user",
+        metadata={"schema_version": "1"},
     )
     second = empty_mem0.add(
-        "project B runs unittest", kind="fact", scope={"project": "b"}, source="user"
+        "project B runs unittest",
+        kind="fact",
+        scope={"project": "b"},
+        source="user",
+        metadata={"schema_version": "1"},
     )
     assert [record.id for record in empty_mem0.list(scope={"project": "a"})] == [first]
     found = empty_mem0.search("pytest", scope={"project": "b"})
@@ -234,6 +264,279 @@ def test_mem0_database_keeps_mem0_tables_separate(empty_mem0: Mem0Backend) -> No
     columns = {row[0] for row in rows}
     assert {"id", "vector", "payload"} <= columns
     assert "embedding" not in columns
+
+
+# ------------------------------------------- MEM-WRITE-006 后端写入契约 --
+
+
+class _FakeMem0:
+    """只模拟本项目使用的 Mem0 SDK 表面，不复制后端治理逻辑。"""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, dict[str, Any]] = {}
+
+    def add(self, messages: list[dict[str, str]], **options: Any) -> dict[str, Any]:
+        memory_id = f"fake-{len(self.rows) + 1}"
+        self.rows[memory_id] = {
+            "id": memory_id,
+            "memory": messages[0]["content"],
+            "metadata": dict(options["metadata"]),
+            "user_id": options["user_id"],
+            "agent_id": options["agent_id"],
+            "created_at": "2026-01-01T00:00:00+00:00",
+        }
+        return {"results": [{"id": memory_id}]}
+
+    def get_all(
+        self, *, filters: dict[str, object] | None, top_k: int
+    ) -> dict[str, Any]:
+        rows = [row for row in self.rows.values() if self._matches(row, filters or {})]
+        return {"results": rows[:top_k]}
+
+    def search(
+        self, query: str, *, filters: dict[str, object] | None, top_k: int
+    ) -> dict[str, Any]:
+        del query
+        result = self.get_all(filters=filters, top_k=top_k)
+        for row in result["results"]:
+            row["score"] = 1.0
+        return result
+
+    def update(
+        self,
+        memory_id: str,
+        *,
+        text: str | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        row = self.rows[memory_id]
+        if text is not None:
+            row["memory"] = text
+        if metadata:
+            row["metadata"] = {**dict(row["metadata"]), **metadata}
+
+    def delete(self, memory_id: str) -> None:
+        del self.rows[memory_id]
+
+    @staticmethod
+    def _matches(row: dict[str, Any], filters: dict[str, object]) -> bool:
+        metadata = dict(row["metadata"])
+        return all(row.get(key, metadata.get(key)) == value for key, value in filters.items())
+
+
+def _fake_mem0_backend() -> Mem0Backend:
+    store = object.__new__(Mem0Backend)
+    store.collection = "fake"
+    store.agent_id = "aca"
+    store._memory = _FakeMem0()
+    return store
+
+
+@pytest.fixture(params=["fake-mem0", "pg", "mem0"])
+def write_contract_backend(request: pytest.FixtureRequest) -> Mem0Backend | PgMemoryBackend:
+    if request.param == "fake-mem0":
+        return _fake_mem0_backend()
+    if request.param == "pg":
+        if not AVAILABLE:
+            pytest.skip("pgvector 测试库不可访问；请创建 aca_test 并启动 PostgreSQL")
+        return backend(request.getfixturevalue("clean"))
+    if not MEM0_AVAILABLE:
+        pytest.skip("mem0 测试库或 TEI 不可达；请先启动验证容器与 embedding 容器")
+    return request.getfixturevalue("empty_mem0")
+
+
+def _governed_metadata(candidate_id: str = "candidate-1") -> dict[str, object]:
+    return {
+        "schema_version": "1",
+        "identity_mode": "episodic",
+        "canonical_subject": None,
+        "candidate_id": candidate_id,
+        "idempotency_key": f"idem-{candidate_id}",
+        "evidence_event_ids": ["event-1"],
+        "gate_decision": "admit",
+        "gate_reasons": ["new_episodic_record"],
+        "problem_signature": "pytest-import-error",
+        "action": "set PYTHONPATH",
+        "outcome": "tests pass",
+        "environment": {"platform": "windows"},
+    }
+
+
+def test_write_backend_contract_rejects_unknown_kind(
+    write_contract_backend: Mem0Backend | PgMemoryBackend,
+) -> None:
+    with pytest.raises(ValueError, match="unknown memory kind"):
+        write_contract_backend.add(
+            "unknown kinds must not be downcast",
+            kind="invented",
+            scope={"project": "contract"},
+        )
+    assert write_contract_backend.stats()["count"] == 0
+
+
+def test_write_backend_contract_supports_all_declared_kinds(
+    write_contract_backend: Mem0Backend | PgMemoryBackend,
+) -> None:
+    kinds = ["preference", "project_config", "decision", "fact", "lesson", "failure"]
+    for kind in kinds:
+        write_contract_backend.add(
+            f"contract record for {kind}",
+            kind=kind,
+            scope={"project": "contract"},
+            source="user",
+        )
+    assert {record.kind for record in write_contract_backend.list(limit=20)} == set(kinds)
+
+
+def test_write_backend_contract_persists_fields_and_is_idempotent(
+    write_contract_backend: Mem0Backend | PgMemoryBackend,
+) -> None:
+    metadata = _governed_metadata()
+    first = write_contract_backend.add(
+        "setting PYTHONPATH resolved the pytest import error",
+        kind="lesson",
+        scope={"project": "contract"},
+        source="tool",
+        status="pending",
+        metadata=metadata,
+    )
+    replay = write_contract_backend.add(
+        "setting PYTHONPATH resolved the pytest import error",
+        kind="lesson",
+        scope={"project": "contract"},
+        source="tool",
+        status="pending",
+        metadata=metadata,
+    )
+
+    assert replay == first
+    assert write_contract_backend.stats()["count"] == 1
+    record = write_contract_backend.list(scope={"project": "contract"})[0]
+    for key, value in metadata.items():
+        assert record.metadata[key] == value
+
+
+def test_write_backend_contract_scopes_idempotency_to_project(
+    write_contract_backend: Mem0Backend | PgMemoryBackend,
+) -> None:
+    metadata = _governed_metadata()
+    first = write_contract_backend.add(
+        "same candidate in project one",
+        scope={"project": "one"},
+        source="tool",
+        status="pending",
+        metadata=metadata,
+    )
+    second = write_contract_backend.add(
+        "same candidate in project two",
+        scope={"project": "two"},
+        source="tool",
+        status="pending",
+        metadata=metadata,
+    )
+    assert first != second
+    assert write_contract_backend.stats()["count"] == 2
+
+
+@pytest.mark.parametrize("terminal_status", ["rejected", "expired", "archived"])
+def test_write_backend_contract_terminal_record_does_not_block_rewrite(
+    write_contract_backend: Mem0Backend | PgMemoryBackend,
+    terminal_status: str,
+) -> None:
+    metadata = _governed_metadata()
+    old = write_contract_backend.add(
+        "a terminal record can be learned again later",
+        scope={"project": "contract"},
+        source="tool",
+        status="pending",
+        metadata=metadata,
+    )
+    assert write_contract_backend.update(old, status=terminal_status)
+    new = write_contract_backend.add(
+        "a terminal record can be learned again later",
+        scope={"project": "contract"},
+        source="tool",
+        status="pending",
+        metadata=metadata,
+    )
+    assert new != old
+    assert write_contract_backend.stats()["count"] == 2
+
+
+def test_write_backend_contract_keeps_legacy_rows_out_of_default_recall(
+    write_contract_backend: Mem0Backend | PgMemoryBackend,
+) -> None:
+    memory_id = write_contract_backend.add(
+        "legacy row without a Write Gate identity",
+        scope={"project": "contract"},
+        source="user",
+    )
+    assert [
+        record.id
+        for record in write_contract_backend.list(scope={"project": "contract"})
+    ] == [memory_id]
+    assert write_contract_backend.search(
+        "Write Gate identity", scope={"project": "contract"}
+    ) == []
+
+
+@requires_pg
+def test_pg_backend_persists_structured_columns(clean: str) -> None:
+    store = backend(clean)
+    metadata = _governed_metadata()
+    memory_id = store.add(
+        "setting PYTHONPATH resolved the pytest import error",
+        kind="lesson",
+        scope={"project": "contract"},
+        source="tool",
+        status="pending",
+        metadata=metadata,
+    )
+    with db.connect(clean) as conn:
+        row = conn.execute(
+            """
+            SELECT schema_version, identity_mode, canonical_subject, candidate_id,
+                   idempotency_key, evidence_event_ids, gate_decision, gate_reasons,
+                   problem_signature, action, outcome, environment
+            FROM memories WHERE id = %s
+            """,
+            (memory_id,),
+        ).fetchone()
+    assert row == (
+        "1",
+        "episodic",
+        None,
+        "candidate-1",
+        "idem-candidate-1",
+        ["event-1"],
+        "admit",
+        ["new_episodic_record"],
+        "pytest-import-error",
+        "set PYTHONPATH",
+        "tests pass",
+        {"platform": "windows"},
+    )
+
+
+@requires_pg
+def test_pg_backend_idempotency_is_atomic(clean: str) -> None:
+    store = backend(clean)
+    metadata = _governed_metadata()
+
+    def write() -> str:
+        return store.add(
+            "setting PYTHONPATH resolved the pytest import error",
+            kind="lesson",
+            scope={"project": "contract"},
+            source="tool",
+            status="pending",
+            metadata=metadata,
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        ids = set(pool.map(lambda _: write(), range(12)))
+    assert len(ids) == 1
+    assert store.stats()["count"] == 1
 
 
 # ------------------------------------------------------------ 治理 M1–M6 --
@@ -633,7 +936,8 @@ def test_legacy_volatile_fact_without_source_path_is_retired_on_digest_mismatch(
     original = {"project": "a", "source_digest": "original"}
     memory_id = governed.backend.add(
         "the old fact describes source.py", kind="fact", scope=original,
-        source="tool", status="active", metadata={"stability": "volatile"},
+        source="tool", status="active",
+        metadata={"schema_version": "1", "stability": "volatile"},
     )
     changed = {**original, "source_path": "source.py", "source_digest": "changed"}
     assert memory_id not in {record.id for record in governed.recall(

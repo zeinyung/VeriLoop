@@ -15,11 +15,11 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, TypeAlias
 
+from agent.errors import StoreError
 from agent.memory import db
 from agent.memory.backend import (
-    VALID_KINDS,
-    VALID_STATUSES,
     content_hash,
+    prepare_memory_write,
 )
 from agent.memory.embeddings import Embedder
 from agent.memory.store import rank_memory
@@ -55,50 +55,75 @@ class PgMemoryBackend:
         expires_at: datetime | None = None,
         supersedes_id: str | None = None,
     ) -> str:
-        if not (scope or {}).get("project"):
-            raise ValueError("memory writes require a scope.project")
-        kind = kind if kind in VALID_KINDS else "lesson"
-        status = status if status in VALID_STATUSES else "active"
+        write = prepare_memory_write(
+            text,
+            kind=kind,
+            scope=scope,
+            source=source,
+            subject=subject,
+            status=status,
+            metadata=metadata,
+            expires_at=expires_at,
+            supersedes_id=supersedes_id,
+        )
         memory_id = f"mem_{uuid.uuid4().hex[:12]}"
-        digest = content_hash(text)
-        payload = {
-            **(metadata or {}),
-            "scope": dict(scope or {}),
-            "source": source,
-            "content_hash": digest,
-            "subject": subject,
-            "status": status,
-            "supersedes": supersedes_id,
-        }
         vector = db.vector_literal(self.embedder.embed([text])[0])
         with db.connect(self.url) as conn:
-            conn.execute(
+            result = conn.execute(
                 """
                 INSERT INTO memories (
                     id, kind, text, embedding, metadata, run_id, scope, status,
-                    source, content_hash, subject, supersedes_id, expires_at
+                    source, content_hash, subject, supersedes_id, expires_at,
+                    schema_version, identity_mode, canonical_subject, candidate_id,
+                    idempotency_key, evidence_event_ids, gate_decision, gate_reasons,
+                    problem_signature, action, outcome, environment
                 ) VALUES (
                     %s, %s, %s, %s::vector, %s::jsonb, %s, %s::jsonb, %s,
-                    %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s::jsonb, %s, %s::jsonb, %s, %s, %s, %s::jsonb
                 )
+                ON CONFLICT DO NOTHING
+                RETURNING id
                 """,
                 (
                     memory_id,
-                    kind,
-                    text,
+                    write.kind,
+                    write.text,
                     vector,
-                    json.dumps(payload),
-                    payload.get("run_id"),
-                    json.dumps(dict(scope or {})),
-                    status,
-                    source,
-                    digest,
-                    subject,
-                    supersedes_id,
-                    expires_at,
+                    json.dumps(write.metadata),
+                    write.metadata.get("run_id"),
+                    json.dumps(write.scope),
+                    write.status,
+                    write.source,
+                    write.metadata["content_hash"],
+                    write.subject,
+                    write.supersedes_id,
+                    write.expires_at,
+                    write.schema_version,
+                    write.identity_mode,
+                    write.canonical_subject,
+                    write.candidate_id,
+                    write.idempotency_key,
+                    json.dumps(write.evidence_event_ids),
+                    write.gate_decision,
+                    json.dumps(write.gate_reasons),
+                    write.problem_signature,
+                    write.action,
+                    write.outcome,
+                    json.dumps(write.environment),
                 ),
+            ).fetchone()
+            if result is not None:
+                return str(result[0])
+            existing = self._find_write_key(
+                conn,
+                project=write.project,
+                candidate_id=write.candidate_id,
+                idempotency_key=write.idempotency_key,
             )
-        return memory_id
+        if existing is None:
+            raise StoreError("memory insert conflicted without an idempotency match")
+        return existing
 
     def list(
         self,
@@ -140,6 +165,8 @@ class PgMemoryBackend:
     ) -> MemoryRecordList:
         vector = db.vector_literal(self.embedder.embed([query])[0])
         where, params = self._filters(scope, statuses or DEFAULT_STATUSES)
+        # 迁移前记录没有 Write Gate 身份，仍可管理查询，但不进入默认召回。
+        where.append("schema_version IS NOT NULL")
         if kinds:
             where.append("kind = ANY(%s)")
             params.append(list(kinds))
@@ -232,6 +259,32 @@ class PgMemoryBackend:
                 "WHERE id = ANY(%s)",
                 (ids,),
             )
+
+    @staticmethod
+    def _find_write_key(
+        conn: Any,
+        *,
+        project: str,
+        candidate_id: str | None,
+        idempotency_key: str | None,
+    ) -> str | None:
+        if candidate_id is None and idempotency_key is None:
+            return None
+        rows = conn.execute(
+            """
+            SELECT id FROM memories
+            WHERE scope ->> 'project' = %s
+              AND status IN ('pending', 'active', 'superseded')
+              AND (candidate_id = %s OR idempotency_key = %s)
+            """,
+            (project, candidate_id, idempotency_key),
+        ).fetchall()
+        ids = {str(row[0]) for row in rows}
+        if len(ids) > 1:
+            raise StoreError(
+                "candidate_id and idempotency_key identify different memories"
+            )
+        return next(iter(ids), None)
 
     @staticmethod
     def _filters(
