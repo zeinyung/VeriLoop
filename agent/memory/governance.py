@@ -1,17 +1,8 @@
-"""记忆治理层 M1–M6。
+"""长期记忆的持久化薄适配、生命周期和召回治理。
 
-治理规则与后端无关：`MemoryBackend` 只负责存取，本项目自己的规则（必须带作用域、
-同内容幂等、候选→激活、同 subject 覆盖、按 kind 分级召回、失败默认不召回）集中在
-这里，Mem0 与 pg 两个后端共用同一套判定。
-
-规则编号与设计文档一致：
-- M1 写入必须带 `scope.project` 与合法 `source`，缺失直接拒绝。
-- M2 同 `scope + content_hash` 已有 active → 返回原 id（幂等去重）。
-- M3 `source=user` 的显式偏好直接 active；任务推导事实写 pending，由 gate 决定激活或拒绝。
-- M4 同 `scope + kind + subject` 的新事实 → 新记录 active + supersedes 旧 id，旧记录 superseded。
-- M5 召回只取 active，并按 kind 分级匹配作用域（preference 跨分支、lesson 绑 branch、
-  fact 默认按 volatile 绑 `source_digest`）。
-- M6 `failure` 默认不进常规召回，只有显式失败排查查询才返回。
+新增写入全部先交给 `MemoryWriteGate` 裁决；本模块只执行确定的持久化动作，并继续负责
+pending 激活/拒绝、来源失效、归档、遗忘和 active-only 召回。Mem0 与 PostgreSQL
+因此共享同一套准入语义，而不会在后端内重新推断 kind、身份或冲突关系。
 """
 
 from __future__ import annotations
@@ -24,7 +15,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from agent.errors import StoreError
-from agent.memory.backend import VALID_KINDS, VALID_SOURCES, MemoryBackend, content_hash
+from agent.memory.backend import VALID_KINDS, MemoryBackend
+from agent.memory.models import MEMORY_CANDIDATE_SCHEMA_VERSION
+from agent.memory.subject import SubjectResolution
+from agent.memory.write_gate import MemoryWriteGate, MemoryWriteRequest, make_candidate_id
 from agent.types import MemoryRecord
 
 if TYPE_CHECKING:
@@ -49,6 +43,7 @@ def run_governance(ctx: ToolContext) -> MemoryGovernance | None:
     """Use the governed contract; never fall back to a direct active write."""
     return MemoryGovernance(ctx.memory) if isinstance(ctx.memory, MemoryBackend) else None
 
+
 # 各 kind 召回时必须匹配的作用域键；记录里为 None 的键视为跨作用域。
 _SCOPE_KEYS = {
     "preference": ("project",),
@@ -67,9 +62,7 @@ def _scope_keys(kind: str, metadata: dict[str, Any]) -> tuple[str, ...]:
     return _SCOPE_KEYS.get(kind, ("project", "branch"))
 
 
-def _scope_matches(
-    record: MemoryRecord, scope: dict[str, Any], keys: Sequence[str]
-) -> bool:
+def _scope_matches(record: MemoryRecord, scope: dict[str, Any], keys: Sequence[str]) -> bool:
     stored = record.metadata.get("scope") or {}
     for key in keys:
         actual = stored.get(key)
@@ -95,10 +88,11 @@ def _is_expired(value: Any, now: datetime) -> bool:
 
 
 class MemoryGovernance:
-    """治理入口：所有写入与召回都先经过 M1–M6，再落到具体后端。"""
+    """Write Gate 的持久化薄适配，以及记忆生命周期与召回入口。"""
 
     def __init__(self, backend: MemoryBackend) -> None:
         self.backend = backend
+        self.write_gate = MemoryWriteGate()
 
     @property
     def backend_name(self) -> str:
@@ -119,75 +113,76 @@ class MemoryGovernance:
         run_id: str | None = None,
         stability: str | None = None,
     ) -> str:
-        """M1 校验 → M2 去重 → M4 覆盖 → 写候选/激活记录。"""
-        if scope is None or not scope.get("project"):
-            raise ValueError("M1: memory writes require scope.project")
-        if source not in VALID_SOURCES:
-            raise ValueError(f"M1: source must be one of {sorted(VALID_SOURCES)}")
-        kind = kind if kind in VALID_KINDS else "lesson"
-        project = str(scope["project"])
+        """把受信入口转换为 Gate 请求，并只持久化 Gate 准入的记录。"""
+        write_scope = dict(scope or {})
+        project = str(write_scope.get("project") or "")
         subject = subject.strip() if subject else None
-        digest = content_hash(text)
         payload = dict(metadata or {})
-        if kind == "fact":
-            # M5：fact 默认保守按 volatile 处理；volatile 必须绑来源文件摘要。
-            declared = stability or str(payload.get("stability", "volatile"))
-            if declared not in {"stable", "volatile"}:
-                raise ValueError("stability must be 'stable' or 'volatile'")
-            if declared == "volatile" and not scope.get("source_digest"):
-                raise ValueError(
-                    "volatile facts require scope.source_digest; "
-                    "mark the fact stable only if it does not depend on file contents"
-                )
-            payload["stability"] = declared
-        elif stability is not None:
-            raise ValueError("stability only applies to facts")
+        evidence = tuple(evidence_ids or ())
+        declared_stability = stability or payload.get("stability")
+        gate_source = "verified-task" if source == "tool" and status == "active" else source
+        resolution = _legacy_resolution(kind, subject)
+        candidate_body = {
+            "kind": kind,
+            "statement": text,
+            "subject": subject,
+            "scope": write_scope,
+            "source": source,
+            "run_id": run_id,
+            "evidence_event_ids": evidence,
+        }
+        candidate_id = make_candidate_id(run_id or f"manual:{project}", 0, candidate_body)
+        request = MemoryWriteRequest(
+            schema_version=MEMORY_CANDIDATE_SCHEMA_VERSION,
+            candidate_id=candidate_id,
+            idempotency_key=candidate_id,
+            kind=kind,
+            statement=text,
+            source=gate_source,
+            project=project,
+            run_id=run_id,
+            scope=write_scope,
+            resolution=resolution,
+            evidence_event_ids=evidence,
+            known_evidence_event_ids=frozenset(evidence),
+            source_path=write_scope.get("source_path"),
+            source_digest=write_scope.get("source_digest"),
+            current_source_digest=write_scope.get("source_digest"),
+            stability=str(declared_stability) if declared_stability is not None else None,
+            problem_signature=payload.get("problem_signature"),
+            action=payload.get("action"),
+            outcome=payload.get("outcome"),
+            environment=payload.get("environment") or {},
+        )
+        result = self.write_gate.decide(request, self._current_records(project))
+        if result.decision == "duplicate":
+            if result.duplicate_id is None:
+                raise StoreError("Write Gate returned duplicate without a record id")
+            return result.duplicate_id
+        if not result.persists:
+            prefix = "M1: " if result.rule == "source_scope" else "memory write denied: "
+            raise ValueError(prefix + ", ".join(result.reasons))
+        if kind not in VALID_KINDS:
+            raise ValueError(f"memory backend does not support kind {kind!r} before MEM-WRITE-006")
 
-        duplicate = self._find_active(project, lambda record: (
-            record.metadata.get("content_hash") == digest
-            and _scope_matches(record, {"project": project}, ("project",))
-            and (kind != "preference" or (
-                record.kind == kind
-                and record.metadata.get("subject") == subject
-                and (source != "user" or record.metadata.get("source") == "user")
-            ))
-        ))
-        if duplicate is not None:
-            return duplicate.id
-
-        supersedes = None
-        if subject:
-            previous = self._find_active(project, lambda record: (
-                record.kind == kind
-                and record.metadata.get("subject") == subject
-                and _scope_matches(record, {"project": project}, ("project",))
-            ))
-            if previous is not None:
-                supersedes = previous.id
-
-        replaced_ids = [supersedes] if supersedes is not None else []
-        if kind == "preference" and source == "user":
-            old_tool = self._find_active(project, lambda record: (
-                record.metadata.get("content_hash") == digest
-                and record.metadata.get("source") != "user"
-            ))
-            if old_tool is not None and old_tool.id not in replaced_ids:
-                replaced_ids.append(old_tool.id)
-                supersedes = supersedes or old_tool.id
-
-        if status is not None:
-            record_status = status
-        elif source == "tool" and run_id:
-            record_status = "pending"
-        elif supersedes is not None:
-            # M4：覆盖旧事实的新记录必须是可召回的 active，而不是候选。
-            record_status = "active"
-        else:
-            # M3：显式偏好直接生效，任务推导事实先写候选。
-            record_status = "active" if source == "user" else "pending"
-
+        payload.update(
+            {
+                "schema_version": MEMORY_CANDIDATE_SCHEMA_VERSION,
+                "candidate_id": candidate_id,
+                "idempotency_key": request.idempotency_key,
+                "identity_mode": result.identity_mode,
+                "canonical_subject": result.canonical_subject,
+                "evidence_event_ids": list(evidence),
+                "gate_decision": result.decision,
+                "gate_reasons": list(result.reasons),
+            }
+        )
+        if declared_stability is not None:
+            payload["stability"] = declared_stability
+        elif kind == "fact":
+            payload["stability"] = "volatile"
         if evidence_ids is not None:
-            payload["evidence_ids"] = list(evidence_ids)
+            payload["evidence_ids"] = list(evidence)
         if run_id:
             payload["run_id"] = run_id
         if expires_at is not None:
@@ -196,17 +191,21 @@ class MemoryGovernance:
         memory_id = self.backend.add(
             text,
             kind=kind,
-            scope=dict(scope),
+            scope=write_scope,
             source=source,
             subject=subject,
-            status=record_status,
+            status=result.status or "pending",
             metadata=payload,
             expires_at=expires_at,
-            supersedes_id=supersedes,
+            supersedes_id=result.supersedes_id,
         )
-        if record_status == "active":
-            for old_id in replaced_ids:
-                self.backend.update(old_id, status="superseded")
+        if (
+            result.status == "active"
+            and result.supersedes_id is not None
+            and not self.backend.update(result.supersedes_id, status="superseded")
+        ):
+            self.backend.update(memory_id, status="pending")
+            raise StoreError(f"cannot supersede active memory {result.supersedes_id}")
         return memory_id
 
     def active_user_preference(self, *, scope: dict[str, Any], subject: str) -> bool:
@@ -216,14 +215,19 @@ class MemoryGovernance:
     def active_user_preference_id(self, *, scope: dict[str, Any], subject: str) -> str | None:
         """Return the sole active user preference for a subject, or fail closed."""
         records = self.backend.list(
-            scope={"project": str(scope["project"])}, statuses=["active"], limit=1000,
+            scope={"project": str(scope["project"])},
+            statuses=["active"],
+            limit=1000,
         )
         if len(records) == 1000:
             raise StoreError("cannot classify preference override: active memory scan truncated")
-        matches = [record.id for record in records
-                   if record.kind == "preference"
-                   and record.metadata.get("source") == "user"
-                   and record.metadata.get("subject") == subject]
+        matches = [
+            record.id
+            for record in records
+            if record.kind == "preference"
+            and record.metadata.get("source") == "user"
+            and record.metadata.get("subject") == subject
+        ]
         if len(matches) > 1:
             raise StoreError(
                 "cannot classify preference override: multiple active user preferences"
@@ -293,7 +297,10 @@ class MemoryGovernance:
         return picked
 
     def invalidate_sources(
-        self, *, scope: dict[str, Any], changed_paths: Sequence[str],
+        self,
+        *,
+        scope: dict[str, Any],
+        changed_paths: Sequence[str],
     ) -> list[str]:
         """Permanently retire file-bound facts after an observed source change."""
         paths = set(changed_paths)
@@ -305,7 +312,9 @@ class MemoryGovernance:
             # Mem0 filters a single status server-side; combined statuses can truncate
             # before filtering and silently miss a candidate.
             records = self.backend.list(
-                scope={"project": project}, statuses=[status], limit=1001,
+                scope={"project": project},
+                statuses=[status],
+                limit=1001,
             )
             if len(records) == 1001:
                 raise StoreError(
@@ -333,7 +342,10 @@ class MemoryGovernance:
             raise StoreError(f"cannot audit changed-source memory {record.id}")
 
     def activate(
-        self, memory_id: str, *, evidence_ids: Sequence[str] | None = None,
+        self,
+        memory_id: str,
+        *,
+        evidence_ids: Sequence[str] | None = None,
     ) -> bool:
         """M3：gate 接受提交后把候选提升为 active，并绑定实际验收证据。"""
         pending = self.backend.list(statuses=["pending"], limit=1000)
@@ -344,10 +356,12 @@ class MemoryGovernance:
         previous = None
         if subject:
             project = str(candidate.metadata.get("scope", {}).get("project", ""))
-            previous = self._find_active(project, lambda record: (
-                record.kind == candidate.kind
-                and record.metadata.get("subject") == subject
-            ))
+            previous = self._find_active(
+                project,
+                lambda record: (
+                    record.kind == candidate.kind and record.metadata.get("subject") == subject
+                ),
+            )
             if previous is not None and previous.id != candidate.metadata.get("supersedes"):
                 return False  # a newer active value appeared after the candidate
         metadata = {"evidence_ids": list(evidence_ids)} if evidence_ids is not None else None
@@ -363,19 +377,26 @@ class MemoryGovernance:
         return self.backend.update(memory_id, status="rejected")
 
     def pending_for_run(
-        self, *, run_id: str, scope: dict[str, Any],
+        self,
+        *,
+        run_id: str,
+        scope: dict[str, Any],
     ) -> list[MemoryRecord]:
         """Find durable candidates even when a checkpoint missed a tool result."""
         records = self.backend.list(
-            scope={"project": str(scope["project"])}, statuses=["pending"], limit=1000,
+            scope={"project": str(scope["project"])},
+            statuses=["pending"],
+            limit=1000,
         )
         if len(records) == 1000:
             raise StoreError("cannot inspect all pending memories: scan truncated")
-        return [record for record in records
-                if record.metadata.get("run_id") == run_id]
+        return [record for record in records if record.metadata.get("run_id") == run_id]
 
     def reject_pending_for_run(
-        self, *, run_id: str, scope: dict[str, Any],
+        self,
+        *,
+        run_id: str,
+        scope: dict[str, Any],
     ) -> list[str]:
         """Settle only this project's candidates for an explicitly ended run."""
         rejected: list[str] = []
@@ -394,9 +415,7 @@ class MemoryGovernance:
         project = str((scope or {}).get("project") or "")
         if not project or limit <= 0:
             return []
-        active = self.backend.list(
-            scope={"project": project}, statuses=["active"], limit=1000
-        )
+        active = self.backend.list(scope={"project": project}, statuses=["active"], limit=1000)
         ordered = sorted(
             active,
             key=lambda record: (
@@ -443,12 +462,31 @@ class MemoryGovernance:
         )
 
     def _find_active(self, project: str, predicate: Any) -> MemoryRecord | None:
-        active = self.backend.list(
-            scope={"project": project}, statuses=["active"], limit=1000
-        )
+        active = self.backend.list(scope={"project": project}, statuses=["active"], limit=1000)
         for record in active:
             if predicate(record):
                 return record
         if len(active) == 1000:
             raise StoreError("cannot inspect all active memories: scan truncated")
         return None
+
+    def _current_records(self, project: str) -> list[MemoryRecord]:
+        records: list[MemoryRecord] = []
+        for status in ("active", "pending"):
+            current = self.backend.list(scope={"project": project}, statuses=[status], limit=1001)
+            if len(current) == 1001:
+                raise StoreError(f"cannot inspect more than 1000 {status} memories for Write Gate")
+            records.extend(current)
+        return records
+
+
+def _legacy_resolution(kind: str, subject: str | None) -> SubjectResolution:
+    if kind in {"preference", "project_config", "decision"}:
+        if subject is None:
+            return SubjectResolution("review", None, None, "canonical_subject_required")
+        return SubjectResolution("resolved", "keyed", subject, "trusted_subject")
+    if kind == "fact" and subject is not None:
+        return SubjectResolution("resolved", "keyed", subject, "trusted_subject")
+    if kind in {"fact", "lesson", "failure"}:
+        return SubjectResolution("episodic", "episodic", None, "legacy_episodic")
+    return SubjectResolution("reject", None, None, "unsupported_kind")

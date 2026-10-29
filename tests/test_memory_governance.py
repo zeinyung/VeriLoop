@@ -319,11 +319,12 @@ def test_governance_m3_preference_is_active_and_task_fact_is_pending(
         kind="preference",
         scope={"project": "a"},
         source="user",
+        subject="test-framework",
     )
     pending = governed.add(
         "the entrypoint is src/main.py",
         kind="fact",
-        scope={"project": "a", "source_digest": "d1"},
+        scope={"project": "a", "source_path": "src/main.py", "source_digest": "d1"},
         source="tool",
         run_id="run-1",
         evidence_ids=["evidence-1"],
@@ -332,13 +333,13 @@ def test_governance_m3_preference_is_active_and_task_fact_is_pending(
         run_id="run-1", scope={"project": "a"},
     )] == [pending]
     found = governed.recall(
-        "pytest", scope={"project": "a", "source_digest": "d1"}
+        "pytest", scope={"project": "a", "source_path": "src/main.py", "source_digest": "d1"}
     )
     assert [record.id for record in found] == [preference]
     assert governed.activate(pending) is True
     assert governed.pending_for_run(run_id="run-1", scope={"project": "a"}) == []
     found = governed.recall(
-        "entrypoint", scope={"project": "a", "source_digest": "d1"}
+        "entrypoint", scope={"project": "a", "source_path": "src/main.py", "source_digest": "d1"}
     )
     assert pending in {record.id for record in found}
 
@@ -380,11 +381,18 @@ def test_reject_pending_for_run_is_project_scoped_and_idempotent(
     )] == [active]
 
 
-def test_governance_m4_supersedes_same_subject(governed: MemoryGovernance) -> None:
+def test_governance_m4_derived_replacement_waits_for_activation(
+    governed: MemoryGovernance,
+) -> None:
+    scope = {
+        "project": "a",
+        "source_path": "config/deploy.toml",
+        "source_digest": "d1",
+    }
     old = governed.add(
         "deploy listens on port 8080",
         kind="fact",
-        scope={"project": "a", "source_digest": "d1"},
+        scope=scope,
         source="tool",
         subject="deploy-port",
         status="active",
@@ -392,22 +400,30 @@ def test_governance_m4_supersedes_same_subject(governed: MemoryGovernance) -> No
     new = governed.add(
         "deploy listens on port 9090",
         kind="fact",
-        scope={"project": "a", "source_digest": "d1"},
+        scope=scope,
         source="tool",
         subject="deploy-port",
+        run_id="run-1",
     )
     assert new != old
-    active = [record.id for record in governed.backend.list(
+    assert [record.id for record in governed.backend.list(
         scope={"project": "a"}, statuses=["active"]
-    )]
-    superseded = [record.id for record in governed.backend.list(
+    )] == [old]
+    pending = governed.pending_for_run(run_id="run-1", scope={"project": "a"})
+    assert [record.id for record in pending] == [new]
+    assert pending[0].metadata["gate_decision"] == "supersede_pending"
+    assert governed.activate(new)
+    assert [record.id for record in governed.backend.list(
+        scope={"project": "a"}, statuses=["active"]
+    )] == [new]
+    assert [record.id for record in governed.backend.list(
         scope={"project": "a"}, statuses=["superseded"]
-    )]
-    assert active == [new]
-    assert superseded == [old]
+    )] == [old]
 
 
-def test_user_preference_replaces_same_content_tool_record(governed: MemoryGovernance) -> None:
+def test_user_preference_does_not_overwrite_episodic_record(
+    governed: MemoryGovernance,
+) -> None:
     old = governed.add(
         "Always show concise test output", kind="lesson", scope={"project": "a"},
         source="tool", status="active",
@@ -418,12 +434,13 @@ def test_user_preference_replaces_same_content_tool_record(governed: MemoryGover
     )
     assert new != old
     active = governed.backend.list(scope={"project": "a"}, statuses=["active"])
-    assert [record.id for record in active] == [new]
-    assert active[0].metadata["source"] == "user"
-    assert active[0].metadata["subject"] == "test-output"
-    assert [record.id for record in governed.backend.list(
+    assert {record.id for record in active} == {old, new}
+    preference = next(record for record in active if record.id == new)
+    assert preference.metadata["source"] == "user"
+    assert preference.metadata["subject"] == "test-output"
+    assert governed.backend.list(
         scope={"project": "a"}, statuses=["superseded"],
-    )] == [old]
+    ) == []
 
 
 def test_governance_m5_preference_ignores_branch_and_lesson_respects_it(
@@ -434,6 +451,7 @@ def test_governance_m5_preference_ignores_branch_and_lesson_respects_it(
         kind="preference",
         scope={"project": "a", "branch": "main"},
         source="user",
+        subject="indentation",
     )
     main_lesson = governed.add(
         "run make check before pushing",
@@ -504,6 +522,7 @@ def test_scope_experiment_branch_isolation(governed: MemoryGovernance) -> None:
         kind="preference",
         scope={"project": "a", "branch": "main"},
         source="user",
+        subject="indentation",
     )
     main_lesson = governed.add(
         "run make check before pushing",
@@ -537,7 +556,7 @@ def test_scope_experiment_uncommitted_file_change_invalidates_volatile_fact(
     volatile = governed.add(
         "answer lives in module.py",
         kind="fact",
-        scope={"project": "a", "source_digest": before},
+        scope={"project": "a", "source_path": "module.py", "source_digest": before},
         source="tool",
         status="active",
     )
@@ -556,7 +575,8 @@ def test_scope_experiment_uncommitted_file_change_invalidates_volatile_fact(
     found = {
         record.id
         for record in governed.recall(
-            "the repo runs pytest", scope={"project": "a", "source_digest": after}
+            "the repo runs pytest",
+            scope={"project": "a", "source_path": "module.py", "source_digest": after},
         )
     }
     assert stable in found
@@ -611,9 +631,9 @@ def test_legacy_volatile_fact_without_source_path_is_retired_on_digest_mismatch(
     governed: MemoryGovernance,
 ) -> None:
     original = {"project": "a", "source_digest": "original"}
-    memory_id = governed.add(
+    memory_id = governed.backend.add(
         "the old fact describes source.py", kind="fact", scope=original,
-        source="tool", status="active",
+        source="tool", status="active", metadata={"stability": "volatile"},
     )
     changed = {**original, "source_path": "source.py", "source_digest": "changed"}
     assert memory_id not in {record.id for record in governed.recall(
@@ -634,8 +654,9 @@ def test_scope_experiment_volatile_fact_requires_source_digest(
         governed.add(
             "volatile fact",
             kind="fact",
-            scope={"project": "a"},
+            scope={"project": "a", "source_path": "module.py"},
             source="tool",
+            run_id="run-1",
             stability="volatile",
         )
 

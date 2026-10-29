@@ -100,7 +100,7 @@ def test_trusted_user_preference_remains_directly_active(ctx: ToolContext) -> No
     scope = run_scope(ctx)
     memory_id = governed.add(
         "Always show concise test output for this project",
-        kind="preference", scope=scope, source="user",
+        kind="preference", scope=scope, source="user", subject="test-output",
     )
     assert [item.id for item in governed.recall("concise test output", scope=scope)] == [
         memory_id,
