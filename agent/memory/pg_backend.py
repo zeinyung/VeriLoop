@@ -240,6 +240,61 @@ class PgMemoryBackend:
             result = conn.execute("DELETE FROM memories WHERE id = %s", (memory_id,))
         return bool(getattr(result, "rowcount", 0))
 
+    def activate_pending(
+        self,
+        memory_id: str,
+        *,
+        supersedes_id: str | None,
+        evidence_ids: Sequence[str],
+    ) -> bool:
+        """在一个 PostgreSQL 事务中激活候选并替换旧 keyed 记录。"""
+        with db.connect(self.url) as conn:
+            candidate = conn.execute(
+                """
+                SELECT status, supersedes_id, scope ->> 'project'
+                FROM memories WHERE id = %s FOR UPDATE
+                """,
+                (memory_id,),
+            ).fetchone()
+            if (
+                candidate is None
+                or candidate[0] != "pending"
+                or candidate[1] != supersedes_id
+            ):
+                return False
+            if supersedes_id is not None:
+                previous = conn.execute(
+                    """
+                    SELECT status, scope ->> 'project'
+                    FROM memories WHERE id = %s FOR UPDATE
+                    """,
+                    (supersedes_id,),
+                ).fetchone()
+                if (
+                    previous is None
+                    or previous[0] != "active"
+                    or previous[1] != candidate[2]
+                ):
+                    return False
+                conn.execute(
+                    """
+                    UPDATE memories
+                    SET status = 'superseded',
+                        metadata = metadata || '{"status":"superseded"}'::jsonb
+                    WHERE id = %s
+                    """,
+                    (supersedes_id,),
+                )
+            result = conn.execute(
+                """
+                UPDATE memories
+                SET status = 'active', metadata = metadata || %s::jsonb
+                WHERE id = %s
+                """,
+                (json.dumps({"status": "active", "evidence_ids": list(evidence_ids)}), memory_id),
+            )
+        return bool(getattr(result, "rowcount", 0))
+
     def stats(self) -> dict[str, Any]:
         with db.connect(self.url) as conn:
             rows = conn.execute(

@@ -41,6 +41,7 @@ from agent.workspace.watcher import WorkspaceChange, WorkspaceWatcher
 
 if TYPE_CHECKING:
     from agent.graph.state import AgentState
+    from agent.memory.runtime import MemoryRuntime
 
 log = logging.getLogger(__name__)
 
@@ -677,8 +678,10 @@ class CompletionGate:
     def __init__(
         self, ctx: ToolContext, checks: list[CheckSpec], *,
         task_meta: dict[str, object] | None = None,
+        memory_runtime: MemoryRuntime | None = None,
     ) -> None:
         self.ctx = ctx
+        self.memory_runtime = memory_runtime
         self._checks = tuple(
             check.model_copy(deep=True)
             for check in checks
@@ -892,6 +895,47 @@ class CompletionGate:
                               decision.missing_checks else "unverified",
                     "reasons": [*decision.reasons, *dict.fromkeys(issues)],
                 })
+            stale_evidence = [
+                {"check_id": check.check_id, "evidence_id": item.id}
+                for check in self._checks if check.required
+                if (item := self._latest(current, check)) is not None
+                and item.status == "passed"
+                and (
+                    item.workspace_version != latest.workspace_version
+                    or current.get("evidence_version", 0) != latest.workspace_version
+                    or (candidate is not None and (
+                        item.files_digest != candidate.get("snapshot_digest")
+                        or item.workspace_version != candidate.get("snapshot_version")
+                    ))
+                )
+            ]
+            if self.ctx.events is not None:
+                self.ctx.events.emit(
+                    EventType.COMPLETION_DECIDED,
+                    source="submission" if candidate is not None else "gate",
+                    status=decision.status, allowed=decision.allowed,
+                    rules=sorted({rule for reason in decision.reasons
+                                  for rule in reason.partition(":")[0].split("/")
+                                  if rule in {"G1", "G2", "G4", "G5", "G6", "G7", "G8", "G9"}}),
+                    missing_checks=decision.missing_checks, invalid_checks=decision.invalid_checks,
+                    stale_evidence=stale_evidence,
+                    planner_only_checks=decision.planner_only_checks,
+                    evidence_ids=decision.evidence_ids, workspace_version=latest.workspace_version,
+                    phase="accepted" if decision.allowed else "rejected",
+                    snapshot_digest=candidate.get("snapshot_digest") if candidate else None,
+                    workspace_digest=latest.snapshot.workspace_digest,
+                    reasons=decision.reasons,
+                )
+            if self.memory_runtime is not None:
+                from agent.graph.state import merge_usage
+
+                runtime = self.memory_runtime.process(
+                    current.get("memory_event_ids", [])
+                )
+                current["memory_event_ids"] = list(runtime.processed_event_ids)
+                current["usage"] = merge_usage(current, runtime.usage)
+                updates["memory_event_ids"] = list(runtime.processed_event_ids)
+                updates["usage"] = current["usage"]
             governed = run_governance(self.ctx)
             if governed is not None and self.ctx.run_id:
                 scope = run_scope(self.ctx)
@@ -943,37 +987,6 @@ class CompletionGate:
                     HumanMessage(content="Candidate rejected; it may be corrected and resubmitted. "
                                  + "; ".join(decision.reasons)),
                 ]
-            if self.ctx.events is not None:
-                stale_evidence = [
-                    {"check_id": check.check_id, "evidence_id": item.id}
-                    for check in self._checks if check.required
-                    if (item := self._latest(current, check)) is not None
-                    and item.status == "passed"
-                    and (
-                        item.workspace_version != latest.workspace_version
-                        or current.get("evidence_version", 0) != latest.workspace_version
-                        or (candidate is not None and (
-                            item.files_digest != candidate.get("snapshot_digest")
-                            or item.workspace_version != candidate.get("snapshot_version")
-                        ))
-                    )
-                ]
-                self.ctx.events.emit(
-                    EventType.COMPLETION_DECIDED,
-                    source="submission" if candidate is not None else "gate",
-                    status=decision.status, allowed=decision.allowed,
-                    rules=sorted({rule for reason in decision.reasons
-                                  for rule in reason.partition(":")[0].split("/")
-                                  if rule in {"G1", "G2", "G4", "G5", "G6", "G7", "G8", "G9"}}),
-                    missing_checks=decision.missing_checks, invalid_checks=decision.invalid_checks,
-                    stale_evidence=stale_evidence,
-                    planner_only_checks=decision.planner_only_checks,
-                    evidence_ids=decision.evidence_ids, workspace_version=latest.workspace_version,
-                    phase="accepted" if decision.allowed else "rejected",
-                    snapshot_digest=candidate.get("snapshot_digest") if candidate else None,
-                    workspace_digest=latest.snapshot.workspace_digest,
-                    reasons=decision.reasons,
-                )
             if final and not decision.allowed:
                 updates["status"] = (
                     RunStatus.ABORTED if current.get("status") is RunStatus.ABORTED

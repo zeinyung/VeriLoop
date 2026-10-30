@@ -247,6 +247,25 @@ class Mem0Backend:
             return False
         return True
 
+    def activate_pending(
+        self,
+        memory_id: str,
+        *,
+        supersedes_id: str | None,
+        evidence_ids: Sequence[str],
+    ) -> bool:
+        """Mem0 无跨记录事务；失败时恢复候选状态，不伪装原子性。"""
+        if not self.update(
+            memory_id,
+            status="active",
+            metadata={"evidence_ids": list(evidence_ids)},
+        ):
+            return False
+        if supersedes_id is None or self.update(supersedes_id, status="superseded"):
+            return True
+        self.update(memory_id, status="pending")
+        raise StoreError(f"cannot supersede active memory {supersedes_id}")
+
     def stats(self) -> dict[str, Any]:
         result = self._memory.get_all(
             filters={"agent_id": self.agent_id}, top_k=1000

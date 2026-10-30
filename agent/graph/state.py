@@ -59,6 +59,7 @@ class AgentState(TypedDict, total=False):
     approval_refusals: dict[str, str]
     approval_deadline_at: float | None
     preference_approval_targets: dict[str, str | None]
+    memory_event_ids: list[str]
     completion: CompletionDecision | None
     submission_accepted: bool
     last_observation: Observation | None
@@ -129,6 +130,7 @@ def initial_state(run_id: str, task: str) -> AgentState:
         approval_refusals={},
         approval_deadline_at=None,
         preference_approval_targets={},
+        memory_event_ids=[],
         completion=None,
         submission_accepted=False,
         last_observation=None,
@@ -225,6 +227,7 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "usage": state.get("usage", Usage()).model_dump(),
         "error": state.get("error"),
         "completion": completion.model_dump(mode="json") if completion is not None else None,
+        "memory_event_ids": state.get("memory_event_ids", []),
         "workspace_version": state.get("workspace_version", 0),
         "workspace_digest": state.get("workspace_digest", ""),
         "evidence": [item.model_dump(mode="json") for item in state.get("evidence", [])],

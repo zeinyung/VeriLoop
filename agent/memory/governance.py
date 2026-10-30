@@ -10,21 +10,35 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from agent.errors import StoreError
-from agent.memory.backend import VALID_KINDS, MemoryBackend
+from agent.memory.backend import MemoryBackend
 from agent.memory.models import MEMORY_CANDIDATE_SCHEMA_VERSION
 from agent.memory.subject import SubjectResolution
-from agent.memory.write_gate import MemoryWriteGate, MemoryWriteRequest, make_candidate_id
+from agent.memory.write_gate import (
+    MemoryGateResult,
+    MemoryWriteGate,
+    MemoryWriteRequest,
+    make_candidate_id,
+)
 from agent.types import MemoryRecord
 
 if TYPE_CHECKING:
     from agent.tools.registry import ToolContext
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class GovernedMemoryWrite:
+    """一次 Write Gate 裁决及其可选持久化结果。"""
+
+    gate: MemoryGateResult
+    memory_id: str | None
 
 
 def memory_project(project_root: str | Path, *, explicit: str = "") -> str:
@@ -154,46 +168,73 @@ class MemoryGovernance:
             outcome=payload.get("outcome"),
             environment=payload.get("environment") or {},
         )
-        result = self.write_gate.decide(request, self._current_records(project))
+        if evidence_ids is not None:
+            payload["evidence_ids"] = list(evidence)
+        if expires_at is not None:
+            payload["expires_at"] = expires_at.astimezone(UTC).isoformat(timespec="seconds")
+        write = self.write_request(
+            request,
+            metadata=payload,
+            persistence_source=source,
+            expires_at=expires_at,
+        )
+        if write.memory_id is not None:
+            return write.memory_id
+        prefix = "M1: " if write.gate.rule == "source_scope" else "memory write denied: "
+        raise ValueError(prefix + ", ".join(write.gate.reasons))
+
+    def write_request(
+        self,
+        request: MemoryWriteRequest,
+        *,
+        metadata: dict[str, Any] | None = None,
+        persistence_source: str | None = None,
+        expires_at: datetime | None = None,
+    ) -> GovernedMemoryWrite:
+        """裁决一个已解析请求；reject/review 只返回审计结果，不写后端。"""
+        result = self.write_gate.decide(
+            request,
+            self._current_records(request.project),
+        )
         if result.decision == "duplicate":
             if result.duplicate_id is None:
                 raise StoreError("Write Gate returned duplicate without a record id")
-            return result.duplicate_id
+            return GovernedMemoryWrite(result, result.duplicate_id)
         if not result.persists:
-            prefix = "M1: " if result.rule == "source_scope" else "memory write denied: "
-            raise ValueError(prefix + ", ".join(result.reasons))
-        if kind not in VALID_KINDS:
-            raise ValueError(f"memory backend does not support kind {kind!r} before MEM-WRITE-006")
+            return GovernedMemoryWrite(result, None)
 
+        payload = dict(metadata or {})
         payload.update(
             {
-                "schema_version": MEMORY_CANDIDATE_SCHEMA_VERSION,
-                "candidate_id": candidate_id,
+                "schema_version": request.schema_version,
+                "candidate_id": request.candidate_id,
                 "idempotency_key": request.idempotency_key,
                 "identity_mode": result.identity_mode,
                 "canonical_subject": result.canonical_subject,
-                "evidence_event_ids": list(evidence),
+                "evidence_event_ids": list(request.evidence_event_ids),
                 "gate_decision": result.decision,
                 "gate_reasons": list(result.reasons),
+                "problem_signature": request.problem_signature,
+                "action": request.action,
+                "outcome": request.outcome,
+                "environment": dict(request.environment),
             }
         )
-        if declared_stability is not None:
-            payload["stability"] = declared_stability
-        elif kind == "fact":
+        if request.stability is not None:
+            payload["stability"] = request.stability
+        elif request.kind == "fact":
             payload["stability"] = "volatile"
-        if evidence_ids is not None:
-            payload["evidence_ids"] = list(evidence)
-        if run_id:
-            payload["run_id"] = run_id
+        if request.run_id:
+            payload["run_id"] = request.run_id
         if expires_at is not None:
-            # M7：过期时间同时写进 payload，治理层召回时按它过滤并保留审计。
             payload["expires_at"] = expires_at.astimezone(UTC).isoformat(timespec="seconds")
+
         memory_id = self.backend.add(
-            text,
-            kind=kind,
-            scope=write_scope,
-            source=source,
-            subject=subject,
+            request.statement,
+            kind=request.kind,
+            scope=dict(request.scope),
+            source=persistence_source or request.source,
+            subject=result.canonical_subject,
             status=result.status or "pending",
             metadata=payload,
             expires_at=expires_at,
@@ -206,7 +247,7 @@ class MemoryGovernance:
         ):
             self.backend.update(memory_id, status="pending")
             raise StoreError(f"cannot supersede active memory {result.supersedes_id}")
-        return memory_id
+        return GovernedMemoryWrite(result, memory_id)
 
     def active_user_preference(self, *, scope: dict[str, Any], subject: str) -> bool:
         """Conservatively detect an explicit preference before tool execution."""
@@ -352,25 +393,31 @@ class MemoryGovernance:
         candidate = next((record for record in pending if record.id == memory_id), None)
         if candidate is None:
             return False
-        subject = candidate.metadata.get("subject")
+        subject = candidate.metadata.get("canonical_subject") or candidate.metadata.get(
+            "subject"
+        )
         previous = None
         if subject:
             project = str(candidate.metadata.get("scope", {}).get("project", ""))
             previous = self._find_active(
                 project,
                 lambda record: (
-                    record.kind == candidate.kind and record.metadata.get("subject") == subject
+                    record.kind == candidate.kind
+                    and (
+                        record.metadata.get("canonical_subject")
+                        or record.metadata.get("subject")
+                    )
+                    == subject
                 ),
             )
-            if previous is not None and previous.id != candidate.metadata.get("supersedes"):
+            expected = candidate.metadata.get("supersedes")
+            if (previous.id if previous is not None else None) != expected:
                 return False  # a newer active value appeared after the candidate
-        metadata = {"evidence_ids": list(evidence_ids)} if evidence_ids is not None else None
-        if not self.backend.update(memory_id, status="active", metadata=metadata):
-            return False
-        if previous is not None and not self.backend.update(previous.id, status="superseded"):
-            self.backend.update(memory_id, status="pending")
-            raise StoreError(f"cannot supersede active memory {previous.id}")
-        return True
+        return self.backend.activate_pending(
+            memory_id,
+            supersedes_id=previous.id if previous is not None else None,
+            evidence_ids=list(evidence_ids or ()),
+        )
 
     def reject(self, memory_id: str) -> bool:
         """M3：验证失败或被拒时把候选标记为 rejected。"""
@@ -478,6 +525,10 @@ class MemoryGovernance:
                 raise StoreError(f"cannot inspect more than 1000 {status} memories for Write Gate")
             records.extend(current)
         return records
+
+    def current_records(self, project: str) -> list[MemoryRecord]:
+        """为运行时 Resolver 提供与 Write Gate 完全相同的当前记录视图。"""
+        return self._current_records(project)
 
 
 def _legacy_resolution(kind: str, subject: str | None) -> SubjectResolution:

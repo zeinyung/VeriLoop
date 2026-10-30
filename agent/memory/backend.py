@@ -248,6 +248,14 @@ class MemoryBackend(Protocol):
         text: str | None = None,
     ) -> bool: ...
 
+    def activate_pending(
+        self,
+        memory_id: str,
+        *,
+        supersedes_id: str | None,
+        evidence_ids: Sequence[str],
+    ) -> bool: ...
+
     def forget(self, memory_id: str) -> bool: ...
 
     def stats(self) -> dict[str, Any]: ...

@@ -46,6 +46,8 @@ class EventType(str, Enum):
     MEMORY_EXTRACTION_INVALID = "memory.extraction_invalid"
     MEMORY_EXTRACTION_EXHAUSTED = "memory.extraction_exhausted"
     MEMORY_CANDIDATE = "memory.candidate"
+    MEMORY_GATE_DECIDED = "memory.gate_decided"
+    MEMORY_REVIEW_REQUIRED = "memory.review_required"
     MEMORY_ACTIVATED = "memory.activated"
     MEMORY_REJECTED = "memory.rejected"
     MEMORY_SUPERSEDED = "memory.superseded"

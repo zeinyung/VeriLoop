@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
 from agent.memory import db
-from agent.memory.backend import MemoryBackend, content_hash
+from agent.memory.backend import VALID_KINDS, MemoryBackend, content_hash
 from agent.memory.embeddings import Embedder, cosine
 from agent.types import MemoryRecord
 
@@ -29,7 +29,6 @@ log = logging.getLogger(__name__)
 
 MemoryRecordList: TypeAlias = list[MemoryRecord]
 
-VALID_KINDS = {"lesson", "fact", "preference", "failure"}
 HALF_LIFE_DAYS = 45.0
 
 
@@ -130,6 +129,30 @@ class InMemoryStore:
             row["text"] = text
             row["embedding"] = self.embedder.embed([text])[0]
             row["metadata"]["content_hash"] = content_hash(text)
+        return True
+
+    def activate_pending(
+        self,
+        memory_id: str,
+        *,
+        supersedes_id: str | None,
+        evidence_ids: Sequence[str],
+    ) -> bool:
+        candidate = self._rows.get(memory_id)
+        previous = self._rows.get(supersedes_id) if supersedes_id is not None else None
+        if candidate is None or candidate["metadata"].get("status") != "pending":
+            return False
+        if supersedes_id is not None and (
+            previous is None or previous["metadata"].get("status") != "active"
+        ):
+            return False
+        candidate["metadata"] = {
+            **candidate["metadata"],
+            "status": "active",
+            "evidence_ids": list(evidence_ids),
+        }
+        if previous is not None:
+            previous["metadata"] = {**previous["metadata"], "status": "superseded"}
         return True
 
     @staticmethod

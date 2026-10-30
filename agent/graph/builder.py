@@ -15,6 +15,8 @@ from agent.graph.nodes.recovery import RecoveryNode
 from agent.graph.routing import GraphRoutes
 from agent.graph.state import AgentState
 from agent.graph.verification import CheckSpec, CompletionGate, build_required_checks
+from agent.memory.governance import MemoryGovernance
+from agent.memory.runtime import MemoryRuntime
 
 __all__ = ["build_graph", "over_budget"]
 
@@ -33,11 +35,17 @@ def build_graph(
     replan_enabled = (
         settings.event_replanning if event_replanning is None else event_replanning
     )
+    memory_runtime = (
+        MemoryRuntime(deps.llm, MemoryGovernance(deps.memory), deps.ctx, deps.bus)
+        if deps.memory is not None
+        else None
+    )
     gate = CompletionGate(
         deps.ctx,
         required_checks
         if required_checks is not None
         else build_required_checks(deps.ctx.workspace.root),
+        memory_runtime=memory_runtime,
     )
 
     core = Nodes(deps)

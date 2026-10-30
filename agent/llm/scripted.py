@@ -78,6 +78,8 @@ class ScriptedClient:
 
 def _role_of(system: str) -> str:
     head = system[:200].upper()
+    if "EXTRACT DURABLE MEMORY CANDIDATES" in head:
+        return "memory"
     for role in ("PLANNER", "OBSERVER", "SUMMARISER"):
         if role in head:
             return role.lower()
@@ -142,6 +144,9 @@ def _demo_responder() -> Responder:
                 ),
                 usage=usage,
             )
+
+        if role == "memory":
+            return LLMResponse(text='{"candidates":[]}', usage=usage)
 
         # 执行者
         script: list[ToolCall] = [
