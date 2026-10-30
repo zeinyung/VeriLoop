@@ -217,24 +217,23 @@ def test_m9_forget_leaves_no_orphans(governed: MemoryGovernance) -> None:
 
 
 def test_m9_forget_by_subject_removes_the_group(governed: MemoryGovernance) -> None:
+    subject = "preference.deploy_port"
     first = governed.add(
         "deploy port is 8080",
-        kind="lesson",
+        kind="preference",
         scope={"project": "a"},
-        source="tool",
-        status="active",
-        subject="deploy-port",
+        source="user",
+        subject=subject,
     )
     second = governed.add(
         "deploy port is 9090",
-        kind="lesson",
+        kind="preference",
         scope={"project": "a"},
-        source="tool",
-        status="active",
-        subject="deploy-port",
+        source="user",
+        subject=subject,
     )
     forgotten = governed.forget_by_subject(
-        scope={"project": "a"}, subject="deploy-port"
+        scope={"project": "a"}, subject=subject
     )
     assert set(forgotten) == {first, second}
     assert governed.backend.list(scope={"project": "a"}) == []
