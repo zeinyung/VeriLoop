@@ -175,11 +175,22 @@ suite ([`tests/test_sandbox.py`](tests/test_sandbox.py)).
 
 ## Memory and retrieval
 
-**Long-term memory** holds four kinds of record — `lesson`, `fact`, `preference`,
-`failure` — and nothing else. Transcripts are not memory; they are traces, and
-they live on disk. Recall ranks on cosine similarity with a small recency decay
-and a bonus for memories that keep proving useful, so a note that gets used every
-run floats above one written once and never touched again.
+**Long-term memory** holds six governed kinds: keyed `preference`,
+`project_config`, and `decision`; source-aware `fact`; and episodic `lesson` and
+`failure`. Transcripts are traces, not memory. Selected run events are
+deterministically filtered and redacted, converted to strict structured
+candidates, resolved to stable subjects, and passed through one Write Gate.
+Task-derived records stay `pending` until the existing completion gate activates
+or rejects them; only `active` records enter ordinary recall.
+
+Manual CLI/API input bypasses the extraction model but not the Write Gate. A
+manual fact must be declared `stable` or bound to a real workspace file. Keyed
+input requires a canonical dotted subject such as
+`preference.testing.output_verbosity`. `aca memory list` defaults to the current
+project's active records; `aca memory audit --review` and
+`GET /api/memory/audit?review_only=true` expose redacted review decisions without
+putting them into recall. The dashboard Memory view offers the same active,
+review, and audit modes.
 
 **Retrieval** is hybrid. Postgres runs cosine over pgvector *and* full-text over a
 stored `tsvector`, and the two rankings are normalised and blended. Neither half

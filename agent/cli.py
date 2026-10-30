@@ -262,7 +262,11 @@ def memory_add(
     text: str = typer.Argument(...),
     kind: str = typer.Option("fact", "--kind"),
     project: str = typer.Option(None, "--project", help="Stable memory project ID"),
-    subject: str = typer.Option(None, "--subject", help="Required topic key for preferences"),
+    subject: str = typer.Option(
+        None,
+        "--subject",
+        help="Canonical dotted key for preference, project_config, or decision",
+    ),
     stability: str = typer.Option(None, "--stability", help="'stable' for file-independent facts"),
     source_path: str = typer.Option(
         None, "--source-path", help="File inside workspace root for volatile facts",
@@ -278,10 +282,66 @@ def memory_add(
         memory_id = add_user_memory(
             store, settings, text, kind=kind, project=project,
             subject=subject, stability=stability, source_path=source_path,
+            audit_dir=settings.trace_dir,
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     console.print(memory_id)
+
+
+@memory_app.command("forget")
+def memory_forget(
+    memory_id: str = typer.Argument(...),
+    project: str = typer.Option(None, "--project", help="Stable memory project ID"),
+) -> None:
+    """Forget one memory from the selected project and append an audit event."""
+    from agent.memory.manual import forget_user_memory
+    from agent.memory.store import build_memory_store
+
+    settings = get_settings()
+    if not forget_user_memory(
+        build_memory_store(settings),
+        settings,
+        memory_id,
+        project=project,
+        audit_dir=settings.trace_dir,
+    ):
+        console.print(f"[red]no memory {memory_id!r} in the selected project[/]")
+        raise typer.Exit(1)
+    console.print(memory_id)
+
+
+@memory_app.command("audit")
+def memory_audit(
+    limit: int = typer.Option(100, "-n"),
+    project: str = typer.Option(None, "--project", help="Stable memory project ID"),
+    run_id: str = typer.Option(None, "--run-id"),
+    review_only: bool = typer.Option(False, "--review", help="Show only review entries"),
+) -> None:
+    """Inspect redacted Gate and lifecycle events for one project."""
+    from agent.memory.audit import read_memory_audit
+    from agent.memory.governance import memory_project
+
+    settings = get_settings()
+    project_id = memory_project(
+        settings.workspace_root,
+        explicit=project if project is not None else settings.memory_project,
+    )
+    try:
+        entries = read_memory_audit(
+            settings.trace_dir,
+            project=project_id,
+            run_id=run_id,
+            review_only=review_only,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    table = Table("event", "run", "details", box=None)
+    for entry in entries:
+        details = json.dumps(entry.data, ensure_ascii=False, sort_keys=True)
+        table.add_row(entry.type, entry.run_id, details[:160])
+    console.print(table)
 
 
 @memory_app.command("stats")

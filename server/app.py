@@ -404,6 +404,38 @@ async def list_memory(
     }
 
 
+@app.get("/api/memory/audit")
+async def list_memory_audit(
+    limit: int = 100,
+    project: str | None = None,
+    run_id: str | None = None,
+    review_only: bool = False,
+) -> dict[str, Any]:
+    from agent.memory.audit import read_memory_audit
+    from agent.memory.governance import memory_project
+
+    settings = app.state.settings
+    project_id = memory_project(
+        settings.workspace_root,
+        explicit=project if project is not None else settings.memory_project,
+    )
+    try:
+        entries = read_memory_audit(
+            settings.trace_dir,
+            project=project_id,
+            run_id=run_id,
+            review_only=review_only,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "project": project_id,
+        "review_only": review_only,
+        "events": [entry.model_dump(mode="json") for entry in entries],
+    }
+
+
 @app.post("/api/memory", status_code=201)
 async def add_memory(payload: MemoryRequest) -> dict[str, Any]:
     from agent.memory.manual import add_user_memory
@@ -414,6 +446,7 @@ async def add_memory(payload: MemoryRequest) -> dict[str, Any]:
             kind=payload.kind, project=payload.project,
             subject=payload.subject, stability=payload.stability,
             source_path=payload.source_path,
+            audit_dir=app.state.settings.trace_dir,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -421,8 +454,16 @@ async def add_memory(payload: MemoryRequest) -> dict[str, Any]:
 
 
 @app.delete("/api/memory/{memory_id}")
-async def forget_memory(memory_id: str) -> dict[str, Any]:
-    if not app.state.memory.forget(memory_id):
+async def forget_memory(memory_id: str, project: str | None = None) -> dict[str, Any]:
+    from agent.memory.manual import forget_user_memory
+
+    if not forget_user_memory(
+        app.state.memory,
+        app.state.settings,
+        memory_id,
+        project=project,
+        audit_dir=app.state.settings.trace_dir,
+    ):
         raise HTTPException(status_code=404, detail="no such memory")
     return {"deleted": memory_id}
 

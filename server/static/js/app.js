@@ -332,7 +332,7 @@ const RENDERERS = {
     body: esc(d.summary),
     detail: d.concerns?.length ? `concerns:\n- ${d.concerns.join("\n- ")}` : "",
   }),
-  "memory.write": (d) => ({ kind: "info", body: `Remembered: ${esc(clip(d.text, 160))}` }),
+  "memory.write": (d) => ({ kind: "info", body: `Memory write accepted from ${esc(d.source ?? "tool")}.` }),
   "verification.recorded": (d) => ({
     kind: d.status === "passed" ? "ok" : "warn",
     body: `Check <code>${esc(d.check_id)}</code>: ${esc(d.status)} (exit ${esc(d.exit_code ?? "unknown")})`,
@@ -366,9 +366,20 @@ const RENDERERS = {
     kind: "info", body: `Context budget for <code>${esc(d.phase)}</code>`,
     detail: JSON.stringify(d, null, 2),
   }),
-  "memory.candidate": (d) => ({ kind: "info", body: `Memory candidate <code>${esc(d.memory_id)}</code> pending verification.` }),
+  "memory.candidate": (d) => ({ kind: "info", body: `Memory candidate <code>${esc(d.candidate_id)}</code> extracted.` }),
+  "memory.gate_decided": (d) => ({
+    kind: d.decision === "reject" || d.decision === "review" ? "warn" : "info",
+    body: `Memory Gate decided <strong>${esc(d.decision)}</strong> for <code>${esc(d.candidate_id)}</code>.`,
+    detail: (d.reasons ?? []).join("; "),
+  }),
+  "memory.review_required": (d) => ({
+    kind: "warn",
+    body: `Memory candidate <code>${esc(d.candidate_id)}</code> requires review.`,
+    detail: [d.summary, ...(d.reasons ?? [])].filter(Boolean).join("\n"),
+  }),
   "memory.activated": (d) => ({ kind: "ok", body: `Memory <code>${esc(d.memory_id)}</code> activated.` }),
   "memory.rejected": (d) => ({ kind: "warn", body: `Memory <code>${esc(d.memory_id)}</code> rejected.`, detail: (d.reasons ?? []).join("; ") }),
+  "memory.forgotten": (d) => ({ kind: "warn", body: `Memory <code>${esc(d.memory_id)}</code> forgotten.` }),
   "run.warning": (d) => ({ kind: "warn", body: esc(d.message) }),
   "run.finished": (d) => ({ kind: d.status === "succeeded" ? "ok" : "error", body: `Run ${esc(d.status)}.` }),
 };
@@ -489,6 +500,43 @@ async function loadMemory(query) {
   list.innerHTML = `<li>${'<div class="skeleton"></div>'.repeat(4)}</li>`;
   try {
     const status = $("#memory-status").value;
+    if (status === "review" || status === "audit") {
+      const reviewOnly = status === "review";
+      const { events, project } = await api.get(
+        `/api/memory/audit?review_only=${reviewOnly}&limit=100`,
+      );
+      const needle = (query ?? "").toLowerCase();
+      const visible = needle
+        ? events.filter((event) => JSON.stringify(event).toLowerCase().includes(needle))
+        : events;
+      $("#memory-stats").innerHTML = [
+        [reviewOnly ? "reviews" : "audit events", visible.length],
+        ["project", project],
+      ]
+        .map(([label, value]) => `<div class="stat"><b>${esc(value)}</b><span>${esc(label)}</span></div>`)
+        .join("");
+      if (!visible.length) {
+        list.innerHTML = emptyState(
+          reviewOnly ? "No review entries" : "No memory audit events",
+          "The view is scoped to the current project.",
+        );
+        return;
+      }
+      list.innerHTML = visible
+        .map((event) => {
+          const data = event.data ?? {};
+          const body = data.summary || data.memory_id || data.candidate_id ||
+            (data.reasons ?? []).join("; ") || "No additional details";
+          return `
+            <li class="memory-item">
+              <span class="kind">${esc(event.type.replace("memory.", ""))}</span>
+              <span class="body">${esc(body)}</span>
+              <span class="score">${esc(event.run_id)}</span>
+            </li>`;
+        })
+        .join("");
+      return;
+    }
     const url = `/api/memory?status=${encodeURIComponent(status)}${
       query ? `&q=${encodeURIComponent(query)}` : ""
     }`;
@@ -539,11 +587,11 @@ function initMemoryForms() {
   const sourcePath = $("#memory-source-path");
   const updateFields = () => {
     const isFact = kind.value === "fact";
-    const isPreference = kind.value === "preference";
-    $("#memory-subject-field").hidden = !isPreference;
+    const isKeyed = ["preference", "project_config", "decision"].includes(kind.value);
+    $("#memory-subject-field").hidden = !isKeyed;
     $("#memory-stability-field").hidden = !isFact;
     $("#memory-source-field").hidden = !isFact || stability.value !== "volatile";
-    subject.required = isPreference;
+    subject.required = isKeyed;
     stability.required = isFact;
     sourcePath.required = isFact && stability.value === "volatile";
   };
@@ -560,7 +608,9 @@ function initMemoryForms() {
     if (text.length < 8) return toast("Write a bit more - short memories are not useful later", "error");
     try {
       const body = { text, kind: kind.value };
-      if (kind.value === "preference") body.subject = subject.value.trim();
+      if (["preference", "project_config", "decision"].includes(kind.value)) {
+        body.subject = subject.value.trim();
+      }
       if (kind.value === "fact") {
         body.stability = stability.value;
         if (stability.value === "volatile") body.source_path = sourcePath.value.trim();

@@ -158,26 +158,27 @@ Actor 和 Observe 更新计划前复制对象，避免原地修改传入状态�
 
 ## 记忆治理
 
-长期记忆写入流水线的目标设计、身份分类、失败语义、实施拆分与验收矩阵见
-[`docs/long-term-memory-write-architecture.md`](long-term-memory-write-architecture.md)。该文档明确区分
-当前已实现的 M1–M9 治理与尚待实施的事件预筛、Structured Outputs 候选提取、
-Subject Resolver 和 Memory Write Gate。
+长期记忆写入流水线的设计、身份分类、失败语义与验收矩阵见
+[`docs/long-term-memory-write-architecture.md`](long-term-memory-write-architecture.md)。运行时只消费
+允许列表中的工具、验证和完成事件；预筛负责二次脱敏与稳定批次键，Structured Outputs
+只产出业务候选，Subject Resolver 和固定顺序 Write Gate 决定身份、幂等、冲突与状态。
 
 默认后端是 `mem0 + tei`，TEI 不可用即启动失败；`pg + hashing` 仅显式选择。
 Mem0 与本项目都用 `memories` 表名，因此使用独立数据库 `aca_mem0` 并在启动时
 校验表归属。
 
-治理协议 M1–M9 固定在 `memory/governance.py`：写入必须带 `scope.project` 与合法
-`source`；同内容幂等去重；`source=user` 的显式偏好直接 `active`，Actor 写入一律
-`pending`，由 gate 激活或拒绝；同 `scope+kind+subject` 的新事实 supersede 旧记录；
-召回只取 `active` 并按 `kind` 分级匹配作用域；过期与显式遗忘都保留审计记录。
+治理协议固定在 `memory/governance.py`：写入必须带 `scope.project` 与合法 `source`；
+同候选恢复幂等；用户显式输入直接 `active`，任务推导输入一律 `pending`，由 Completion
+Gate 激活或拒绝；keyed 记录激活时按确定 subject 替换旧值，episodic 记录按证据共存。
+召回只取 `active`，volatile fact 会复核源文件摘要。
 
 旧 `project=default` 记忆不迁移、不自动召回；新写入必须显式带 `scope.project`。
 带 token 的 `POST /api/memory` 和本机 CLI 是手工记忆入口，写入时统一标为
 `source=user`。手工 `fact` 必须显式声明 `stability=stable`，或给出工作区根目录内的
 `source_path`，由程序计算文件摘要并绑定为 volatile。无依据的 fact 被拒绝。
 CLI/API 列表默认只显示当前项目的 `active`；其他项目或状态必须显式选择。
-这类管理列表与 Agent 按 M5/M6 规则进行的召回是不同操作。
+`memory audit` 与 `/api/memory/audit` 从脱敏 trace 查询 Gate、review 与生命周期事件；
+review 项不写入普通记忆表，也不进入召回。这类管理查询与 Agent 召回是不同操作。
 
 ## 上下文预算
 

@@ -17,7 +17,8 @@ const renderers = vm.runInNewContext(
 for (const type of [
   "verification.recorded", "completion.decided", "risk.decision",
   "approval.requested", "approval.resolved", "sandbox.exec", "context.budget",
-  "memory.candidate", "memory.activated", "memory.rejected",
+  "memory.candidate", "memory.gate_decided", "memory.review_required",
+  "memory.activated", "memory.rejected", "memory.forgotten",
 ]) {
   assert.equal(typeof renderers[type], "function", type);
 }

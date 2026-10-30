@@ -12,8 +12,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from agent.memory.audit import append_memory_audit
 from agent.memory.governance import MemoryGovernance, memory_project
 from agent.memory.store import source_digest
+from agent.observability.events import EventType
 from server.app import app
 
 
@@ -115,13 +117,19 @@ def test_memory_can_be_written_read_and_forgotten(client):
 
     assert client.delete(f"/api/memory/{memory_id}").status_code == 200
     assert client.delete(f"/api/memory/{memory_id}").status_code == 404
+    audit = client.get("/api/memory/audit").json()["events"]
+    assert [event["type"] for event in audit[:2]] == [
+        "memory.forgotten",
+        "memory.write",
+    ]
+    assert all("text" not in event["data"] for event in audit)
 
 
 def test_authenticated_user_preference_is_active_and_project_scoped(client):
     created = client.post(
         "/api/memory", json={
             "text": "Always use concise test output", "kind": "preference",
-            "project": "aca", "subject": "test-output",
+            "project": "aca", "subject": "preference.testing.output_verbosity",
         },
     )
     assert created.status_code == 201
@@ -134,11 +142,11 @@ def test_authenticated_user_preference_is_active_and_project_scoped(client):
     record = app.state.memory.list(scope={"project": "aca"}, statuses=["active"])[0]
     assert record.metadata["source"] == "user"
     assert record.metadata["status"] == "active"
-    assert record.metadata["subject"] == "test-output"
+    assert record.metadata["subject"] == "preference.testing.output_verbosity"
 
     default = client.post(
         "/api/memory", json={"text": "Prefer short explanations", "kind": "preference",
-                             "subject": "explanation-style"},
+                             "subject": "preference.response.explanation_style"},
     )
     assert default.status_code == 201
     project = memory_project(app.state.settings.workspace_root)
@@ -152,6 +160,22 @@ def test_authenticated_preference_requires_subject(client):
         "text": "Always use concise test output", "kind": "preference", "project": "aca",
     })
     assert response.status_code == 400
+
+
+def test_manual_keyed_memory_requires_canonical_subject(client):
+    invalid = client.post("/api/memory", json={
+        "text": "Use PostgreSQL for the primary database",
+        "kind": "decision",
+        "subject": "database-choice",
+    })
+    assert invalid.status_code == 400
+
+    created = client.post("/api/memory", json={
+        "text": "Use PostgreSQL for the primary database",
+        "kind": "decision",
+        "subject": "decision.database.primary",
+    })
+    assert created.status_code == 201
 
 
 def test_manual_fact_needs_basis_and_is_project_scoped(client):
@@ -221,6 +245,39 @@ def test_memory_browse_defaults_to_current_project_active(client):
         "/api/memory", params={"project": "default"},
     ).json()["memories"]] == [archived]
     assert client.get("/api/memory", params={"status": "bogus"}).status_code == 400
+
+
+def test_memory_audit_review_query_is_project_scoped(client):
+    trace_dir = app.state.settings.trace_dir
+    append_memory_audit(
+        trace_dir,
+        EventType.MEMORY_REVIEW_REQUIRED,
+        run_id="run-review",
+        project=memory_project(app.state.settings.workspace_root),
+        candidate_id="candidate-current",
+        summary="Resolve the subject before writing.",
+        reasons=["ambiguous_alias"],
+    )
+    append_memory_audit(
+        trace_dir,
+        EventType.MEMORY_REVIEW_REQUIRED,
+        run_id="run-other",
+        project="other",
+        candidate_id="candidate-other",
+        summary="Other project.",
+        reasons=["key_required"],
+    )
+
+    response = client.get("/api/memory/audit", params={"review_only": True})
+
+    assert response.status_code == 200
+    assert [event["data"]["candidate_id"] for event in response.json()["events"]] == [
+        "candidate-current"
+    ]
+    assert client.get(
+        "/api/memory/audit",
+        params={"project": "other", "review_only": True},
+    ).json()["events"][0]["data"]["candidate_id"] == "candidate-other"
 
 
 def test_indexing_a_directory_makes_it_searchable(client, tmp_path):
