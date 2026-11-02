@@ -52,6 +52,8 @@ class EventType(str, Enum):
     MEMORY_REJECTED = "memory.rejected"
     MEMORY_SUPERSEDED = "memory.superseded"
     MEMORY_FORGOTTEN = "memory.forgotten"
+    MEMORY_CAPTURE_RECORDED = "memory.capture_recorded"
+    MEMORY_RECALL_REVIEW = "memory.recall_review"
     RETRIEVAL = "memory.retrieval"
     MEMORY_WRITE = "memory.write"
     LLM_CALL = "llm.call"

@@ -7,13 +7,16 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
-from agent.errors import ToolError
+from agent.errors import StoreError, ToolError
 from agent.memory.governance import run_governance, run_scope
 from agent.memory.store import source_digest
 from agent.observability.events import EventType
 from agent.tools.registry import ToolContext, registry
+from agent.types import MemoryRecord
 
 
 def submission_already_recorded(
@@ -85,10 +88,37 @@ def recall(ctx: ToolContext, args: RecallArgs) -> str:
         change = watcher.scan(full=True)
         if ctx.on_files_changed is not None:
             ctx.on_files_changed(change)
-    records = governed.recall(args.query, scope=scope, k=args.k)
+    records = _safe_recall(governed, args.query, scope=scope, k=args.k)
     if not records:
         return f"no memories matched {args.query!r}"
+    _emit_recall_reviews(ctx, records)
     return "\n\n".join(f"[{r.kind} - {r.score:.2f}] {r.text.strip()}" for r in records)
+
+
+def _emit_recall_reviews(ctx: ToolContext, records: list[MemoryRecord]) -> None:
+    """召回发现相互冲突的 active 事实时只记 Review 事件，不修改事实。"""
+    from agent.memory.reconciler import pairwise_conflicts
+
+    if ctx.events is None:
+        return
+    pairs = pairwise_conflicts([(record.id, record.kind, record.text) for record in records])
+    for left, right, reason in pairs:
+        ctx.events.emit(
+            EventType.MEMORY_RECALL_REVIEW,
+            memory_ids=[left, right],
+            reason_code=reason,
+            project=ctx.memory_project,
+        )
+
+
+def _safe_recall(
+    governed: Any, query: str, *, scope: dict[str, Any], k: int
+) -> list[MemoryRecord]:
+    """记忆后端不可用时返回明确 ToolError，绝不返回空列表冒充“没有记忆”。"""
+    try:
+        return governed.recall(query, scope=scope, k=k)
+    except StoreError as exc:
+        raise ToolError(f"long-term memory is unavailable: {exc}") from exc
 
 
 class RememberArgs(BaseModel):
@@ -128,14 +158,19 @@ def remember(ctx: ToolContext, args: RememberArgs) -> str:
             raise ToolError("memory source_path must name an existing file")
         scope["source_path"] = path.relative_to(ctx.workspace.root).as_posix()
         scope["source_digest"] = source_digest(path)
-    record_id = governed.add(
-        args.text.strip(), kind=args.kind, scope=scope, source="tool",
-        subject=args.subject.strip() if args.subject else None,
-        run_id=ctx.run_id, evidence_ids=[], stability=args.stability,
+    try:
+        record_id = governed.add(
+            args.text.strip(), kind=args.kind, scope=scope, source="tool",
+            subject=args.subject.strip() if args.subject else None,
+            run_id=ctx.run_id, evidence_ids=[], stability=args.stability,
+        )
+    except StoreError as exc:
+        # 显式写入失败必须反馈，不能静默当作已记住。
+        raise ToolError(f"long-term memory write failed: {exc}") from exc
+    pending = any(
+        record.id == record_id
+        for record in governed.pending_for_run(run_id=ctx.run_id, scope=scope)
     )
-    pending = any(record.id == record_id for record in governed.pending_for_run(
-        run_id=ctx.run_id, scope=scope,
-    ))
     if pending and ctx.events is not None:
         ctx.events.emit(
             EventType.MEMORY_CANDIDATE, memory_id=record_id,

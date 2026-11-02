@@ -1,18 +1,25 @@
-"""把运行事件转成受治理的 pending 长期记忆候选。"""
+"""把运行事件转成 inbox 候选的运行时装配。
+
+关键语义（设计稿 M3/M5 要求，本模块负责保证）：
+
+1. **合法空候选与失败是两种结果**。模型两次都给出非法输出、或给出的候选全部证据不可
+   回指，都算 `failed`，而不是"没有候选"。
+2. **失败范围不推进处理水位**。只有候选全部落库（或确实没有候选）时，
+   `processed_event_ids` 才前进；否则调用方拿回原水位，下一次运行可以重试同一批事件。
+3. **自动通道不写 OpenViking**。候选只进 inbox，确认后才由 Store 写入。
+4. 提取失败不影响主任务：调用方（完成门）只记录事件，不改变任务结果。
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from agent.llm.base import LLMClient
-from agent.memory.extractor import MemoryExtractionResult, MemoryExtractor
-from agent.memory.governance import GovernedMemoryWrite, MemoryGovernance
-from agent.memory.models import MEMORY_CANDIDATE_SCHEMA_VERSION, MemoryCandidate
-from agent.memory.prefilter import MemoryEvent, MemoryEventPrefilter, PrefilteredMemoryBatch
-from agent.memory.store import source_digest
-from agent.memory.subject import SubjectResolver
-from agent.memory.write_gate import MemoryWriteRequest
+from agent.memory.capture import CapturePipeline, CaptureStatus
+from agent.memory.inbox import MemoryInbox
+from agent.memory.prefilter import MemoryEvent
+from agent.memory.trace import MemoryTrace
 from agent.observability.events import Event, EventBus, EventType
 from agent.tools.registry import ToolContext
 from agent.types import Usage
@@ -20,153 +27,89 @@ from agent.types import Usage
 
 @dataclass(frozen=True, slots=True)
 class MemoryRuntimeResult:
-    """一次增量事件消费的 checkpoint 结果。"""
+    """一次增量事件消费的结果。
+
+    `processed_event_ids` 是**下一次应视为已处理**的水位；失败时与输入相同。
+    """
 
     processed_event_ids: tuple[str, ...]
-    batch_id: str | None
-    writes: tuple[GovernedMemoryWrite, ...]
-    usage: Usage
-    exhausted: bool = False
+    status: CaptureStatus
+    candidates: int = 0
+    usage: Usage = field(default_factory=Usage)
+    job_id: str | None = None
+    detail: str = ""
+
+    @property
+    def advanced(self) -> bool:
+        return self.status in {"ok", "empty"}
+
+    @property
+    def failed(self) -> bool:
+        return self.status in {"failed", "blocked"}
 
 
 class MemoryRuntime:
-    """复用 Prefilter、Extractor、Resolver 和 Write Gate 的最小运行时装配。"""
+    """复用 Prefilter、FactExtractor 与 inbox 的自动提取装配。"""
 
     def __init__(
         self,
         llm: LLMClient,
-        governance: MemoryGovernance,
         ctx: ToolContext,
         bus: EventBus,
+        *,
+        inbox: MemoryInbox,
+        trace: MemoryTrace | None = None,
+        max_events: int = 20,
+        model: str | None = None,
     ) -> None:
-        self.governance = governance
         self.ctx = ctx
         self.bus = bus
-        self.prefilter = MemoryEventPrefilter()
-        self.extractor = MemoryExtractor(llm, bus=bus)
-        self.resolver = SubjectResolver()
-
-    def process(self, processed_event_ids: list[str]) -> MemoryRuntimeResult:
-        """只消费 checkpoint 尚未记录的稳定事件 ID；重放仍由后端幂等兜底。"""
-        processed = set(processed_event_ids)
-        available = _memory_events(
-            self.bus.history(),
-            run_id=self.ctx.run_id,
-            project=self.ctx.memory_project,
+        self.inbox = inbox
+        self.trace = trace
+        self.pipeline = CapturePipeline(
+            llm, ctx, bus, inbox, trace=trace, max_events=max_events, model=model
         )
-        new_events = [event for event in available if event.event_id not in processed]
-        if not new_events:
-            return MemoryRuntimeResult(tuple(processed_event_ids), None, (), Usage())
 
-        consumed = tuple(dict.fromkeys([*processed_event_ids, *(e.event_id for e in new_events)]))
-        batch = self.prefilter.prepare(
-            new_events,
-            extractor_schema_version=MEMORY_CANDIDATE_SCHEMA_VERSION,
-        )
-        extraction = self.extractor.extract(batch)
-        writes = self._write_candidates(batch, extraction)
+    def process(self, processed_event_ids: list[str] | tuple[str, ...]) -> MemoryRuntimeResult:
+        before = tuple(processed_event_ids)
+        capture = self.pipeline.capture(before)
+        if capture.status == "skipped":
+            # 没有新事件：水位保持原样，不能因为"这次没处理"就清空。
+            return MemoryRuntimeResult(
+                processed_event_ids=before,
+                status=capture.status,
+                usage=capture.usage,
+                detail=capture.detail,
+            )
+        if capture.failed:
+            if self.trace is not None:
+                self.trace.emit(
+                    "capture.watermark_held",
+                    status=capture.status,
+                    job_id=capture.job_id,
+                    reason_code=(capture.issues[0] if capture.issues else None),
+                    error_code=capture.detail[:120] if capture.detail else None,
+                )
+            return MemoryRuntimeResult(
+                processed_event_ids=before,
+                status=capture.status,
+                usage=capture.usage,
+                job_id=capture.job_id,
+                detail=capture.detail,
+            )
         return MemoryRuntimeResult(
-            processed_event_ids=consumed,
-            batch_id=batch.idempotency_key,
-            writes=tuple(writes),
-            usage=extraction.usage,
-            exhausted=extraction.exhausted,
+            processed_event_ids=capture.consumed_event_ids,
+            status=capture.status,
+            candidates=capture.candidates,
+            usage=capture.usage,
+            job_id=capture.job_id,
+            detail=capture.detail,
         )
 
-    def _write_candidates(
-        self,
-        batch: PrefilteredMemoryBatch,
-        extraction: MemoryExtractionResult,
-    ) -> list[GovernedMemoryWrite]:
-        if batch.idempotency_key is None or batch.run_id is None or batch.project is None:
-            return []
-        known_event_ids = [event.event_id for event in batch.events]
-        current = self.governance.current_records(batch.project)
-        subjects: dict[str, list[str]] = {}
-        for record in current:
-            subject = record.metadata.get("canonical_subject") or record.metadata.get("subject")
-            if isinstance(subject, str):
-                subjects.setdefault(record.kind, []).append(subject)
 
-        writes: list[GovernedMemoryWrite] = []
-        for index, candidate in enumerate(extraction.output.candidates):
-            resolution = self.resolver.resolve(
-                candidate,
-                existing_subjects=subjects.get(candidate.kind, ()),
-            )
-            scope, current_digest = self._candidate_scope(candidate, batch)
-            request = MemoryWriteRequest.from_candidate(
-                candidate,
-                batch_id=batch.idempotency_key,
-                candidate_index=index,
-                project=batch.project,
-                run_id=batch.run_id,
-                source="tool",
-                scope=scope,
-                resolution=resolution,
-                known_evidence_event_ids=known_event_ids,
-                current_source_digest=current_digest,
-            )
-            write = self.governance.write_request(request)
-            writes.append(write)
-            self.bus.emit(
-                EventType.MEMORY_GATE_DECIDED,
-                batch_id=batch.idempotency_key,
-                candidate_id=request.candidate_id,
-                kind=candidate.kind,
-                project=batch.project,
-                decision=write.gate.decision,
-                rule=write.gate.rule,
-                reasons=list(write.gate.reasons),
-                memory_id=write.memory_id,
-            )
-            if write.gate.decision == "review":
-                self.bus.emit(
-                    EventType.MEMORY_REVIEW_REQUIRED,
-                    batch_id=batch.idempotency_key,
-                    candidate_id=request.candidate_id,
-                    kind=candidate.kind,
-                    project=batch.project,
-                    summary=candidate.statement[:240],
-                    evidence_event_ids=list(candidate.evidence_event_ids),
-                    reasons=list(write.gate.reasons),
-                )
-            if resolution.canonical_subject is not None:
-                subjects.setdefault(candidate.kind, []).append(
-                    resolution.canonical_subject
-                )
-        return writes
-
-    def _candidate_scope(
-        self,
-        candidate: MemoryCandidate,
-        batch: PrefilteredMemoryBatch,
-    ) -> tuple[dict[str, str], str | None]:
-        scope = {"project": self.ctx.memory_project}
-        if candidate.source_path is None:
-            return scope, None
-        matching = [
-            event
-            for event in batch.events
-            if event.source_path == candidate.source_path and event.source_digest is not None
-        ]
-        if len(matching) != 1:
-            return scope, None
-        scope.update(
-            source_path=candidate.source_path,
-            source_digest=str(matching[0].source_digest),
-        )
-        path = self.ctx.workspace.resolve(candidate.source_path)
-        current = source_digest(path) if path.is_file() else None
-        return scope, current
-
-
-def _memory_events(
-    events: list[Event],
-    *,
-    run_id: str,
-    project: str,
-) -> list[MemoryEvent]:
+# --- 事件映射（预筛输入）--------------------------------------------------
+def memory_events(events: list[Event], *, run_id: str, project: str) -> list[MemoryEvent]:
+    """把总线历史映射成提取输入事件；同一 event_id 只保留第一条。"""
     mapped: dict[str, MemoryEvent] = {}
     for event in events:
         candidate = _memory_event(event, run_id=run_id, project=project)
@@ -234,3 +177,7 @@ def _memory_event(event: Event, *, run_id: str, project: str) -> MemoryEvent | N
         source_path=source_path if isinstance(source_path, str) else None,
         source_digest=source_checksum,
     )
+
+
+__all__ = ["MemoryRuntime", "MemoryRuntimeResult", "memory_events"]
+_ = Literal

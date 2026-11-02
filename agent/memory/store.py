@@ -308,17 +308,26 @@ class PgVectorStore:
 
 def build_memory_store(settings: Any | None = None,
                        embedder: Embedder | None = None) -> MemoryBackend:
-    """默认 Mem0；显式 pg 时用 pgvector 并允许内存回退，不静默切换后端。"""
+    """按 `ACA_MEMORY_BACKEND` 装配后端；不静默切换，也不自动回退到 mem0。
+
+    默认 `openviking`：一个事实的权威正文只存在 OpenViking，不可用就直接报错，
+    不退回 mem0/pg/内存写入。`mem0` 与 `pg` 仅保留给旧数据只读导出与回滚对照。
+    """
     from agent.config import get_settings
     from agent.memory.embeddings import build_embedder
 
     settings = settings or get_settings()
     embedder = embedder or build_embedder(settings)
 
+    if settings.memory_backend == "openviking":
+        from agent.memory.openviking_backend import build_openviking_backend
+
+        # 设计冻结：OpenViking 不可用时显式写入必须失败，不自动回退其它后端。
+        return build_openviking_backend(settings)
+
     if settings.memory_backend == "mem0":
         from agent.memory.mem0_backend import Mem0Backend
 
-        # 设计冻结：默认后端不可用时直接失败，不自动回退到 pg。
         return Mem0Backend(settings, embedder)
 
     if db.is_available(settings.database_url):

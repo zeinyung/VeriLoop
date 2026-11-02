@@ -21,6 +21,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ACA_TRACE_DIR", str(tmp_path / "traces"))
     monkeypatch.setenv("ACA_DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none")
     monkeypatch.setenv("ACA_EMBEDDING_PROVIDER", "hashing")
+    # 授权用例同样不依赖外部记忆服务：见 tests/test_api.py 的同名说明。
+    monkeypatch.setenv("ACA_MEMORY_BACKEND", "pg")
     monkeypatch.setenv("ACA_API_TOKEN", "test-secret")
     get_settings.cache_clear()
     with TestClient(app) as test_client:

@@ -175,22 +175,114 @@ suite ([`tests/test_sandbox.py`](tests/test_sandbox.py)).
 
 ## Memory and retrieval
 
-**Long-term memory** holds six governed kinds: keyed `preference`,
-`project_config`, and `decision`; source-aware `fact`; and episodic `lesson` and
-`failure`. Transcripts are traces, not memory. Selected run events are
-deterministically filtered and redacted, converted to strict structured
-candidates, resolved to stable subjects, and passed through one Write Gate.
-Task-derived records stay `pending` until the existing completion gate activates
-or rejects them; only `active` records enter ordinary recall.
+**Long-term memory** runs on OpenViking (`viking://~/memories/aca/...`), fixed at
+`ghcr.io/volcengine/openviking:v0.5.2.1`. One Markdown file per atomic fact is the
+authoritative copy; SQLite only keeps idempotent operation results, tombstones and
+scope mapping, never a second body. Facts carry four types — `user`, `feedback`,
+`project`, `reference` — and three states — `active`, `needs_review`,
+`superseded`; only `active` facts enter ordinary recall.
 
-Manual CLI/API input bypasses the extraction model but not the Write Gate. A
-manual fact must be declared `stable` or bound to a real workspace file. Keyed
-input requires a canonical dotted subject such as
-`preference.testing.output_verbosity`. `aca memory list` defaults to the current
-project's active records; `aca memory audit --review` and
-`GET /api/memory/audit?review_only=true` expose redacted review decisions without
-putting them into recall. The dashboard Memory view offers the same active,
-review, and audit modes.
+Explicit remember/revise/forget return `done | conflict | retryable | rejected`.
+`done` is only reported after the fact has been read back from its own URI and
+the id, version and body match. Updates require `expected_version`; a mismatch is
+a `conflict`, never an overwrite. Deletes write a minimal tombstone first, then
+`rm`, then prove the URI no longer reads; recall filters tombstoned ids
+unconditionally.
+
+Two OpenViking behaviours drive this design and were verified against the pinned
+version, not assumed from docs:
+
+- `write(mode="create")` is **not** an exclusive create — the server normalises it
+  to `replace`. Uniqueness comes from a UUID memory id, an existence check inside
+  the scope lock, and single-writer credentials.
+- A successful write does **not** mean the fact is searchable yet. Content commit
+  and vector-index commit are separate; recall therefore reads back every `find`
+  hit, and falls back to `ls`/`read` plus keyword matching (reporting
+  `index_not_ready`) instead of pretending nothing is remembered.
+
+The older six-kind governance model (`preference`, `project_config`, `decision`,
+`fact`, `lesson`, `failure`) is mapped explicitly, never silently: see
+`LEGACY_KIND_RULES` / `plan_legacy_migration` in `agent/memory/facts.py`. Records
+whose kind→type mapping cannot be proven enter `needs_review`, and legacy
+`project=default` is not treated as the current project.
+
+**Automatic capture never writes memory.** It is off by default
+(`ACA_MEMORY_CAPTURE_MODE=explicit`). OpenViking's native extraction is disabled
+with `memory.extraction_enabled=false`; the pinned v0.5.2.1 runtime gate verified
+the loaded configuration, completed the session commit task, and observed no
+change across the probe user's complete memory tree. Enable application candidate
+capture explicitly with `ACA_MEMORY_CAPTURE_MODE=run_end`; candidates still require
+approval before the Memory Store writes them. Explicit CLI/API/Agent writes are
+unaffected.
+
+When enabled, after a run ends, selected events are redacted and filtered, turned
+into at most 12 four-type candidates, and stored in a SQLite inbox
+(`memory_jobs` / `memory_candidates`, a separate file from the LangGraph
+checkpoint tables). A legal empty result is distinct from a failure: when the
+model output is unusable, or when every candidate cites an event that does not
+exist, the batch is `failed` and the processing watermark is **not** advanced, so
+the same range is retried. `max_attempts=2` means the model is called at most
+twice; the second failure turns the job `blocked`, which is terminal — `blocked`
+and `done` jobs never call the extractor again. Recall cannot see inbox
+candidates at all.
+
+```bash
+aca memory inbox                       # 待确认候选
+aca memory approve cand_…              # 重新核对 scope/证据 → Reconciler → 写入 OV
+aca memory reject cand_… --reason …    # 丢弃，不写 OV
+aca memory trace -n 20                 # 脱敏阶段 Trace（无正文/无 Prompt）
+```
+
+Approval is per candidate — there is no safe rule for batch approval, so none is
+assumed. The Reconciler then decides deterministically in-scope:
+`DUPLICATE`→`NO_OP`, `SUPERSEDE`→`UPDATE` (only for explicit user corrections),
+`COEXIST`→`ADD`/`UPDATE` (different applicability or supplementary detail), and
+`CONFLICT`→`DEFER` (kept for human review, never overwritten). It never returns
+a physical delete, and it can never change scope, URI, timestamps or versions —
+those come from the store and the existing fact.
+
+Recall produces a Review event when two recalled active facts share a technical
+entity but disagree; it never mutates them. Forgetting a memory also purges its
+inbox copies and its trace lines by memory id (rewrite + verify).
+
+Manual CLI/API input bypasses the extraction model but still goes through the
+Write Gate. `aca memory add --type project ...`, `aca memory update <id>
+--expected-version N`, `aca memory recall <query>` and `POST/PATCH/DELETE
+/api/memory` are the explicit entry points; `aca memory list` defaults to the
+current project's active records, and `aca memory audit --review`
+(`GET /api/memory/audit?review_only=true`) exposes redacted review decisions
+without putting them into recall.
+
+Deployment: `docker/openviking/README.md` (image pin, `ov.conf`, local 512-d
+embedding model, probe). When the service is unavailable, explicit writes fail
+with `retryable`, recall reports `memory_unavailable`, and nothing silently falls
+back to mem0, Postgres or in-memory writes.
+
+### Migrating old mem0 / Postgres data
+
+```bash
+# 1) read-only export (never writes the old store) + auditable snapshot
+aca memory migrate --source pg --out legacy.json --report dry-run.json
+# 2) dry run: plan + reconciliation only, nothing written to OpenViking
+aca memory migrate --source dump --dump legacy.json --project-map default=my-project
+# 3) apply, then rerun to prove idempotency
+aca memory migrate --source dump --dump legacy.json --apply --report migration.json
+```
+
+- 6 kinds → 4 types goes through an explicit table; `preference`, `fact`,
+  `lesson`, `failure` and every non-active status are imported as
+  `needs_review`, so nothing is silently activated. Legacy `project=default`
+  (or an empty project) is **not** mapped to the current project unless you pass
+  `--project-map`.
+- Migration ids are `sha256(migrate|source|legacy_id)`; a rerun compares id +
+  body digest and treats a match as a replay, so no duplicates appear. A changed
+  body is reported as `conflict` and never overwritten.
+- `mem0ai` is no longer a default dependency: `pip install -e ".[legacy-mem0]"`
+  only if you still need the read-only export. `aca memory migrate` reports
+  `tombstone`/`skip` counts so the cutover can be reviewed before it happens.
+- After restoring a backup, run `aca memory replay-tombstones` (or
+  `python scripts/drill_openviking_restore.py` to rehearse it) **before**
+  reopening recall: tombstones are replayed so deleted facts cannot come back.
 
 **Retrieval** is hybrid. Postgres runs cosine over pgvector *and* full-text over a
 stored `tsvector`, and the two rankings are normalised and blended. Neither half
@@ -334,9 +426,15 @@ passed down explicitly. Tests build one directly and never touch `os.environ`.
 | `ACA_LLM_TIMEOUT` | `60` | request timeout in seconds |
 | `ACA_LLM_MAX_RETRIES` | `4` | API retry count |
 | `ACA_INPUT_PRICE`, `ACA_OUTPUT_PRICE`, `ACA_CACHE_PRICE` | model peak rates | optional overrides; set all three together |
-| `ACA_DATABASE_URL` | `postgresql://aca:aca@localhost:5433/aca` | memory + index |
-| `ACA_MEMORY_BACKEND` | `mem0` | `pg` is the explicit rollback backend |
+| `ACA_DATABASE_URL` | `postgresql://aca:aca@localhost:5433/aca` | retrieval index |
+| `ACA_MEMORY_BACKEND` | `openviking` | long-term memory backend; `mem0`/`pg` are legacy read-only rollback paths |
 | `ACA_MEMORY_PROJECT` | empty | explicit memory scope; empty derives it from the workspace |
+| `ACA_OPENVIKING_URL` | `http://127.0.0.1:1933` | OpenViking service endpoint |
+| `ACA_OPENVIKING_API_KEY` | empty | account/user key (never the root key) for memory data calls |
+| `ACA_OPENVIKING_ACCOUNT`, `ACA_OPENVIKING_USER` | empty | optional identity headers when a key is not per-user |
+| `ACA_MEMORY_REQUEST_TIMEOUT_S` | `5` | OpenViking request timeout; a timeout is read back before any retry |
+| `ACA_MEMORY_RECALL_K`, `ACA_MEMORY_RECALL_TOKENS` | `4`, `800` | recall width and injection budget (starting values, not tuned) |
+| `ACA_MEMORY_STATE_PATH` | `./traces/memory-openviking.sqlite3` | idempotency/tombstone/scope store; never fact bodies |
 | `ACA_EMBEDDING_PROVIDER` | `tei` | `bge-large-zh-v1.5` on `:8081`; `pg + hashing` must be chosen explicitly |
 | `ACA_EMBEDDING_MODEL`, `ACA_EMBEDDING_DIM` | `bge-large-zh-v1.5`, `1024` | must match the index |
 | `ACA_MAX_ITERATIONS` | `24` | hard ceiling on act/observe turns |
@@ -368,7 +466,7 @@ agent/
   context/        context budget and eviction order
   workspace/      protected paths and sensitive-file inventory
   llm/            provider client, pricing, and a scripted stand-in
-  memory/         embeddings, Mem0/PG backends, governance, schema
+  memory/         OpenViking backend + facts schema, governance, legacy Mem0/PG rollback, schema
   rag/            chunking, indexing, hybrid retrieval
   tools/          registry, sandbox, and the tools themselves
   observability/  event bus, traces, metrics

@@ -42,6 +42,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ACA_DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "")
     monkeypatch.setenv("ACA_EMBEDDING_PROVIDER", "hashing")
+    # 这些用例验证 HTTP 契约，不需要外部记忆服务：显式选 pg + 不可达数据库，
+    # 走 InMemoryStore 回退。OpenViking 真实路径由
+    # tests/test_memory_openviking_integration.py 单独覆盖。
+    monkeypatch.setenv("ACA_MEMORY_BACKEND", "pg")
 
     from agent.config import get_settings
 

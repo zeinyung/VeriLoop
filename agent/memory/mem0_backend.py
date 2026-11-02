@@ -1,4 +1,7 @@
-"""Mem0Backend：默认记忆后端。
+"""Mem0Backend：旧 mem0 后端（仅保留为只读导出与回滚对照）。
+
+默认运行后端已经是 OpenViking；`mem0ai` 不再是默认依赖（`pip install -e ".[legacy-mem0]"`）。
+本模块只用于批次 C 的"只读导出旧数据"与故障回滚对照，**不参与新写入路径**。
 
 Mem0 的 pgvector provider 用独立库（`aca_mem0`）承载 `memories` 表，避免与项目自己的
 `memories` 表同名冲突；治理字段放进 payload，项目隔离用原生 `user_id`，写入一律
@@ -42,9 +45,10 @@ class Mem0Backend:
     def _build(settings: Any, embedder: Embedder) -> Any:
         try:
             from mem0 import Memory
-        except ImportError as exc:  # pragma: no cover - 依赖已在 requirements 声明
+        except ImportError as exc:  # pragma: no cover - 旧后端是可选依赖
             raise StoreError(
-                "mem0ai is not installed; run `pip install -r requirements.txt`"
+                "mem0ai is optional now (legacy read-only export only); install it with "
+                '`pip install -e ".[legacy-mem0]"`, or use the OpenViking backend'
             ) from exc
 
         db.ensure_database(settings.mem0_database_url)

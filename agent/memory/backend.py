@@ -1,8 +1,12 @@
 """记忆后端协议。
 
-Mem0 与项目自带 pgvector 后端都要实现同一组方法，治理规则（去重、作用域、
-生命周期）只依赖这份协议，不直接触达某个后端。协议方法一律显式携带作用域与
-来源，避免调用方顺手写出一条没有归属的记忆。
+OpenViking 是默认的长期记忆后端，Mem0 与项目自带 pgvector 后端只作为旧数据只读导出和
+回滚对照保留。治理规则（去重、作用域、生命周期）只依赖这份协议，不直接触达某个后端。
+协议方法一律显式携带作用域与来源，避免调用方顺手写出一条没有归属的记忆。
+
+四类 type / 三态 status 的新契约在 `agent.memory.facts` 与
+`agent.memory.openviking_backend` 中：显式写入返回 `done/conflict/retryable/rejected`，
+不再用 bool 表达“部分提交”。
 """
 
 from __future__ import annotations

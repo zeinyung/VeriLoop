@@ -1,0 +1,24 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 1933,
+    "root_api_key": "REPLACE_WITH_A_LONG_RANDOM_ROOT_KEY"
+  },
+  "storage": {
+    "workspace": "./data"
+  },
+  "embedding": {
+    "dense": {
+      "provider": "local",
+      "model": "bge-small-zh-v1.5-f16",
+      "model_path": "/app/.openviking/models/bge-small-zh-v1.5-f16.gguf"
+    },
+    "text_source": "content_only"
+  },
+  "memory": {
+    "extraction_enabled": false
+  },
+  "log": {
+    "level": "INFO"
+  }
+}

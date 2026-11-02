@@ -43,10 +43,36 @@ class Settings(BaseSettings):
 
     # --- 存储 --------------------------------------------------------------
     database_url: str = "postgresql://aca:aca@localhost:5433/aca"
-    memory_backend: Literal["mem0", "pg"] = "mem0"
+    # 默认后端是 OpenViking；mem0/pg 只保留为旧数据只读导出与回滚对照，不参与新写入。
+    memory_backend: Literal["openviking", "mem0", "pg"] = "openviking"
     memory_project: str = ""
+    #: 旧 mem0 库（可选依赖 `.[legacy-mem0]`），仅用于只读导出。
     mem0_database_url: str = "postgresql://aca:aca@localhost:5433/aca_mem0"
     mem0_collection: str = "memories"
+
+    # --- OpenViking 长期记忆 ------------------------------------------------
+    openviking_url: str = "http://127.0.0.1:1933"
+    openviking_api_key: str = ""
+    openviking_account: str = ""
+    openviking_user: str = ""
+    memory_request_timeout_s: float = Field(default=5.0, gt=0)
+    memory_recall_k: int = Field(default=4, gt=0)
+    memory_recall_tokens: int = Field(default=800, gt=0)
+    #: `find` 命中的最低分；0 表示不设阈值（本机小模型下分数区间重叠，见验收报告）。
+    memory_recall_min_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    #: 命中必须与查询有至少一个关键词/技术实体交集，避免"无阈值 top-k"误注入。
+    memory_recall_lexical_anchor: bool = True
+    #: 兜底扫描上限；设计容量边界是单项目 ≤1000 条，超出部分需要语义索引。
+    memory_recall_scan_limit: int = Field(default=200, gt=0)
+    #: 自动提取触发方式：`run_end` 在运行结束的完成门批量触发；`explicit` 只保留显式通道。
+    #: 默认 `explicit`：原生 extraction 关闭的运行时验证（发布门）通过前，不默认开启自动
+    #: 候选捕获；部署者确认后再设置 ACA_MEMORY_CAPTURE_MODE=run_end。
+    memory_capture_mode: Literal["run_end", "explicit"] = "explicit"
+    #: 单次提取窗口的事件上限；超出按相邻范围拆批，不丢最后一个事件。
+    memory_max_events: int = Field(default=20, gt=0)
+    memory_trace_retention_days: int = Field(default=30, gt=0)
+    #: 只放幂等操作结果、墓碑与 scope 映射；绝不放事实正文。
+    memory_state_path: Path = Path("./traces/memory-openviking.sqlite3")
 
     # --- 预算 --------------------------------------------------------------
     max_iterations: int = Field(default=24, gt=0)
@@ -97,6 +123,13 @@ class Settings(BaseSettings):
     @property
     def has_llm_credentials(self) -> bool:
         return bool(self.deepseek_api_key.strip())
+
+    @property
+    def effective_memory_state_path(self) -> Path:
+        """显式配置优先；否则跟随 trace_dir，避免在仓库根落下相对路径文件。"""
+        if "memory_state_path" in self.model_fields_set:
+            return Path(self.memory_state_path)
+        return Path(self.trace_dir) / "memory-openviking.sqlite3"
 
     @property
     def effective_allowed_workspace_roots(self) -> list[Path]:

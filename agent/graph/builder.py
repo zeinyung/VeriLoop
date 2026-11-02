@@ -15,7 +15,6 @@ from agent.graph.nodes.recovery import RecoveryNode
 from agent.graph.routing import GraphRoutes
 from agent.graph.state import AgentState
 from agent.graph.verification import CheckSpec, CompletionGate, build_required_checks
-from agent.memory.governance import MemoryGovernance
 from agent.memory.runtime import MemoryRuntime
 
 __all__ = ["build_graph", "over_budget"]
@@ -35,11 +34,7 @@ def build_graph(
     replan_enabled = (
         settings.event_replanning if event_replanning is None else event_replanning
     )
-    memory_runtime = (
-        MemoryRuntime(deps.llm, MemoryGovernance(deps.memory), deps.ctx, deps.bus)
-        if deps.memory is not None
-        else None
-    )
+    memory_runtime = _memory_runtime(deps)
     gate = CompletionGate(
         deps.ctx,
         required_checks
@@ -132,3 +127,28 @@ def build_graph(
         {"act": "act", "replan": "replan", "halt": "halt"},
     )
     return graph.compile(checkpointer=checkpointer)
+
+
+def _memory_runtime(deps: Deps) -> MemoryRuntime | None:
+    """自动通道只在配置允许时接线；候选进 inbox，不写 OpenViking。"""
+    settings = deps.settings
+    if deps.memory is None or settings.memory_capture_mode != "run_end":
+        return None
+    from agent.memory.inbox import MemoryInbox
+    from agent.memory.trace import MemoryTrace
+
+    inbox = MemoryInbox(settings.effective_memory_state_path, max_attempts=2)
+    trace = MemoryTrace(
+        settings.trace_dir,
+        trace_id=deps.ctx.run_id,
+        retention_days=settings.memory_trace_retention_days,
+    )
+    return MemoryRuntime(
+        deps.llm,
+        deps.ctx,
+        deps.bus,
+        inbox=inbox,
+        trace=trace,
+        max_events=settings.memory_max_events,
+        model=settings.model,
+    )

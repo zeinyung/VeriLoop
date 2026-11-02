@@ -929,13 +929,32 @@ class CompletionGate:
             if self.memory_runtime is not None:
                 from agent.graph.state import merge_usage
 
-                runtime = self.memory_runtime.process(
-                    current.get("memory_event_ids", [])
-                )
-                current["memory_event_ids"] = list(runtime.processed_event_ids)
-                current["usage"] = merge_usage(current, runtime.usage)
-                updates["memory_event_ids"] = list(runtime.processed_event_ids)
-                updates["usage"] = current["usage"]
+                # 自动提取只落 inbox：失败保留事件范围，且绝不改变任务结果。
+                try:
+                    runtime = self.memory_runtime.process(
+                        current.get("memory_event_ids", [])
+                    )
+                except Exception as exc:  # noqa: BLE001 - 记忆失败不能拖垮完成门
+                    log.warning("memory capture failed: %s", exc)
+                    if self.ctx.events is not None:
+                        self.ctx.events.emit(
+                            EventType.WARNING,
+                            message=f"memory_capture_failed: {type(exc).__name__}: {exc}",
+                        )
+                else:
+                    current["memory_event_ids"] = list(runtime.processed_event_ids)
+                    current["usage"] = merge_usage(current, runtime.usage)
+                    updates["memory_event_ids"] = list(runtime.processed_event_ids)
+                    updates["usage"] = current["usage"]
+                    if self.ctx.events is not None:
+                        self.ctx.events.emit(
+                            EventType.MEMORY_CAPTURE_RECORDED,
+                            status=runtime.status,
+                            job_id=runtime.job_id,
+                            candidates=runtime.candidates,
+                            watermark_advanced=runtime.advanced,
+                            detail=runtime.detail[:200],
+                        )
             governed = run_governance(self.ctx)
             if governed is not None and self.ctx.run_id:
                 scope = run_scope(self.ctx)

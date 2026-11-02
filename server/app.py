@@ -53,6 +53,21 @@ class MemoryRequest(BaseModel):
     subject: str | None = None
     stability: str | None = None
     source_path: str | None = None
+    # 四类事实入口：给出 type 时走 OpenViking 原生事实契约并返回操作结果码。
+    type: str | None = None
+    description: str | None = None
+    why: str | None = None
+    how_to_apply: str | None = None
+
+
+class MemoryUpdateRequest(BaseModel):
+    expected_version: int = Field(ge=1)
+    text: str | None = None
+    description: str | None = None
+    why: str | None = None
+    how_to_apply: str | None = None
+    status: str | None = None
+    project: str | None = None
 
 
 class IndexRequest(BaseModel):
@@ -438,8 +453,39 @@ async def list_memory_audit(
 
 @app.post("/api/memory", status_code=201)
 async def add_memory(payload: MemoryRequest) -> dict[str, Any]:
-    from agent.memory.manual import add_user_memory
+    from agent.memory.manual import add_user_memory, remember_project_fact
 
+    if payload.type is not None:
+        try:
+            result = remember_project_fact(
+                app.state.memory,
+                app.state.settings,
+                description=payload.description or payload.text,
+                content=payload.text,
+                fact_type=payload.type,
+                why=payload.why,
+                how_to_apply=payload.how_to_apply,
+                project=payload.project,
+                audit_dir=app.state.settings.trace_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not result.done:
+            raise HTTPException(
+                status_code=_memory_status_code(result.status),
+                detail={
+                    "status": result.status,
+                    "error_code": result.error_code,
+                    "detail": result.detail,
+                    "memory_id": result.memory_id,
+                },
+            )
+        return {
+            "id": result.memory_id,
+            "status": result.status,
+            "version": result.version,
+            "index_ready": result.index_ready,
+        }
     try:
         memory_id = add_user_memory(
             app.state.memory, app.state.settings, payload.text,
@@ -453,10 +499,199 @@ async def add_memory(payload: MemoryRequest) -> dict[str, Any]:
     return {"id": memory_id}
 
 
+@app.patch("/api/memory/{memory_id}")
+async def update_memory(memory_id: str, payload: MemoryUpdateRequest) -> dict[str, Any]:
+    """显式修改：必须带 expected_version，版本不符返回 409 而不是覆盖。"""
+    from agent.memory.manual import revise_project_fact
+
+    try:
+        result = revise_project_fact(
+            app.state.memory,
+            app.state.settings,
+            memory_id,
+            expected_version=payload.expected_version,
+            description=payload.description,
+            content=payload.text,
+            why=payload.why,
+            how_to_apply=payload.how_to_apply,
+            status=payload.status,
+            project=payload.project,
+            audit_dir=app.state.settings.trace_dir,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not result.done:
+        raise HTTPException(
+            status_code=_memory_status_code(result.status),
+            detail={
+                "status": result.status,
+                "error_code": result.error_code,
+                "detail": result.detail,
+                "version": result.version,
+            },
+        )
+    return {
+        "id": memory_id,
+        "status": result.status,
+        "version": result.version,
+        "index_ready": result.index_ready,
+    }
+
+
+@app.get("/api/memory/recall")
+async def recall_memory(
+    q: str, k: int = 4, project: str | None = None
+) -> dict[str, Any]:
+    """按授权 scope 召回；服务不可用返回 503，索引未就绪如实说明。"""
+    from agent.memory.manual import recall_project_facts
+    from agent.memory.trace import MemoryTrace
+
+    signals: list[dict[str, Any]] = []
+    trace = MemoryTrace(
+        app.state.settings.trace_dir,
+        retention_days=app.state.settings.memory_trace_retention_days,
+    )
+
+    def _record(signal: Any) -> None:
+        signals.append(
+            {
+                "kind": signal.kind,
+                "memory_ids": list(signal.memory_ids),
+                "reason_code": signal.reason_code,
+            }
+        )
+        trace.emit(
+            "recall.review",
+            status="review",
+            decision="REVIEW",
+            reason_code=signal.reason_code,
+            memory_id=signal.memory_ids[0] if signal.memory_ids else None,
+        )
+
+    try:
+        outcome = recall_project_facts(
+            app.state.memory,
+            app.state.settings,
+            q,
+            k=k,
+            project=project,
+            on_signal=_record,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if outcome.status == "unavailable":
+        raise HTTPException(status_code=503, detail="memory_unavailable")
+    return {
+        "status": outcome.status,
+        "detail": outcome.detail,
+        "dropped": outcome.dropped,
+        "review_signals": signals,
+        "memories": [
+            {
+                "id": fact.id,
+                "type": fact.metadata.type,
+                "status": fact.metadata.status,
+                "version": fact.metadata.version,
+                "content": fact.content,
+                "description": fact.description,
+                "source": {
+                    "kind": fact.metadata.source.kind,
+                    "ref": fact.metadata.source.ref,
+                },
+            }
+            for fact in outcome.facts
+        ],
+    }
+
+
+@app.get("/api/memory/candidates")
+async def list_memory_candidates(
+    limit: int = 25, project: str | None = None, status: str = "inbox"
+) -> dict[str, Any]:
+    """列出自动提取候选；这些候选在确认前不可召回。"""
+    from agent.memory.manual import candidate_view, list_candidates
+
+    try:
+        records = list_candidates(
+            app.state.memory,
+            app.state.settings,
+            project=project,
+            status=status,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"candidates": [candidate_view(record) for record in records]}
+
+
+@app.post("/api/memory/candidates/{candidate_id}/approve")
+async def approve_memory_candidate(
+    candidate_id: str, project: str | None = None
+) -> dict[str, Any]:
+    """逐条确认：重新核对 scope/job/证据 → 冲突裁决 → 写入 OpenViking。"""
+    from agent.memory.manual import approve_candidate
+
+    try:
+        result = approve_candidate(
+            app.state.memory, app.state.settings, candidate_id, project=project
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if result.status == "not_found":
+        raise HTTPException(status_code=404, detail="no such candidate")
+    body = {
+        "candidate_id": candidate_id,
+        "status": result.status,
+        "decision": result.decision,
+        "relation": result.relation,
+        "memory_id": result.memory_id,
+        "reason_code": result.reason_code,
+    }
+    if result.status == "retryable":
+        raise HTTPException(status_code=503, detail=body)
+    if result.status == "rejected":
+        raise HTTPException(status_code=422, detail=body)
+    return body
+
+
+@app.post("/api/memory/candidates/{candidate_id}/reject")
+async def reject_memory_candidate(
+    candidate_id: str, reason: str = "rejected_by_user"
+) -> dict[str, Any]:
+    """拒绝候选：不写入 OpenViking。"""
+    from agent.memory.manual import reject_candidate
+
+    if not reject_candidate(
+        app.state.memory, app.state.settings, candidate_id, reason_code=reason
+    ):
+        raise HTTPException(status_code=404, detail="no pending candidate")
+    return {"candidate_id": candidate_id, "status": "rejected"}
+
+
 @app.delete("/api/memory/{memory_id}")
 async def forget_memory(memory_id: str, project: str | None = None) -> dict[str, Any]:
-    from agent.memory.manual import forget_user_memory
+    from agent.memory.manual import forget_project_fact, forget_user_memory
+    from agent.memory.openviking_backend import OpenVikingMemoryBackend
 
+    store = app.state.memory
+    if isinstance(store, OpenVikingMemoryBackend):
+        result = forget_project_fact(
+            store,
+            app.state.settings,
+            memory_id,
+            project=project,
+            audit_dir=app.state.settings.trace_dir,
+        )
+        if not result.done:
+            raise HTTPException(
+                status_code=_memory_status_code(result.status),
+                detail={
+                    "status": result.status,
+                    "error_code": result.error_code,
+                    "detail": result.detail,
+                },
+            )
+        return {"deleted": memory_id, "status": result.status}
     if not forget_user_memory(
         app.state.memory,
         app.state.settings,
@@ -466,6 +701,15 @@ async def forget_memory(memory_id: str, project: str | None = None) -> dict[str,
     ):
         raise HTTPException(status_code=404, detail="no such memory")
     return {"deleted": memory_id}
+
+
+def _memory_status_code(status: str) -> int:
+    """把记忆操作结果码映射成 HTTP 状态，调用方据此决定是否重试。"""
+    return {
+        "conflict": 409,
+        "retryable": 503,
+        "rejected": 422,
+    }.get(status, 500)
 
 
 # -- 知识库 ----------------------------------------------------------------
