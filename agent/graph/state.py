@@ -20,7 +20,16 @@ from agent.graph.verification import (
     RecoveryDecision,
     VerificationResult,
 )
-from agent.types import Observation, Plan, RunStatus, ToolResult, Usage
+from agent.types import (
+    FailureRecord,
+    FailureStreak,
+    Observation,
+    Plan,
+    RecoveryWindow,
+    RunStatus,
+    ToolResult,
+    Usage,
+)
 
 
 class ReplanSnapshot(TypedDict):
@@ -83,6 +92,11 @@ class AgentState(TypedDict, total=False):
     progress_test_snapshots: dict[str, dict[str, list[str]]]
     diagnostic_signatures: list[str]
     consecutive_failures: dict[str, int]
+    failure_history: list[FailureRecord]
+    failure_streaks: dict[str, FailureStreak]
+    call_attempts: dict[str, int]
+    recovery_epoch: int
+    recovery_window: RecoveryWindow | None
     last_failure_signature: str
     step_progress_version: int
     files_changed_since_step: bool
@@ -152,6 +166,11 @@ def initial_state(run_id: str, task: str) -> AgentState:
         progress_test_snapshots={},
         diagnostic_signatures=[],
         consecutive_failures={},
+        failure_history=[],
+        failure_streaks={},
+        call_attempts={},
+        recovery_epoch=0,
+        recovery_window=None,
         last_failure_signature="",
         step_progress_version=0,
         files_changed_since_step=False,
@@ -245,6 +264,29 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "progress_evidence_ids": state.get("progress_evidence_ids", []),
         "progress_test_snapshots": state.get("progress_test_snapshots", {}),
         "diagnostic_signatures": state.get("diagnostic_signatures", []),
+        "failure_history": [
+            (item if isinstance(item, FailureRecord) else FailureRecord.model_validate(item))
+            .model_dump(mode="json")
+            for item in state.get("failure_history", [])
+        ],
+        "failure_streaks": {
+            key: (
+                item if isinstance(item, FailureStreak) else FailureStreak.model_validate(item)
+            ).model_dump(mode="json")
+            for key, item in state.get("failure_streaks", {}).items()
+        },
+        "call_attempts": state.get("call_attempts", {}),
+        "recovery_epoch": state.get("recovery_epoch", 0),
+        "recovery_window": (
+            (
+                state["recovery_window"]
+                if isinstance(state["recovery_window"], RecoveryWindow)
+                else RecoveryWindow.model_validate(state["recovery_window"])
+            ).model_dump(mode="json")
+            if state.get("recovery_window") is not None
+            else None
+        ),
+        # Legacy checkpoint fields remain exportable but no longer drive decisions.
         "consecutive_failures": state.get("consecutive_failures", {}),
         "last_failure_signature": state.get("last_failure_signature", ""),
         "step_progress_version": state.get("step_progress_version", 0),

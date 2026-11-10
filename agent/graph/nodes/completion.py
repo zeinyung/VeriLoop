@@ -59,6 +59,28 @@ class CompletionNodes:
         updates.update(record_terminal_round(current))
         current.update(updates)
         current["last_results"] = results
+        window = current.get("recovery_window")
+        signal = current.get("progress")
+        progressed = bool(
+            signal
+            and (
+                signal.new_diagnostic_evidence
+                or signal.completed_step
+                or signal.newly_passing_tests > 0
+                or signal.read_only_progress
+            )
+        )
+        if window is not None and (
+            progressed or (observation is not None and observation.step_satisfied)
+        ):
+            updates["recovery_window"] = None
+            current["recovery_window"] = None
+            self.d.bus.emit(
+                EventType.RECOVERY_WINDOW,
+                action="closed",
+                recovery_epoch=window.recovery_epoch,
+                reason="effective progress",
+            )
         updates["recovery_trigger"] = None
         updates["recovery_results"] = list(results)
         observation = current.get("last_observation")
@@ -84,8 +106,9 @@ class CompletionNodes:
         if not current.get("finished") and stop:
             updates["program_stop_reason"] = stop
         elif not current.get("finished") and self.replan_enabled:
-            trigger = evaluate(current)
-            suppressed = suppressed_trigger(current)
+            threshold = self.d.settings.repeated_failure_threshold
+            trigger = evaluate(current, threshold)
+            suppressed = suppressed_trigger(current, threshold)
             if suppressed is not None:
                 updates["give_up_suggested"] = True
                 self.d.bus.emit(

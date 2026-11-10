@@ -118,11 +118,19 @@ def edit_file(ctx: ToolContext, args: EditFileArgs) -> str:
     original = ctx.workspace.read(args.path)
     hits = original.count(args.find)
     if hits == 0:
-        raise ToolError(f"`find` text not present in {args.path}; re-read the file")
+        raise ToolError(
+            f"`find` text not present in {args.path}; re-read the file",
+            error_type="precondition_failed",
+            recoverability="change_arguments",
+            stable_fields={"tool": "edit_file", "condition": "find_missing"},
+        )
     if hits > 1:
         raise ToolError(
             f"`find` text matches {hits} times in {args.path}; include more surrounding "
-            "context so it is unique"
+            "context so it is unique",
+            error_type="precondition_failed",
+            recoverability="change_arguments",
+            stable_fields={"tool": "edit_file", "condition": "find_not_unique"},
         )
     updated = original.replace(args.find, args.replace, 1)
     ctx.workspace.write(args.path, updated)

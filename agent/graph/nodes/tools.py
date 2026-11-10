@@ -14,6 +14,7 @@ from langchain_core.messages.tool import ToolCall as MessageToolCall
 from langgraph.prebuilt import ToolNode
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
+from pydantic import ValidationError
 
 from agent.errors import ToolError
 from agent.graph.nodes.approval import preference_binding_error, required_tool_call_id
@@ -23,9 +24,16 @@ from agent.graph.state import AgentState, note
 from agent.graph.verification import collect_submission_candidate, workspace_locked_tools
 from agent.observability.events import EventType
 from agent.observability.tracing import redact
+from agent.tool_failures import (
+    attempt_digest,
+    guard_key,
+    legacy_failure,
+    make_failure,
+    strategy_scope,
+)
 from agent.tools.filesystem import file_intent
 from agent.tools.knowledge import submission_already_recorded
-from agent.types import ToolResult
+from agent.types import Recoverability, RecoveryWindow, ToolFailure, ToolResult
 from agent.utils import fingerprint, truncate
 
 MAX_REPEATED_CALL = 2
@@ -85,11 +93,87 @@ class ToolExecutionNode:
         return {"run_id": self.d.ctx.run_id, "call_id": required_tool_call_id(call),
                 "tool": call["name"], "key": key}
 
+    def _intent_phase(self, call: MessageToolCall) -> str:
+        path = self._intent_path()
+        if not path.exists():
+            return "none"
+        key = hashlib.sha256(fingerprint(call["name"], call["args"]).encode()).hexdigest()
+        phase = "none"
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if record.get("key") == key and record.get("phase") in {"pre", "post"}:
+                    phase = record["phase"]
+        return phase
+
+    def _context_token(self, call: MessageToolCall, state: AgentState) -> str:
+        tool = call["name"]
+        if tool in _FILE_WRITES:
+            path = call["args"].get("path")
+            try:
+                before = (
+                    self._file_state(self.d.ctx.workspace.resolve(path))
+                    if path
+                    else (None, None)
+                )
+            except (OSError, ToolError, ValueError):
+                before = (None, None)
+            return f"file:{before[0]}:{before[1]}:{self._intent_phase(call)}"
+        if tool in {
+            "run_tests", "run_python", "run_command",
+            "list_dir", "read_file", "find_files", "grep",
+        }:
+            return f"workspace:{state.get('workspace_version', 0)}"
+        if tool in {"search_knowledge", "recall"}:
+            return "knowledge"
+        return "intent" if tool in {"remember", "submit_result"} else "default"
+
+    @staticmethod
+    def _strategy_scope(state: AgentState) -> str:
+        plan = state.get("plan")
+        step = plan.current if plan else None
+        return strategy_scope(
+            plan.revision if plan else 0,
+            step.id if step else None,
+            state.get("recovery_epoch", 0),
+        )
+
     @staticmethod
     def _file_state(target: Path) -> tuple[str | None, int | None]:
         if not target.exists():
             return None, None
         return hashlib.sha256(target.read_bytes()).hexdigest(), target.stat().st_size
+
+    def _unstructured_failure(
+        self, call: MessageToolCall, message: str
+    ) -> ToolFailure:
+        if call["name"] not in self.d.tool_names:
+            return make_failure(
+                "unknown_tool",
+                "change_approach",
+                "tool_node",
+                stable_fields={"tool": call["name"]},
+                execution_attempted=False,
+            )
+        try:
+            spec = self.d.registry.get(call["name"])
+            spec.args_model(**call["args"])
+        except ValidationError as exc:
+            issues = [
+                {"location": list(error["loc"]), "type": error["type"]}
+                for error in exc.errors()
+            ]
+            return make_failure(
+                "invalid_arguments",
+                "change_arguments",
+                "tool_node",
+                stable_fields={"tool": call["name"], "issues": issues},
+                execution_attempted=False,
+            )
+        return legacy_failure(message, tool=call["name"])
 
     def _recover_intent(
         self, call: MessageToolCall, state: AgentState,
@@ -119,7 +203,9 @@ class ToolExecutionNode:
                         else "unknown_side_effect requires human confirmation"
                     )
                     return self._refused(call, reason), False
-            return ToolResult.model_validate(post["result"]), False
+            result = ToolResult.model_validate(post["result"])
+            result.metadata = {**result.metadata, "execution_attempted": False}
+            return result, False
         if pre is not None:
             if tool in _FILE_WRITES:
                 effect = pre["effect"]
@@ -131,6 +217,7 @@ class ToolExecutionNode:
                     result = ToolResult(
                         call_id=call_id, tool=tool, ok=True,
                         content=f"{tool} already applied; recovered from intent log",
+                        metadata={"execution_attempted": False},
                     )
                     self._append_intent({**base, "phase": "post", "result": result.model_dump()})
                     return result, False
@@ -142,6 +229,7 @@ class ToolExecutionNode:
                 result = ToolResult(
                     call_id=call_id, tool=tool, ok=True,
                     content="candidate already recorded; recovered from intent log",
+                    metadata={"execution_attempted": False},
                 )
                 self._append_intent({**base, "phase": "post", "result": result.model_dump()})
                 return result, False
@@ -177,41 +265,72 @@ class ToolExecutionNode:
         reason = terminal_reason(state, self.d.settings, check_iterations=False)
         if reason is not None:
             return self._terminal_refusal(message, reason)
-        seen = dict(state.get("seen_calls", {}))
+        attempts = dict(state.get("call_attempts", {}))
         messages: list[AnyMessage] = []
         results: list[ToolResult] = []
         refusals = state.get("approval_refusals", {})
+        window = state.get("recovery_window")
+        if window is not None and not isinstance(window, RecoveryWindow):
+            window = RecoveryWindow.model_validate(window)
+        scope = self._strategy_scope(state)
         for call in message.tool_calls:
             call_id = required_tool_call_id(call)
             started = time.perf_counter()
-            key = fingerprint(call["name"], call["args"])
-            # A test rerun against changed files is a new attempt. Keep the
-            # ordinary cumulative guard for writes and command tools.
-            if call["name"] == "run_tests":
-                key = f"{key}:workspace_version={state.get('workspace_version', 0)}"
-            seen[key] = seen.get(key, 0) + 1
+            digest = attempt_digest(call["name"], call["args"])
+            key = guard_key(scope, self._context_token(call, state), digest)
+            attempts[key] = attempts.get(key, 0) + 1
+            while len(attempts) > self.d.settings.max_call_attempt_scopes:
+                attempts.pop(next(iter(attempts)))
             self.d.bus.emit(
                 EventType.TOOL_CALLED,
                 call_id=call_id,
                 tool=call["name"],
-                arguments=call["args"],
+                attempt_digest=digest,
             )
             if call_id in refusals:
-                result = self._refused(call, refusals[call_id])
+                result = self._refused(
+                    call,
+                    refusals[call_id],
+                    error_type="approval_denied",
+                    recoverability="stop",
+                )
             elif binding_error := preference_binding_error(call, state, self.d):
                 result = self._refused(call, binding_error)
-            elif seen[key] > MAX_REPEATED_CALL and call["name"] != "submit_result":
+            elif (
+                window is not None
+                and digest == window.baseline_attempt_digest
+                and not window.allow_same_attempt
+            ):
+                result = self._refused(
+                    call,
+                    "The recovery decision requires a changed call or approach.",
+                    error_type="recovery_constraint",
+                    recoverability="change_arguments",
+                )
+            elif attempts[key] > MAX_REPEATED_CALL and call["name"] != "submit_result":
                 error = (
                     f"You have already made this identical call to {call['name']} "
-                    f"{seen[key] - 1} times. Change the approach or explain what is blocking you."
+                    f"{attempts[key] - 1} times in this execution context. "
+                    "Change the approach or explain what is blocking you."
                 )
                 self.d.bus.emit(EventType.WARNING, message=error)
-                result = self._refused(call, error)
+                result = self._refused(
+                    call,
+                    error,
+                    error_type="repeat_guard",
+                    recoverability="change_approach",
+                )
             else:
                 try:
                     recovered, logged = self._recover_intent(call, state)
                 except OSError as exc:
-                    recovered, logged = self._refused(call, f"intent log unavailable: {exc}"), False
+                    recovered, logged = self._refused(
+                        call,
+                        f"intent log unavailable: {exc}",
+                        error_type="intent_log_unavailable",
+                        recoverability="retry_same",
+                        counts_toward_streak=True,
+                    ), False
                 if recovered is not None:
                     result = recovered
                 else:
@@ -242,6 +361,10 @@ class ToolExecutionNode:
                             ok=tool_message.status != "error",
                             content=content if tool_message.status != "error" else "",
                             error=content if tool_message.status == "error" else None,
+                            failure=(
+                                self._unstructured_failure(call, content)
+                                if tool_message.status == "error" else None
+                            ),
                         )
                     if logged:
                         try:
@@ -251,7 +374,11 @@ class ToolExecutionNode:
                             })
                         except OSError as exc:
                             result = self._refused(
-                                call, f"intent log unavailable after execution: {exc}",
+                                call,
+                                f"intent log unavailable after execution: {exc}",
+                                error_type="intent_log_unavailable",
+                                recoverability="retry_same",
+                                counts_toward_streak=True,
                             )
             result.duration_ms = int((time.perf_counter() - started) * 1000)
             results.append(result)
@@ -272,13 +399,25 @@ class ToolExecutionNode:
                 duration_ms=result.duration_ms,
                 exit_code=result.metadata.get("exit_code"),
                 evidence_id=result.metadata.get("evidence_id"),
-                preview=truncate(
-                    redact(result.content if result.ok else (result.error or "")), 600,
+                error_type=result.failure.error_type if result.failure else None,
+                failure_digest=result.failure.failure_digest if result.failure else None,
+                recoverability=result.failure.recoverability if result.failure else None,
+                execution_attempted=(
+                    result.failure.execution_attempted if result.failure else None
                 ),
+                counts_toward_streak=(
+                    result.failure.counts_toward_streak if result.failure else None
+                ),
+                preview=truncate(redact(result.content), 600) if result.ok else "",
             )
             if result.tool == "remember" and result.ok:
                 self.d.bus.emit(EventType.MEMORY_WRITE, text=call["args"].get("text", ""))
-        return AgentState(messages=messages, last_results=results, seen_calls=seen)
+        return AgentState(
+            messages=messages,
+            last_results=results,
+            call_attempts=attempts,
+            seen_calls=state.get("seen_calls", {}),
+        )
 
     def _terminal_refusal(self, message: AIMessage, reason: str) -> AgentState:
         """为已发出的每个调用生成失败结果，且不执行任何副作用。"""
@@ -289,15 +428,25 @@ class ToolExecutionNode:
                 tool=call["name"],
                 ok=False,
                 error=reason,
+                failure=make_failure(
+                    "terminal_refusal",
+                    "stop",
+                    "tool_node",
+                    stable_fields={"reason": "run_already_terminal"},
+                    execution_attempted=False,
+                    counts_toward_streak=False,
+                ),
             )
             for call in calls
         ]
         for call, result in zip(calls, results, strict=True):
+            failure = result.failure
+            assert failure is not None
             self.d.bus.emit(
                 EventType.TOOL_CALLED,
                 call_id=call["id"],
                 tool=call["name"],
-                arguments=call["args"],
+                attempt_digest=attempt_digest(call["name"], call["args"]),
             )
             self.d.bus.emit(
                 EventType.TOOL_RESULT,
@@ -308,7 +457,12 @@ class ToolExecutionNode:
                 duration_ms=0,
                 exit_code=None,
                 evidence_id=None,
-                preview=reason,
+                error_type=failure.error_type,
+                failure_digest=failure.failure_digest,
+                recoverability=failure.recoverability,
+                execution_attempted=False,
+                counts_toward_streak=False,
+                preview="",
             )
         return AgentState(
             last_results=results,
@@ -325,12 +479,27 @@ class ToolExecutionNode:
         )
 
     @staticmethod
-    def _refused(call: MessageToolCall, error: str) -> ToolResult:
+    def _refused(
+        call: MessageToolCall,
+        error: str,
+        *,
+        error_type: str = "execution_refused",
+        recoverability: Recoverability = "change_approach",
+        counts_toward_streak: bool = False,
+    ) -> ToolResult:
         return ToolResult(
             call_id=required_tool_call_id(call),
             tool=call["name"],
             ok=False,
             error=error,
+            failure=make_failure(
+                error_type,
+                recoverability,
+                "tool_node",
+                stable_fields={"tool": call["name"], "error_type": error_type},
+                execution_attempted=False,
+                counts_toward_streak=counts_toward_streak,
+            ),
         )
 
     def collect_results(self, state: AgentState) -> AgentState:
@@ -346,5 +515,42 @@ class ToolExecutionNode:
                 ),
             ),
         )
-        updates.update(record_tool_batch(state))
+        tracking = record_tool_batch(
+            state, history_limit=self.d.settings.failure_history_limit
+        )
+        before = state.get("recovery_window")
+        if before is not None and not isinstance(before, RecoveryWindow):
+            before = RecoveryWindow.model_validate(before)
+        after = tracking.get("recovery_window", before)
+        if before is not None and after is None:
+            self.d.bus.emit(
+                EventType.RECOVERY_WINDOW,
+                action="closed",
+                recovery_epoch=before.recovery_epoch,
+                reason="related tool succeeded",
+            )
+        elif after is not None and after.exhausted and not getattr(before, "exhausted", False):
+            self.d.bus.emit(
+                EventType.RECOVERY_WINDOW,
+                action="exhausted",
+                recovery_epoch=after.recovery_epoch,
+                corrections_remaining=after.corrections_remaining,
+                executions_remaining=after.executions_remaining,
+            )
+        elif (
+            before is not None
+            and after is not None
+            and (
+                after.corrections_remaining != before.corrections_remaining
+                or after.executions_remaining != before.executions_remaining
+            )
+        ):
+            self.d.bus.emit(
+                EventType.RECOVERY_WINDOW,
+                action="consumed",
+                recovery_epoch=after.recovery_epoch,
+                corrections_remaining=after.corrections_remaining,
+                executions_remaining=after.executions_remaining,
+            )
+        updates.update(tracking)
         return updates

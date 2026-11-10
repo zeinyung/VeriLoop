@@ -78,6 +78,20 @@ class ToolCall(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
+Recoverability = Literal["change_arguments", "retry_same", "change_approach", "stop"]
+
+
+class ToolFailure(BaseModel):
+    """Safe, machine-readable description of a failed tool invocation."""
+
+    error_type: str
+    failure_digest: str
+    recoverability: Recoverability
+    source: str
+    execution_attempted: bool
+    counts_toward_streak: bool = True
+
+
 class ToolResult(BaseModel):
     call_id: str
     tool: str
@@ -86,6 +100,7 @@ class ToolResult(BaseModel):
     error: str | None = None
     duration_ms: int = 0
     metadata: dict[str, Any] = Field(default_factory=dict)
+    failure: ToolFailure | None = None
 
     def truncated(self, limit: int = 4000) -> str:
         body = self.content if self.ok else (self.error or "unknown error")
@@ -94,6 +109,52 @@ class ToolResult(BaseModel):
         head = body[: limit - 400]
         tail = body[-360:]
         return f"{head}\n... [{len(body) - limit} chars elided] ...\n{tail}"
+
+
+class FailureRecord(BaseModel):
+    """One bounded, digest-only entry in the tool failure history."""
+
+    tool: str
+    tool_family: str
+    attempt_digest: str
+    failure_digest: str
+    error_type: str
+    recoverability: Recoverability
+    plan_revision: int
+    step_id: str | None
+    recovery_epoch: int
+    workspace_version: int
+    iteration: int
+    execution_attempted: bool
+
+
+class FailureStreak(BaseModel):
+    """Current consecutive sequence for one tool family and strategy scope."""
+
+    tool_family: str
+    last_tool: str
+    last_attempt_digest: str
+    attempt_count: int = Field(default=0, ge=0)
+    last_failure_digest: str
+    root_count: int = Field(default=0, ge=0)
+    error_type: str
+    recoverability: Recoverability
+
+
+class RecoveryWindow(BaseModel):
+    """Finite authorization granted after one recovery decision."""
+
+    trigger_key: str
+    decision: Literal["retry", "adjust", "replan"]
+    recovery_epoch: int
+    baseline_tool_family: str
+    baseline_attempt_digest: str
+    baseline_failure_digest: str
+    allow_same_attempt: bool
+    corrections_remaining: int = Field(ge=0)
+    executions_remaining: int = Field(ge=0)
+    opened_iteration: int = Field(ge=0)
+    exhausted: bool = False
 
 
 class ExecutionResult(BaseModel):

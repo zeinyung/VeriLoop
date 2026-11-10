@@ -39,7 +39,14 @@ _RANDOM = re.compile(
     r"(?=[A-Za-z0-9_+/=-]*[a-z])(?=[A-Za-z0-9_+/=-]*[A-Z])"
     r"(?=[A-Za-z0-9_+/=-]*[0-9])[A-Za-z0-9_+/=-]{32,})(?![A-Za-z0-9_])"
 )
-_DIGEST_KEYS = frozenset({"output_digest", "files_digest", "workspace_digest", "snapshot_digest"})
+_DIGEST_KEYS = frozenset({
+    "attempt_digest",
+    "failure_digest",
+    "output_digest",
+    "files_digest",
+    "workspace_digest",
+    "snapshot_digest",
+})
 
 
 def redact(value: Any, *, key: str = "") -> Any:

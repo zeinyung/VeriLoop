@@ -47,6 +47,8 @@ def test_validation_error_is_an_error_tool_message(ctx, settings):
     assert result["messages"][0].status == "error"
     assert result["messages"][0].tool_call_id == "bad"
     assert result["last_results"][0].ok is False
+    assert result["last_results"][0].failure.error_type == "invalid_arguments"
+    assert result["last_results"][0].failure.execution_attempted is False
 
 
 def test_disabled_tool_cannot_execute_even_if_it_is_registered(ctx, settings):
@@ -54,6 +56,7 @@ def test_disabled_tool_cannot_execute_even_if_it_is_registered(ctx, settings):
         {"id": "denied", "name": "write_file", "args": {"path": "x.py", "content": "x"}},
     ))
     assert result["last_results"][0].ok is False
+    assert result["last_results"][0].failure.error_type == "unknown_tool"
     assert not ctx.workspace.exists("x.py")
 
 

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from agent.errors import ToolError
+from agent.tool_failures import make_failure, normalized_error_root
 from agent.types import ToolCall, ToolResult
 
 if TYPE_CHECKING:  # pragma: no cover - 仅用于静态类型检查
@@ -121,24 +122,50 @@ class ToolRegistry:
                 ok=False,
                 error=f"{exc}. Available tools: {', '.join(self.names())}",
                 duration_ms=elapsed(),
+                failure=make_failure(
+                    "unknown_tool", "change_approach", "registry",
+                    stable_fields={"tool": call.name}, execution_attempted=False,
+                ),
             )
 
         try:
             args = tool.args_model(**call.arguments)
         except ValidationError as exc:
+            issues = [
+                {"location": list(error["loc"]), "type": error["type"]}
+                for error in exc.errors()
+            ]
             return ToolResult(
                 call_id=call.id,
                 tool=call.name,
                 ok=False,
                 error=f"invalid arguments for {call.name}: {_explain(exc)}",
                 duration_ms=elapsed(),
+                failure=make_failure(
+                    "invalid_arguments", "change_arguments", "registry",
+                    stable_fields={"tool": call.name, "issues": issues},
+                    execution_attempted=False,
+                ),
             )
 
         try:
             output = tool.fn(ctx, args)
         except ToolError as exc:
             return ToolResult(
-                call_id=call.id, tool=call.name, ok=False, error=str(exc), duration_ms=elapsed()
+                call_id=call.id,
+                tool=call.name,
+                ok=False,
+                error=str(exc),
+                duration_ms=elapsed(),
+                failure=make_failure(
+                    exc.error_type,
+                    exc.recoverability,
+                    exc.source,
+                    stable_fields=exc.stable_fields
+                    or {"tool": call.name, "message": normalized_error_root(str(exc))},
+                    execution_attempted=exc.execution_attempted,
+                    counts_toward_streak=exc.counts_toward_streak,
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - 工具绝不能导致整次运行崩溃
             return ToolResult(
@@ -147,6 +174,11 @@ class ToolRegistry:
                 ok=False,
                 error=f"{type(exc).__name__}: {exc}",
                 duration_ms=elapsed(),
+                failure=make_failure(
+                    "internal", "change_approach", "registry",
+                    stable_fields={"tool": call.name, "exception": type(exc).__name__},
+                    execution_attempted=True,
+                ),
             )
 
         return ToolResult(
@@ -155,7 +187,7 @@ class ToolRegistry:
             ok=True,
             content=str(output),
             duration_ms=elapsed(),
-            metadata={"mutating": tool.mutating},
+            metadata={"mutating": tool.mutating, "execution_attempted": True},
         )
 
 

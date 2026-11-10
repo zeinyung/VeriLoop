@@ -18,7 +18,6 @@ from agent.graph.replan_policy import (
 from agent.graph.state import AgentState, as_dict, initial_state
 from agent.graph.verification import ProgressSignal, VerificationKind, VerificationResult
 from agent.types import Observation, Plan, Step, StepStatus, ToolCall, ToolResult, Verdict
-from agent.utils import fingerprint
 
 
 def policy_state() -> AgentState:
@@ -59,7 +58,14 @@ def fake_evidence(identifier: str, **changes: object) -> VerificationResult:
 def positive(rule: str) -> AgentState:
     state = policy_state()
     if rule == "R1":
-        state["consecutive_failures"] = {fingerprint("run_tests", {"target": "tests"}): 2}
+        call = ToolCall(name="run_tests", arguments={"target": "tests"})
+        for index in range(2):
+            call.id = f"r1-{index}"
+            state.update(record_tool_outcomes(
+                state,
+                [call],
+                [ToolResult(call_id=call.id, tool=call.name, ok=False, error="failed")],
+            ))
     elif rule == "R2":
         state["evidence"] = [fake_evidence("old", status="passed", exit_code=0)]
         state["evidence_version"] = 5
@@ -106,19 +112,17 @@ def test_each_frozen_rule_produces_only_a_trigger(rule: str, priority: int) -> N
 
 
 def test_r1_failure_streak_success_reset_and_argument_pairing_are_real_transitions() -> None:
-    counts: dict[str, int] = {}
     state = policy_state()
     for index, ok in enumerate([False, False, True, False]):
         call = ToolCall(id=f"call-{index}", name="run_tests", arguments={"target": "tests"})
         result = ToolResult(call_id=call.id, tool=call.name, ok=ok)
-        original = copy.deepcopy(counts)
-        updated = record_tool_outcomes(counts, [call], [result])
-        assert counts == original
-        counts = updated
-        state["consecutive_failures"] = counts
+        before = copy.deepcopy(state)
+        updated = record_tool_outcomes(state, [call], [result])
+        assert state == before
+        state.update(updated)
         trigger = evaluate(state)
         assert (trigger is not None and trigger.rule == "R1") is (index == 1)
-    assert counts[fingerprint("run_tests", {"target": "tests"})] == 1
+    assert next(iter(state["failure_streaks"].values())).attempt_count == 1
 
 
 def test_r1_three_successful_identical_calls_never_trigger_or_use_seen_calls() -> None:
@@ -126,12 +130,8 @@ def test_r1_three_successful_identical_calls_never_trigger_or_use_seen_calls() -
     for index in range(3):
         call = ToolCall(id=f"success-{index}", name="run_tests", arguments={"target": "tests"})
         result = ToolResult(call_id=call.id, tool=call.name, ok=True)
-        state["consecutive_failures"] = record_tool_outcomes(
-            state["consecutive_failures"],
-            [call],
-            [result],
-        )
-    state["seen_calls"] = {fingerprint("run_tests", {"target": "tests"}): 999}
+        state.update(record_tool_outcomes(state, [call], [result]))
+    state["seen_calls"] = {"legacy": 999}
     state["idle_turns"] = 999
     assert evaluate(state) is None
 
@@ -139,11 +139,12 @@ def test_r1_three_successful_identical_calls_never_trigger_or_use_seen_calls() -
 def test_r1_duplicate_result_for_one_call_does_not_count_as_two_failures() -> None:
     call = ToolCall(id="one-call", name="run_tests", arguments={})
     result = ToolResult(call_id=call.id, tool=call.name, ok=False)
-    counts = record_tool_outcomes({}, [call], [result, result.model_copy(deep=True)])
-    assert counts == {fingerprint(call.name, call.arguments): 1}
+    state = policy_state()
+    state.update(record_tool_outcomes(state, [call], [result, result.model_copy(deep=True)]))
+    assert next(iter(state["failure_streaks"].values())).attempt_count == 1
 
 
-def test_r1_different_arguments_or_unpaired_results_do_not_form_a_streak() -> None:
+def test_r1_changed_arguments_with_same_root_trigger_while_unpaired_results_are_ignored() -> None:
     calls = [
         ToolCall(id="one", name="run_tests", arguments={"target": "one"}),
         ToolCall(id="two", name="run_tests", arguments={"target": "two"}),
@@ -154,16 +155,27 @@ def test_r1_different_arguments_or_unpaired_results_do_not_form_a_streak() -> No
         ToolResult(call_id="one", tool="different_tool", ok=False),
     ]
     state = policy_state()
-    state["consecutive_failures"] = record_tool_outcomes({}, calls, results)
-    assert list(state["consecutive_failures"].values()) == [1, 1]
-    assert evaluate(state) is None
+    state.update(record_tool_outcomes(state, calls, results))
+    streak = next(iter(state["failure_streaks"].values()))
+    assert streak.attempt_count == 1
+    assert streak.root_count == 2
+    assert evaluate(state).trigger_key.startswith("R1:root:")
 
 
 def test_r1_key_is_stable_across_dict_order_and_does_not_reveal_arguments() -> None:
     secret = "sk-fake-private-argument"
     first, second = policy_state(), policy_state()
-    first["consecutive_failures"] = {fingerprint("run_command", {"token": secret, "x": 1}): 2}
-    second["consecutive_failures"] = {fingerprint("run_command", {"x": 1, "token": secret}): 2}
+    for state, arguments in [
+        (first, {"token": secret, "x": 1}),
+        (second, {"x": 1, "token": secret}),
+    ]:
+        for index in range(2):
+            call = ToolCall(id=f"call-{index}", name="run_command", arguments=arguments)
+            state.update(record_tool_outcomes(
+                state,
+                [call],
+                [ToolResult(call_id=call.id, tool=call.name, ok=False, error="failed")],
+            ))
     assert evaluate(first) == evaluate(second)
     assert secret not in json.dumps(asdict(evaluate(first)))
 
@@ -358,7 +370,7 @@ def test_priority_and_suppression_do_not_fall_through_to_a_lower_rule() -> None:
     state = positive("R3")
     state["progress"] = ProgressSignal(oscillating_changes=True)
     state["digest_history"] = ["A", "B", "A"]
-    state["consecutive_failures"] = {fingerprint("run_tests", {}): 2}
+    state["failure_streaks"] = positive("R1")["failure_streaks"]
     assert evaluate(state).rule == "R3"  # R3 与 R6 同级，稳定选 R3。
     state["last_observation"] = Observation(summary="revise", verdict=Verdict.REPLAN)
     assert evaluate(state).rule == "R5"
@@ -369,7 +381,7 @@ def test_priority_and_suppression_do_not_fall_through_to_a_lower_rule() -> None:
 
 def test_r6_outranks_r1_and_r1_outranks_r2_and_r4() -> None:
     state = positive("R2")
-    state["consecutive_failures"] = {fingerprint("run_tests", {}): 2}
+    state["failure_streaks"] = positive("R1")["failure_streaks"]
     assert evaluate(state).rule == "R1"
     state["progress"] = ProgressSignal(oscillating_changes=True)
     state["digest_history"] = ["A", "B", "A"]

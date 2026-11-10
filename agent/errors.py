@@ -1,5 +1,7 @@
 """异常层次结构。Agent 主动抛出的所有异常都继承自 AcaError。"""
 
+from agent.types import Recoverability
+
 
 class AcaError(Exception):
     """Agent 所有异常的基类。"""
@@ -15,6 +17,25 @@ class BudgetExceeded(AcaError):
 
 class ToolError(AcaError):
     """工具以模型可见且可恢复的方式执行失败。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_type: str = "tool_error",
+        recoverability: Recoverability = "change_approach",
+        source: str = "tool",
+        execution_attempted: bool = True,
+        counts_toward_streak: bool = True,
+        stable_fields: object | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_type = error_type
+        self.recoverability = recoverability
+        self.source = source
+        self.execution_attempted = execution_attempted
+        self.counts_toward_streak = counts_toward_streak
+        self.stable_fields = stable_fields
 
 
 class StaleIndexError(ToolError):

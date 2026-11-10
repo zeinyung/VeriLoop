@@ -29,6 +29,7 @@ class EventType(str, Enum):
     PLAN_REVISED = "plan.revised"
     REPLAN_SUPPRESSED = "replan.suppressed"
     RECOVERY_DECIDED = "recovery.decided"
+    RECOVERY_WINDOW = "recovery.window"
     STEP_STARTED = "step.started"
     STEP_FINISHED = "step.finished"
     THOUGHT = "agent.thought"

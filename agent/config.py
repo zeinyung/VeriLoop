@@ -82,6 +82,11 @@ class Settings(BaseSettings):
     max_judgements: int = 6
     no_progress_rounds: int = 4
     oscillation_rounds: int = 3
+    failure_history_limit: int = Field(default=20, gt=0)
+    repeated_failure_threshold: int = Field(default=2, gt=0)
+    recovery_correction_budget: int = Field(default=2, gt=0)
+    recovery_execution_budget: int = Field(default=2, gt=0)
+    max_call_attempt_scopes: int = Field(default=100, gt=0)
     usd_budget: float = Field(default=1.50, ge=0)
 
     # --- 消融开关（P8-1 的 2×2 因子；默认全开，不影响正常运行） ----------

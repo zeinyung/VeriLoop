@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from agent.graph.verification import ProgressSignal, VerificationResult
-from agent.types import ToolCall, ToolResult, Verdict
-from agent.utils import fingerprint
+from agent.tool_failures import (
+    attempt_digest,
+    legacy_failure,
+    scoped_family_key,
+    strategy_scope,
+    tool_family,
+)
+from agent.types import FailureRecord, FailureStreak, ToolCall, ToolResult, Verdict
 
 if TYPE_CHECKING:
     from agent.graph.state import AgentState, ReplanSnapshot
@@ -29,12 +35,26 @@ class ReplanTrigger:
 
 
 def record_tool_outcomes(
-    counts: Mapping[str, int],
+    state: AgentState,
     calls: Sequence[ToolCall],
     results: Sequence[ToolResult],
-) -> dict[str, int]:
-    """按真实 call_id 配对计连续失败；同指纹成功清零，不使用 seen_calls。"""
-    updated = dict(counts)
+    *,
+    history_limit: int = 20,
+) -> AgentState:
+    """Pair one batch by call ID and update digest-only consecutive sequences."""
+    plan = state.get("plan")
+    step = plan.current if plan else None
+    revision = plan.revision if plan else 0
+    epoch = state.get("recovery_epoch", 0)
+    scope = strategy_scope(revision, step.id if step else None, epoch)
+    streaks = {
+        key: value if isinstance(value, FailureStreak) else FailureStreak.model_validate(value)
+        for key, value in state.get("failure_streaks", {}).items()
+    }
+    history = list(state.get("failure_history", []))
+    window = state.get("recovery_window")
+    if window is not None:
+        window = window.model_copy(deep=True)
     arguments = {call.id: call for call in calls}
     consumed: set[str] = set()
     for result in results:
@@ -42,12 +62,76 @@ def record_tool_outcomes(
         if call is None or call.name != result.tool or result.call_id in consumed:
             continue
         consumed.add(result.call_id)
-        key = fingerprint(call.name, call.arguments)
+        family = tool_family(call.name)
+        key = scoped_family_key(scope, family)
         if result.ok:
-            updated.pop(key, None)
-        else:
-            updated[key] = updated.get(key, 0) + 1
-    return updated
+            streaks.pop(key, None)
+            if window is not None and family == window.baseline_tool_family:
+                window = None
+            elif (
+                window is not None
+                and family not in {"workspace_read", "knowledge_read"}
+                and result.metadata.get("execution_attempted", True)
+            ):
+                window.executions_remaining = max(0, window.executions_remaining - 1)
+                window.exhausted = window.executions_remaining == 0
+            continue
+        failure = result.failure or legacy_failure(result.error or "unknown error", tool=call.name)
+        if not failure.counts_toward_streak:
+            if window is not None and not failure.execution_attempted:
+                window.corrections_remaining = max(0, window.corrections_remaining - 1)
+                window.exhausted = window.corrections_remaining == 0
+            continue
+        digest = attempt_digest(call.name, call.arguments)
+        previous = streaks.get(key)
+        streak = FailureStreak(
+            tool_family=family,
+            last_tool=call.name,
+            last_attempt_digest=digest,
+            attempt_count=(previous.attempt_count + 1)
+            if previous is not None and previous.last_attempt_digest == digest
+            else 1,
+            last_failure_digest=failure.failure_digest,
+            root_count=(previous.root_count + 1)
+            if previous is not None
+            and previous.last_failure_digest == failure.failure_digest
+            else 1,
+            error_type=failure.error_type,
+            recoverability=failure.recoverability,
+        )
+        streaks[key] = streak
+        history.append(
+            FailureRecord(
+                tool=call.name,
+                tool_family=family,
+                attempt_digest=digest,
+                failure_digest=failure.failure_digest,
+                error_type=failure.error_type,
+                recoverability=failure.recoverability,
+                plan_revision=revision,
+                step_id=step.id if step else None,
+                recovery_epoch=epoch,
+                workspace_version=state.get("workspace_version", 0),
+                iteration=state.get("iterations", 0),
+                execution_attempted=failure.execution_attempted,
+            )
+        )
+        if window is not None:
+            if failure.execution_attempted and family not in {"workspace_read", "knowledge_read"}:
+                window.executions_remaining = max(0, window.executions_remaining - 1)
+            elif not failure.execution_attempted:
+                window.corrections_remaining = max(0, window.corrections_remaining - 1)
+            window.exhausted = bool(
+                streak.root_count >= 2
+                or window.corrections_remaining == 0
+                or window.executions_remaining == 0
+            )
+    return {
+        "failure_history": history[-history_limit:],
+        "failure_streaks": streaks,
+        "recovery_window": window,
+        "consecutive_failures": {},
+    }
 
 
 def _progress(state: AgentState) -> bool:
@@ -134,7 +218,7 @@ def record_round(state: AgentState) -> AgentState:
     return {"replan_snapshot": snapshot, "last_failure_signature": signature}
 
 
-def _select(state: AgentState) -> ReplanTrigger | None:
+def _select(state: AgentState, repeated_failure_threshold: int = 2) -> ReplanTrigger | None:
     if state.get("finished", False):
         return None
     plan = state.get("plan")
@@ -170,12 +254,40 @@ def _select(state: AgentState) -> ReplanTrigger | None:
         return ReplanTrigger(
             "R6", 2, f"R6:{digest}", "protected contents cycle without improvement"
         )
-    for key, count in sorted(state.get("consecutive_failures", {}).items()):
-        if count >= 2:
-            digest = hashlib.sha256(key.encode()).hexdigest()
-            tool = key.split(":", 1)[0]
+    window = state.get("recovery_window")
+    if window is not None and window.exhausted:
+        return ReplanTrigger(
+            "R1",
+            3,
+            f"R1:window:{window.recovery_epoch}",
+            "recovery window exhausted without resolving the failure",
+        )
+    scope = strategy_scope(
+        plan.revision if plan else 0,
+        step.id if step else None,
+        state.get("recovery_epoch", 0),
+    )
+    scoped_streaks = state.get("failure_streaks", {})
+    for key in sorted(scoped_streaks):
+        if not key.startswith(scope + ":"):
+            continue
+        streak = scoped_streaks[key]
+        current = (
+            streak if isinstance(streak, FailureStreak) else FailureStreak.model_validate(streak)
+        )
+        if current.attempt_count >= repeated_failure_threshold:
             return ReplanTrigger(
-                "R1", 3, f"R1:{tool}:{digest}", "identical tool attempt failed twice"
+                "R1",
+                3,
+                f"R1:attempt:{current.last_attempt_digest}:e{state.get('recovery_epoch', 0)}",
+                "identical tool attempt failed repeatedly",
+            )
+        if current.root_count >= repeated_failure_threshold:
+            return ReplanTrigger(
+                "R1",
+                3,
+                f"R1:root:{current.last_failure_digest}:e{state.get('recovery_epoch', 0)}",
+                "the same tool failure root cause repeated",
             )
     if (
         step is not None
@@ -192,17 +304,21 @@ def _select(state: AgentState) -> ReplanTrigger | None:
     return None
 
 
-def evaluate(state: AgentState) -> ReplanTrigger | None:
+def evaluate(
+    state: AgentState, repeated_failure_threshold: int = 2
+) -> ReplanTrigger | None:
     """按 R5 > R3/R6 > R1 > R2 > R4 选取；同级稳定选 R3，第三次只抑制。"""
-    trigger = _select(state)
+    trigger = _select(state, repeated_failure_threshold)
     if trigger is not None and state.get("replan_reasons", []).count(trigger.trigger_key) < 2:
         return trigger
     return None
 
 
-def suppressed_trigger(state: AgentState) -> ReplanTrigger | None:
+def suppressed_trigger(
+    state: AgentState, repeated_failure_threshold: int = 2
+) -> ReplanTrigger | None:
     """返回被抑制的事实供未来路由发事件；策略自身不执行 IO 或降级绕过抑制。"""
-    trigger = _select(state)
+    trigger = _select(state, repeated_failure_threshold)
     if trigger is not None and state.get("replan_reasons", []).count(trigger.trigger_key) >= 2:
         return trigger
     return None

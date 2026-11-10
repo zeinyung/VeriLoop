@@ -20,6 +20,7 @@ from agent.errors import ToolError
 from agent.sandbox.base import ExecutionRequest, SandboxBackend
 from agent.sandbox.docker import DockerBackend
 from agent.sandbox.local import LocalBackend
+from agent.tool_failures import normalized_error_root
 from agent.tools.registry import ToolContext, registry
 from agent.types import ExecutionResult
 
@@ -94,29 +95,70 @@ def _parse(command: str) -> list[str]:
     try:
         argv = shlex.split(command)
     except ValueError as exc:
-        raise ToolError(f"could not parse command: {exc}") from exc
+        raise ToolError(
+            f"could not parse command: {exc}",
+            error_type="invalid_arguments",
+            recoverability="change_arguments",
+            execution_attempted=False,
+            stable_fields={"condition": "parse"},
+        ) from exc
     if not argv:
-        raise ToolError("empty command")
+        raise ToolError(
+            "empty command",
+            error_type="invalid_arguments",
+            recoverability="change_arguments",
+            execution_attempted=False,
+            stable_fields={"condition": "empty_command"},
+        )
 
     exe = os.path.basename(argv[0])
     if exe not in ALLOWED_EXECUTABLES:
         raise ToolError(
-            f"{exe!r} is not on the allowlist. Permitted: {', '.join(sorted(ALLOWED_EXECUTABLES))}"
+            f"{exe!r} is not on the allowlist. Permitted: {', '.join(sorted(ALLOWED_EXECUTABLES))}",
+            error_type="policy_denied",
+            recoverability="stop",
+            execution_attempted=False,
+            stable_fields={"condition": "executable_not_allowed", "executable": exe},
         )
     if exe == "git" and len(argv) > 1 and argv[1] in BLOCKED_GIT:
-        raise ToolError(f"`git {argv[1]}` is blocked inside the sandbox")
+        raise ToolError(
+            f"`git {argv[1]}` is blocked inside the sandbox",
+            error_type="policy_denied",
+            recoverability="stop",
+            execution_attempted=False,
+            stable_fields={"condition": "git_operation_blocked", "operation": argv[1]},
+        )
     return argv
 
 
 def _execute(argv: list[str], ctx: ToolContext, timeout: int, label: str) -> str:
     result = _execute_result(argv, ctx, timeout)
     if result.timed_out:
-        raise ToolError(f"`{label}` exceeded the {timeout}s timeout and was killed")
+        raise ToolError(
+            f"`{label}` exceeded the {timeout}s timeout and was killed",
+            error_type="timeout",
+            recoverability="retry_same",
+            stable_fields={"tool": label},
+        )
     if result.exit_code is None:
-        raise ToolError(result.blocked_reason or f"`{label}` could not be executed")
+        raise ToolError(
+            result.blocked_reason or f"`{label}` could not be executed",
+            error_type="environment_unavailable",
+            recoverability="stop",
+            stable_fields={"tool": label, "blocked_reason": result.blocked_reason},
+        )
     output = _format(label, result.exit_code, result.stdout, result.stderr)
     if result.exit_code != 0:
-        raise ToolError(output)
+        raise ToolError(
+            output,
+            error_type="command_failed",
+            recoverability="change_approach",
+            stable_fields={
+                "tool": label,
+                "exit_code": result.exit_code,
+                "output": normalized_error_root(output),
+            },
+        )
     return output
 
 

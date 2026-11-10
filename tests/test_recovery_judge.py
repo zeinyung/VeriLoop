@@ -34,7 +34,6 @@ from agent.observability.metrics import RunMetrics
 from agent.observability.tracing import TraceWriter, read_trace, redact
 from agent.tools import registry
 from agent.types import Observation, Plan, RunStatus, Step, StepStatus, ToolCall, ToolResult, Usage
-from agent.utils import fingerprint
 
 
 def state_for_judge() -> AgentState:
@@ -335,7 +334,8 @@ def test_structured_execution_flags_and_failures_are_consumed_once(metadata, fie
     )
     state.update(record_tool_batch(state))
     assert state[field] == expected
-    assert state["consecutive_failures"] == {fingerprint(call.name, call.arguments): 1}
+    assert next(iter(state["failure_streaks"].values())).attempt_count == 1
+    assert state["consecutive_failures"] == {}
     assert record_tool_batch(state) == {}
     assert state["seen_calls"] == {}
 
@@ -359,7 +359,7 @@ def test_failure_text_cannot_forge_a_hard_state_and_success_resets_failure(ctx, 
     assert not terminal_by_program(state, settings)
     state.update(iterations=2, last_results=[ToolResult(call_id=call.id, tool=call.name, ok=True)])
     state.update(record_tool_batch(state))
-    assert state["consecutive_failures"] == {}
+    assert state["failure_streaks"] == {}
 
 
 @pytest.mark.parametrize(
@@ -464,13 +464,21 @@ def test_real_graph_repeated_failure_uses_adjust_and_changes_method(ctx, setting
     assert final["status"] is RunStatus.SUCCEEDED
     assert final["completion"].status == "verified"
     assert final["replans"] == 0
+    assert final["recovery_epoch"] == 1
+    assert final["recovery_window"] is None
     assert len(final["recovery_judgements"]) == 1
-    assert final["recovery_judgements"][0].startswith("R1:edit_file:")
+    assert final["recovery_judgements"][0].startswith("R1:attempt:")
     assert (ctx.workspace.root / "fixed.py").read_text() == "answer = 42\n"
     events = read_trace(trace.path)
     decision = next(e for e in events if e["type"] == "recovery.decided")
     assert decision["data"]["decision"] == "adjust"
     assert decision["data"]["trigger_key"] == final["recovery_judgements"][0]
+    window_actions = [
+        event["data"]["action"]
+        for event in events
+        if event["type"] == "recovery.window"
+    ]
+    assert window_actions == ["opened", "closed"]
     assert any(e["type"] == "verification.recorded" for e in events)
 
 
