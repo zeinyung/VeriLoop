@@ -81,7 +81,9 @@ jobs:
       - run: pip install -r requirements-dev.txt
       # --scripted exercises the harness and the graders, not the model. The
       # real suite is run by hand against a live key; see docs/evals.md.
-      - run: python -m evals.runner --suite evals/tasks/core.yaml --scripted || true
+      - name: core scripted evaluation (diagnostic, non-blocking)
+        continue-on-error: true
+        run: python -m evals.runner --suite evals/tasks/core.yaml --scripted
       # The verification counterexamples are the regression gate: if any of the
       # negative scenarios becomes verified (or the corrected resubmission is
       # locked out), this step fails the job. No `|| true` on purpose.

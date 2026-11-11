@@ -400,9 +400,6 @@ def run_suite(
         script = task.get("script")
         return build_scripted_client(script) if script else _demo_client()
 
-    from agent.memory.embeddings import HashingEmbedder
-    from agent.memory.store import InMemoryStore
-
     report = Report(
         suite=suite.get("suite", suite_path.stem),
         started_at=datetime.now(UTC).isoformat(timespec="seconds"),
@@ -423,11 +420,11 @@ def run_suite(
             workspace = Workspace(root / task_id.replace("#", "-"))
             seed_workspace(workspace, task.get("files"))
 
-            # 每个任务使用独立记忆，避免一次运行指导下一次运行，否则测试套件会高估 Agent。
+            # 现有评测任务不依赖长期记忆；禁用它，避免跨任务状态影响结果。
             agent = Agent(
                 settings=settings,
                 llm=make_llm(task),
-                memory=InMemoryStore(HashingEmbedder(256)),
+                memory=None,
                 retriever=None,
                 trace=True,
             )

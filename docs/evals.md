@@ -13,9 +13,8 @@ python -m evals.runner --suite evals/tasks/core.yaml --scripted # harness only
 ```
 
 Each task gets a fresh workspace under `eval_reports/workspaces-<timestamp>/`,
-seeded with whatever the suite declares, and its own empty memory store — a run
-that could read what an earlier run remembered would make the suite look better
-than the agent is.
+seeded with whatever the suite declares. Long-term memory is disabled for the
+current suites, so a run cannot use facts remembered by an earlier task.
 
 Workspaces are kept after the run. When a task fails, that directory is the
 fastest way to see what the agent actually produced.
