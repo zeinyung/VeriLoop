@@ -1,0 +1,44 @@
+memory_type: user
+stage: user
+enabled: true
+operation_mode: upsert
+peer_enabled: true
+description: |
+  Durable facts and preferences stated explicitly by the human peer.
+  Extract only statements attributable to a user-role message. Do not infer a
+  trait from assistant text, tool output, or an isolated one-time request.
+  Make one independently updateable fact per memory file. Keep distinct
+  conditions as distinct facts. Omit transient conversation details.
+directory: "viking://user/{{ user_space }}/memories/user"
+filename_template: "{{ fact_key }}.md"
+content_template: |-
+  {{ subject }} — {{ attribute }}: {{ value }}{% if conditions %} ({{ conditions }}){% endif %}
+embedding_template: |-
+  {{ subject }} {{ attribute }} {{ value }} {{ conditions }}
+fields:
+  - name: fact_key
+    type: string
+    merge_op: immutable
+    description: Stable short snake_case key for exactly one subject, attribute, and applicability condition. Reuse an existing key when updating the same fact.
+  - name: subject
+    type: string
+    merge_op: immutable
+    description: The person or subject this single fact is about.
+  - name: attribute
+    type: string
+    merge_op: immutable
+    description: Exactly one property, preference, or constraint.
+  - name: value
+    type: string
+    merge_op: patch
+    description: One concise reusable value. Never combine independent facts or use a bullet list.
+  - name: conditions
+    type: string
+    required: false
+    merge_op: patch
+    description: Applicability condition, if stated; preserve exceptions.
+  - name: source_ref
+    type: string
+    required: false
+    merge_op: patch
+    description: Exact user message or evidence reference when present; never invent one.

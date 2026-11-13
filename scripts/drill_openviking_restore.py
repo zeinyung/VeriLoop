@@ -6,8 +6,7 @@
 （模拟"旧备份被恢复"）→ 应用侧 get/list/recall 都必须过滤掉 → 重放墓碑物理删除 →
 再次重放保持幂等。
 
-**B. deleted-only 项目迁移**：旧项目只剩一条 `deleted` 记录 → dry-run 判定为 tombstone →
-apply → 检查 scope 映射与墓碑 → 恢复正文 → 过滤 → 重放。
+**B. deleted-only 项目**：登记项目 scope 与墓碑 → 恢复正文 → 过滤 → 重放。
 
 **C. 无映射墓碑**（子进程）：人工构造一个没有 scope 映射的墓碑 → `replay_tombstones()`
 必须报 `unresolved` → 脚本**必须非零退出**，不能静默成功。
@@ -38,19 +37,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from agent.config import Settings  # noqa: E402
-from agent.memory.facts import parse_fact  # noqa: E402
-from agent.memory.migrate import (  # noqa: E402
-    apply_migration,
-    export_legacy,
-    plan_migration,
-)
+from agent.memory.facts import new_memory_id  # noqa: E402
 from agent.memory.openviking_backend import (  # noqa: E402
     FactProposal,
     FactScope,
     OpenVikingMemoryBackend,
 )
-from agent.memory.openviking_client import OpenVikingClient, OpenVikingError  # noqa: E402
-from agent.types import MemoryRecord  # noqa: E402
+from agent.memory.openviking_client import OpenVikingClient  # noqa: E402
 
 EVIDENCE = REPO_ROOT / "evidence" / "openviking" / "remediation-r2-restore.json"
 
@@ -62,7 +55,6 @@ def _settings(project: str, *, state: Path, url: str, key: str) -> Settings:
         trace_dir=Path("./traces"),
         embedding_provider="hashing",
         embedding_dim=256,
-        memory_backend="openviking",
         memory_project=project,
         openviking_url=url,
         openviking_api_key=key,
@@ -81,10 +73,6 @@ def _cleanup(store: OpenVikingMemoryBackend, scope: FactScope) -> None:
     for status in ("active", "needs_review", "superseded"):
         for fact in store.list_facts(scope=scope, statuses=[status], limit=200):
             store.forget_fact(fact.id, scope=scope, operation_id=f"drill-clean:{fact.id}")
-    with contextlib.suppress(OpenVikingError):
-        for entry in store.client.ls(scope.meta_root, node_limit=200):
-            with contextlib.suppress(OpenVikingError):
-                store.client.rm(entry.uri)
 
 
 def stage_fact_restore(
@@ -166,43 +154,26 @@ def stage_deleted_only(
     state = store_root / "drill-deleted-only.sqlite3"
     deleted_project = f"drill-r2-deleted-{run_prefix}"
     store = _store(deleted_project, state=state, url=url, key=key)
-    scope = store.scope_for({"project": deleted_project})
-
-    class _Legacy:
-        backend = "pg"
-
-        def list(self, **_kwargs: Any) -> list[MemoryRecord]:
-            return [
-                MemoryRecord(
-                    id=f"{run_prefix}-legacy-deleted",
-                    kind="fact",
-                    text="旧已删除事实：只应留下墓碑，不应重建正文。",
-                    metadata={
-                        "status": "deleted",
-                        "scope": {"project": deleted_project},
-                        "source": "user",
-                    },
-                )
-            ]
-
-    report = export_legacy(_Legacy())  # type: ignore[arg-type]
-    plans = plan_migration(report)
-    dry = apply_migration(store, report, plans, dry_run=True)
-    evidence["deleted_only_dry_run_tombstones"] = dry.tombstones
-    evidence["deleted_only_plan_action"] = plans[0].action
-
-    outcome = apply_migration(store, report, plans)
-    evidence["deleted_only_tombstones"] = outcome.tombstones
+    scope = FactScope.project(deleted_project)
+    memory_id = new_memory_id()
+    store.state.remember_scope(scope_id=scope.scope_id, identity=scope.identity)
+    store.state.add_tombstone(
+        memory_id=memory_id,
+        scope_id=scope.scope_id,
+        operation_id=f"drill-deleted-only:{run_prefix}",
+        version=1,
+    )
+    evidence["deleted_only_tombstones"] = 1
     identity = store.state.scope_identity(scope.scope_id)
     evidence["scope_mapping_saved"] = identity == deleted_project
-    evidence["tombstone_created"] = store.state.is_tombstoned(plans[0].memory_id)
+    evidence["tombstone_created"] = store.state.is_tombstoned(memory_id)
 
-    uri = scope.fact_uri(plans[0].memory_id)
+    uri = scope.fact_uri(memory_id)
     fake_body = "---\nschema_version: 1\nid: x\ndescription: y\n---\n恢复回来的正文\n"
     store.client.write(uri, fake_body, mode="replace", wait=True)
     restored_readable = store.client.exists(uri)
     evidence["deleted_only_restored_readable"] = restored_readable
-    visible = store.get_fact(plans[0].memory_id, scope=scope)
+    visible = store.get_fact(memory_id, scope=scope)
     listed = [
         fact.id for fact in store.list_facts(scope=scope, statuses=None, limit=50)
     ]
@@ -212,23 +183,20 @@ def stage_deleted_only(
     replay = store.replay_tombstones(scope=scope)
     readable_after = store.client.exists(uri)
     evidence["deleted_only_get_filtered"] = visible is None
-    evidence["deleted_only_list_filtered"] = plans[0].memory_id not in listed
-    evidence["deleted_only_recall_filtered"] = plans[0].memory_id not in recalled
+    evidence["deleted_only_list_filtered"] = memory_id not in listed
+    evidence["deleted_only_recall_filtered"] = memory_id not in recalled
     evidence["deleted_only_replay_status"] = replay["status"]
     evidence["deleted_only_readable_after"] = readable_after
     _cleanup(store, scope)
 
     return all(
         [
-            plans[0].action == "tombstone",
-            dry.tombstones == 1,
-            outcome.tombstones == 1,
             identity == deleted_project,
-            store.state.is_tombstoned(plans[0].memory_id),
+            store.state.is_tombstoned(memory_id),
             restored_readable,
             visible is None,
-            plans[0].memory_id not in listed,
-            plans[0].memory_id not in recalled,
+            memory_id not in listed,
+            memory_id not in recalled,
             replay["status"] == "done",
             not replay["unresolved"],
             readable_after is False,
@@ -333,7 +301,7 @@ def main() -> int:
 
     fact_project = f"drill-r2-fact-{run_prefix}"
     store = _store(fact_project, state=state, url=args.url, key=args.api_key)
-    scope = store.scope_for({"project": fact_project})
+    scope = FactScope.project(fact_project)
     fact_ok = False
     try:
         fact_ok = stage_fact_restore(store, store.client, scope, evidence, run_prefix)
@@ -373,7 +341,6 @@ def main() -> int:
     print(json.dumps(evidence, ensure_ascii=False, indent=2))
     print(f"\nevidence written to {path}")
     print("DRILL PASSED" if evidence["ok"] else "DRILL FAILED")
-    _ = parse_fact
     return 0 if evidence["ok"] else 1
 
 

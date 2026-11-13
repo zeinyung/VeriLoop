@@ -56,41 +56,56 @@ def is_available(url: str) -> bool:
         return False
 
 
-def ensure_database(url: str) -> None:
-    """为 Mem0 单独建库；主库不建 Mem0 表，避免与项目 memories 表冲突。"""
-    from urllib.parse import urlsplit, urlunsplit
-
-    parts = urlsplit(url)
-    name = parts.path.lstrip("/")
-    if not name or not name.replace("_", "").isalnum():
-        raise StoreError(f"invalid database name in {_redact(url)}")
-    admin_url = urlunsplit((parts.scheme, parts.netloc, "/postgres", "", ""))
-    with connect(admin_url) as conn:
-        exists = conn.execute(
-            "SELECT 1 FROM pg_database WHERE datname = %s", (name,)
-        ).fetchone()
-        if exists:
-            return
-        conn.execute(f'CREATE DATABASE "{name}"')
-    log.info("created separate database %s for the mem0 backend", name)
-
-
 def migrate(url: str, dim: int) -> list[str]:
     """按 embedder 维度幂等建表；已有列不匹配时先失败，不改动现存数据。"""
     applied: list[str] = []
-    with connect(url) as conn:
+    with transaction(url) as conn:
         _validate_dimensions(conn, dim, require_tables=False)
         sql = SCHEMA_PATH.read_text(encoding="utf-8").format(dim=dim)
         for statement in _split(sql):
             conn.execute(statement)
             applied.append(_label(statement))
+        _migrate_document_keys(conn)
+        applied.append("migrate document identity")
         _validate_dimensions(conn, dim, require_tables=True)
     log.info("migration applied %d statements", len(applied))
     return applied
 
 
+def _migrate_document_keys(conn: Any) -> None:
+    """原位回填身份，保留文档主键与 chunk 关联；冲突时回滚整个迁移。"""
+    from agent.rag.identity import absolute_source_root, document_key
+
+    rows = conn.execute(
+        "SELECT id, source, kind, metadata, document_key FROM documents FOR UPDATE"
+    ).fetchall()
+    keys: set[str] = set()
+    for doc_id, source, kind, metadata, existing in rows:
+        key = existing or document_key(source, kind, metadata, legacy_id=doc_id)
+        if key in keys:
+            raise StoreError(
+                "conflicting document identities in existing index; migration rolled back"
+            )
+        keys.add(key)
+        if existing is None:
+            legacy_file = kind == "file" and not absolute_source_root(
+                (metadata or {}).get("source_root")
+            )
+            conn.execute(
+                "UPDATE documents SET document_key=%s, "
+                "stale_at=CASE WHEN %s "
+                "THEN COALESCE(stale_at, now()) ELSE stale_at END WHERE id=%s",
+                (key, legacy_file, doc_id),
+            )
+    conn.execute("ALTER TABLE documents ALTER COLUMN document_key SET NOT NULL")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS documents_document_key_idx ON documents (document_key)"
+    )
+    conn.execute("ALTER TABLE documents DROP CONSTRAINT IF EXISTS documents_source_key")
+
+
 def validate_dimensions(url: str, dim: int) -> None:
-    """运行前核对记忆和代码块的向量列，阻止不匹配的模型写入。"""
+    """运行前核对代码块向量列，阻止不匹配的模型写入。"""
     with connect(url) as conn:
         _validate_dimensions(conn, dim, require_tables=True)
 
@@ -101,7 +116,7 @@ def _validate_dimensions(conn: Any, dim: int, *, require_tables: bool) -> None:
     rows = conn.execute(
         """
         SELECT expected.table_name, c.oid, a.atttypmod, t.typname
-        FROM (VALUES ('memories'), ('chunks')) AS expected(table_name)
+        FROM (VALUES ('chunks')) AS expected(table_name)
         LEFT JOIN pg_catalog.pg_class c ON c.oid = to_regclass(expected.table_name)
         LEFT JOIN pg_catalog.pg_attribute a
           ON a.attrelid = c.oid AND a.attname = 'embedding' AND NOT a.attisdropped
@@ -115,7 +130,7 @@ def _validate_dimensions(conn: Any, dim: int, *, require_tables: bool) -> None:
         if table_oid is None or type_name != "vector":
             raise StoreError(
                 f"Missing vector column {table}.embedding; run aca migrate against "
-                "the project database, separate from the Mem0 collection database."
+                "the project database."
             )
         if actual_dim != dim:
             raise StoreError(

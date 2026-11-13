@@ -17,7 +17,7 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from agent.errors import ToolError
-from agent.graph.nodes.approval import preference_binding_error, required_tool_call_id
+from agent.graph.nodes.approval import required_tool_call_id
 from agent.graph.nodes.common import Deps
 from agent.graph.nodes.recovery import record_tool_batch, terminal_reason
 from agent.graph.state import AgentState, note
@@ -294,8 +294,6 @@ class ToolExecutionNode:
                     error_type="approval_denied",
                     recoverability="stop",
                 )
-            elif binding_error := preference_binding_error(call, state, self.d):
-                result = self._refused(call, binding_error)
             elif (
                 window is not None
                 and digest == window.baseline_attempt_digest
@@ -410,8 +408,6 @@ class ToolExecutionNode:
                 ),
                 preview=truncate(redact(result.content), 600) if result.ok else "",
             )
-            if result.tool == "remember" and result.ok:
-                self.d.bus.emit(EventType.MEMORY_WRITE, text=call["args"].get("text", ""))
         return AgentState(
             messages=messages,
             last_results=results,

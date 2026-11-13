@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import time
 import uuid
 from enum import Enum
 from typing import Any, Literal
@@ -198,15 +197,6 @@ class RetrievedChunk(BaseModel):
     def citation(self) -> str:
         loc = self.metadata.get("lines")
         return f"{self.source}:{loc}" if loc else self.source
-
-
-class MemoryRecord(BaseModel):
-    id: str
-    kind: str
-    text: str
-    score: float = 0.0
-    created_at: float = Field(default_factory=time.time)
-    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class Usage(BaseModel):

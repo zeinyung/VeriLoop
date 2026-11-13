@@ -74,7 +74,6 @@ def _settings(
         trace_dir=tmp_path / "traces",
         embedding_provider="hashing",
         embedding_dim=256,
-        memory_backend="openviking",
         memory_project=project,
         openviking_url=url or _URL,
         openviking_api_key=key if key is not None else _KEY_A,
@@ -110,15 +109,10 @@ def _proposal(text: str, *, description: str = "集成测试事实") -> FactProp
 
 
 def _cleanup(store: OpenVikingMemoryBackend, scope: FactScope) -> None:
-    """删除本 scope 下所有事实与边车，避免把测试数据留在探针账户里。"""
+    """删除本 scope 下所有事实，避免把测试数据留在探针账户里。"""
     for status in ("active", "needs_review", "superseded"):
         for fact in store.list_facts(scope=scope, statuses=[status], limit=200):
             store.forget_fact(fact.id, scope=scope, operation_id=f"cleanup:{fact.id}")
-    for entry in _safe_ls(store, scope.meta_root):
-        try:
-            store.client.rm(entry)
-        except Exception:  # noqa: BLE001 - 清理失败不影响断言结论
-            continue
 
 
 def _safe_ls(store: OpenVikingMemoryBackend, uri: str) -> list[str]:

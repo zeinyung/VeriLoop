@@ -135,8 +135,8 @@ class TeiEmbedder:
             except (httpx.HTTPError, KeyError, TypeError, ValueError, OverflowError) as exc:
                 raise StoreError(
                     "TEI embeddings request failed or returned an invalid response. "
-                    "Start the configured TEI service, or explicitly set "
-                    "ACA_MEMORY_BACKEND=pg and ACA_EMBEDDING_PROVIDER=hashing."
+                    "Start the configured TEI service, or select another "
+                    "ACA_EMBEDDING_PROVIDER for the knowledge index."
                 ) from exc
             for vector in vectors:
                 if len(vector) != self.dim:
@@ -180,12 +180,6 @@ def build_embedder(settings: Any | None = None) -> Embedder:
     from agent.config import get_settings
 
     settings = settings or get_settings()
-    if settings.memory_backend == "mem0" and settings.embedding_provider != "tei":
-        raise ConfigError(
-            "The mem0 backend requires ACA_EMBEDDING_PROVIDER=tei. "
-            "For hashing, explicitly set ACA_MEMORY_BACKEND=pg and "
-            "ACA_EMBEDDING_PROVIDER=hashing."
-        )
     if settings.embedding_provider == "tei":
         embedder = TeiEmbedder(
             base_url=settings.embedding_base_url,

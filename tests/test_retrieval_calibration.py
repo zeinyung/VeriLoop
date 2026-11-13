@@ -92,7 +92,7 @@ def test_real_tei_pg_calibration_keeps_hits_and_rejects_unrelated() -> None:
     try:
         embedder.embed(["calibration service check"])
     except Exception as exc:  # noqa: BLE001 - availability check only
-        if os.environ.get("ACA_REQUIRE_MEM0") == "1":
+        if os.environ.get("ACA_REQUIRE_TEI") == "1":
             pytest.fail(f"TEI is required for calibration: {exc}")
         pytest.skip(f"TEI is unavailable: {exc}")
 

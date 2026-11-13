@@ -15,10 +15,9 @@ from langgraph.graph import END, StateGraph
 from langgraph.types import Command
 
 from agent.graph.nodes import Deps, Nodes
-from agent.graph.nodes.approval import approval, preference_approval_targets
+from agent.graph.nodes.approval import approval
 from agent.graph.state import AgentState, initial_state
 from agent.llm.scripted import ScriptedClient
-from agent.memory.governance import run_governance, run_scope
 from agent.observability.events import EventBus
 from agent.tools import registry
 from agent.tools.filesystem import file_intent
@@ -150,13 +149,9 @@ def _graph(ctx, settings, db):
     nodes = Nodes(deps)
     conn = sqlite3.connect(db, check_same_thread=False)
     graph = StateGraph(AgentState)
-    graph.add_node("bind_preferences", lambda state: {
-        "preference_approval_targets": preference_approval_targets(state["messages"][-1], deps),
-    })
     graph.add_node("approval", lambda state: approval(state, deps))
     graph.add_node("execute_tools", nodes.tools)
-    graph.set_entry_point("bind_preferences")
-    graph.add_edge("bind_preferences", "approval")
+    graph.set_entry_point("approval")
     graph.add_edge("approval", "execute_tools")
     graph.add_edge("execute_tools", END)
     return graph.compile(checkpointer=SqliteSaver(conn)), conn
@@ -197,136 +192,6 @@ def _leave_only_pre_record(settings):
         encoding="utf-8",
     )
     return path
-
-
-@pytest.mark.parametrize("approved", [False, True])
-def test_fake_actor_preference_override_waits_for_approval(
-    ctx, settings, tmp_path, approved,
-):
-    # fake: the scripted model is unused; real governance, SQLite checkpoint and tool run.
-    governed = run_governance(ctx)
-    scope = run_scope(ctx)
-    old = governed.add(
-        "Always show concise test output", kind="preference", scope=scope,
-        source="user", subject="test-output",
-    )
-    graph, conn = _graph(ctx, settings, tmp_path / "preference.sqlite")
-    config = {"configurable": {"thread_id": f"preference-{approved}"}}
-    state = initial_state(ctx.run_id, "exercise preference approval")
-    state["messages"] = [AIMessage(content="", tool_calls=[{
-        "id": "remember-1", "name": "remember", "args": {
-            "text": "Always use detailed test output", "kind": "preference",
-            "subject": "test-output",
-        },
-    }])]
-    state["approval_deadline_at"] = time.time() + 300
-    try:
-        before = list(ctx.workspace.root.iterdir())
-        paused = graph.invoke(state, config)
-        assert paused["__interrupt__"]
-        assert paused["workspace_version"] == 0
-        assert list(ctx.workspace.root.iterdir()) == before
-        assert paused["__interrupt__"][0].value["risk"]["level"] == "approve"
-        assert governed.pending_for_run(run_id=ctx.run_id, scope=scope) == []
-        assert [record.id for record in governed.backend.list(
-            scope=scope, statuses=["active"],
-        )] == [old]
-
-        resumed = graph.invoke(Command(resume={"approved": approved}), config)
-        assert resumed["last_results"][0].ok is approved
-        pending = governed.pending_for_run(run_id=ctx.run_id, scope=scope)
-        assert len(pending) == int(approved)
-        assert [record.id for record in governed.backend.list(
-            scope=scope, statuses=["active"],
-        )] == [old]
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("change", ["replace", "remove"])
-def test_fake_preference_change_during_approval_refuses_stale_call(
-    ctx, settings, tmp_path, change,
-):
-    # fake model; real governance and SQLite checkpoint keep the original target ID.
-    governed = run_governance(ctx)
-    scope = run_scope(ctx)
-    old = governed.add("Concise tests", kind="preference", scope=scope,
-                       source="user", subject="test-output")
-    graph, conn = _graph(ctx, settings, tmp_path / f"changed-{change}.sqlite")
-    config = {"configurable": {"thread_id": f"changed-{change}"}}
-    state = _tool_state("remember", {
-        "text": "Detailed tests", "kind": "preference", "subject": "test-output",
-    })
-    state["approval_deadline_at"] = time.time() + 300
-    try:
-        paused = graph.invoke(state, config)
-        assert paused["__interrupt__"]
-        assert graph.get_state(config).values["preference_approval_targets"] == {
-            "effect-1": old,
-        }
-        if change == "replace":
-            replacement = governed.add("User now wants quiet tests", kind="preference",
-                                       scope=scope, source="user", subject="test-output")
-            assert replacement != old
-        else:
-            governed.backend.update(old, status="superseded")
-        resumed = graph.invoke(Command(resume={"approved": True}), config)
-        assert resumed["last_results"][0].ok is False
-        assert "preference changed" in resumed["last_results"][0].error
-        assert governed.pending_for_run(run_id=ctx.run_id, scope=scope) == []
-        assert resumed["workspace_version"] == 0
-    finally:
-        conn.close()
-
-
-def test_fake_preference_added_during_unapproved_call_is_refused(
-    ctx, settings, tmp_path,
-):
-    # fake model; a new user preference after binding cannot be overwritten.
-    governed = run_governance(ctx)
-    scope = run_scope(ctx)
-    graph, conn = _graph(ctx, settings, tmp_path / "added.sqlite")
-    config = {"configurable": {"thread_id": "added"}}
-    state = _tool_state("remember", {
-        "text": "Detailed tests", "kind": "preference", "subject": "test-output",
-    })
-    try:
-        # Insert between the durable bind step and approval.
-        updates = graph.stream(
-            state, config, stream_mode="updates", interrupt_after=["bind_preferences"],
-        )
-        for _ in updates:
-            pass
-        governed.add("Concise tests", kind="preference", scope=scope,
-                     source="user", subject="test-output")
-        resumed = graph.invoke(None, config)
-        assert "__interrupt__" not in resumed
-        assert resumed["last_results"][0].ok is False
-        assert "preference changed" in resumed["last_results"][0].error
-        assert governed.pending_for_run(run_id=ctx.run_id, scope=scope) == []
-    finally:
-        conn.close()
-
-
-def test_fake_preference_change_after_approval_is_refused_at_execution(
-    ctx, settings,
-):
-    # fake model; the execution node rechecks the checkpointed target before remember.
-    governed = run_governance(ctx)
-    scope = run_scope(ctx)
-    old = governed.add("Concise tests", kind="preference", scope=scope,
-                       source="user", subject="test-output")
-    state = _tool_state("remember", {
-        "text": "Detailed tests", "kind": "preference", "subject": "test-output",
-    })
-    state["preference_approval_targets"] = {"effect-1": old}
-    state["approval_refusals"] = {}
-    governed.add("Quiet tests", kind="preference", scope=scope,
-                 source="user", subject="test-output")
-    result = _execution_node(ctx, settings)(state)
-    assert result["last_results"][0].ok is False
-    assert "preference changed" in result["last_results"][0].error
-    assert governed.pending_for_run(run_id=ctx.run_id, scope=scope) == []
 
 
 def test_fake_approval_pauses_without_workspace_change_and_resumes_after_restart(

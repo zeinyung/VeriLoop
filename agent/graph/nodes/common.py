@@ -14,7 +14,7 @@ from agent.context.budget import ContextBudget
 from agent.errors import StructuredOutputError
 from agent.graph.state import AgentState
 from agent.llm.base import LLMClient, LLMResponse
-from agent.memory.backend import MemoryBackend
+from agent.memory.openviking_backend import OpenVikingMemoryBackend
 from agent.observability.events import EventBus, EventType
 from agent.rag.retriever import Retriever
 from agent.tools.registry import ToolContext, ToolRegistry
@@ -33,7 +33,7 @@ class Deps:
     registry: ToolRegistry
     ctx: ToolContext
     bus: EventBus
-    memory: MemoryBackend | None = None
+    memory: OpenVikingMemoryBackend | None = None
     retriever: Retriever | None = None
     tool_names: list[str] = field(default_factory=list)
     tools: list[BaseTool] = field(default_factory=list)

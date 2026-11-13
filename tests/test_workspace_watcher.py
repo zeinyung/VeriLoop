@@ -25,7 +25,6 @@ def test_fake_llm_agent_injects_watcher_and_increments_only_on_write(tmp_path: P
     settings = Settings(
         _env_file=None,
         sandbox="local",
-        memory_backend="pg",
         embedding_provider="hashing",
         trace_dir=tmp_path / "traces",
     )
@@ -116,7 +115,6 @@ def ctx(tmp_path: Path) -> ToolContext:
         settings=Settings(
             _env_file=None,
             sandbox="local",
-            memory_backend="pg",
             embedding_provider="hashing",
             trace_dir=tmp_path / "traces",
         ),

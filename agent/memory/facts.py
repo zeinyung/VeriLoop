@@ -3,10 +3,6 @@
 设计稿 §5 与 M1 详情规定的字段在这里落地：程序生成 `id/scope_id/version/status/
 source/时间`，LLM 只提议 `type/description/content/why/how_to_apply`。一条 Markdown
 文件代表一条原子事实，权威副本只存在 OpenViking。
-
-与仓库原有 6 kind / pending-active 模型的差异 **不做静默映射**：`LEGACY_KIND_RULES`
-把每个旧 kind 显式映射到一个 type 和一个迁移结论（是否必须人工复核），批次 C 的迁移
-只按这张表执行，无法证明的记录留 `needs_review`。
 """
 
 from __future__ import annotations
@@ -15,9 +11,8 @@ import base64
 import hashlib
 import json
 import re
-from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -46,134 +41,8 @@ MEMORY_ROOT = "viking://~/memories/aca"
 _WHY_PREFIX = "Why: "
 _APPLY_PREFIX = "How to apply: "
 
-_LEGACY_KIND_ALIASES = {
-    "preference": "preference",
-    "project_config": "project_config",
-    "decision": "decision",
-    "fact": "fact",
-    "lesson": "lesson",
-    "failure": "failure",
-}
-
-
 class FactSchemaError(ValueError):
     """事实文件不符合 schema，或与其 URI 不一致。"""
-
-
-# --- 迁移规则 -------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
-class LegacyKindRule:
-    """旧 6 kind 到新 4 type 的显式映射结论。"""
-
-    fact_type: FactType
-    requires_review: bool
-    reason: str
-
-
-LEGACY_KIND_RULES: dict[str, LegacyKindRule] = {
-    "preference": LegacyKindRule(
-        "user",
-        True,
-        "preference 可能是用户信息，也可能是项目规则；只有语义复核后才能定 user 或 feedback",
-    ),
-    "project_config": LegacyKindRule(
-        "project", False, "项目配置属于项目级约束，可直接映射"
-    ),
-    "decision": LegacyKindRule("project", False, "架构决策属于项目级事实，可直接映射"),
-    "fact": LegacyKindRule(
-        "project",
-        True,
-        "fact 可能是项目事实、用户信息或外部引用；无法证明时进入待复核",
-    ),
-    "lesson": LegacyKindRule(
-        "project",
-        True,
-        "lesson 只在具备长期复用价值且有任务证据时保留，否则进入待复核",
-    ),
-    "failure": LegacyKindRule(
-        "project",
-        True,
-        "failure 只在长期可复用且有真实任务证据时保留，否则进入待复核",
-    ),
-}
-
-#: 旧状态到新状态的显式映射；`deleted` 只能变成墓碑，不产出事实文件。
-LEGACY_STATUS_RULES: dict[str, tuple[str, str]] = {
-    "active": ("active", "旧 active 记录保持 active"),
-    "pending": ("needs_review", "未确认候选不能自动变成 active"),
-    "rejected": ("needs_review", "被拒记录不自动激活，保留待复核"),
-    "expired": ("needs_review", "过期记录不自动激活"),
-    "archived": ("needs_review", "归档记录不自动激活"),
-    "superseded": ("superseded", "已被替代的旧值保持 superseded"),
-    "deleted": ("tombstone", "已删除记录只保留墓碑，不重建事实文件"),
-}
-
-
-@dataclass(frozen=True, slots=True)
-class LegacyMigrationPlan:
-    """一条旧记录的迁移结论，供迁移脚本与迁移报告使用。"""
-
-    legacy_kind: str
-    legacy_status: str
-    fact_type: FactType | None
-    fact_status: FactStatus | None
-    requires_review: bool
-    action: Literal["import", "tombstone", "skip"]
-    reason: str
-
-
-def plan_legacy_migration(*, legacy_kind: str, legacy_status: str) -> LegacyMigrationPlan:
-    """把旧 `kind/status` 映射为迁移动作，不做静默字段转换。"""
-    kind_rule = LEGACY_KIND_RULES.get(legacy_kind)
-    if kind_rule is None:
-        return LegacyMigrationPlan(
-            legacy_kind,
-            legacy_status,
-            None,
-            None,
-            True,
-            "skip",
-            f"未知旧 kind {legacy_kind!r}，需要人工确认",
-        )
-    status_rule = LEGACY_STATUS_RULES.get(legacy_status)
-    if status_rule is None:
-        return LegacyMigrationPlan(
-            legacy_kind,
-            legacy_status,
-            kind_rule.fact_type,
-            "needs_review",
-            True,
-            "import",
-            f"未知旧状态 {legacy_status!r}，只能以 needs_review 导入",
-        )
-    mapped_status, status_reason = status_rule
-    if mapped_status == "tombstone":
-        return LegacyMigrationPlan(
-            legacy_kind,
-            legacy_status,
-            kind_rule.fact_type,
-            None,
-            False,
-            "tombstone",
-            status_reason,
-        )
-    requires_review = kind_rule.requires_review or mapped_status != "active"
-    fact_status: FactStatus = "needs_review" if requires_review else "active"
-    reason = f"{kind_rule.reason}；{status_reason}"
-    return LegacyMigrationPlan(
-        legacy_kind,
-        legacy_status,
-        kind_rule.fact_type,
-        fact_status,
-        requires_review,
-        "import",
-        reason,
-    )
-
-
-def legacy_kind_alias(kind: str) -> str:
-    """旧 kind 的规范化别名；未知 kind 保持原样，交给迁移规则判定为 skip。"""
-    return _LEGACY_KIND_ALIASES.get(kind, kind)
 
 
 # --- 作用域与 URI ---------------------------------------------------------
@@ -186,43 +55,31 @@ def scope_key(identity: str) -> str:
     return base64.b32encode(digest).decode("ascii").lower()[:26]
 
 
-def user_root(user_key: str) -> str:
-    _require_scope_key(user_key)
-    return f"{MEMORY_ROOT}/users/{user_key}"
-
-
 def project_root(project_key: str) -> str:
     _require_scope_key(project_key)
     return f"{MEMORY_ROOT}/projects/{project_key}"
 
 
-def scope_root(*, project_key: str | None, user_key: str | None = None) -> str:
-    """项目级优先；没有项目作用域时才落到用户级目录。"""
-    if project_key:
-        return project_root(project_key)
-    if user_key:
-        return user_root(user_key)
-    raise ValueError("memory scope requires a project_key or a user_key")
+def scope_root(*, project_key: str) -> str:
+    """Return the project memory root; user isolation belongs to OpenViking identity."""
+    return project_root(project_key)
 
 
-def scope_id(*, project_key: str | None, user_key: str | None = None) -> str:
-    return f"proj_{project_key}" if project_key else f"user_{user_key}"
+def scope_id(*, project_key: str) -> str:
+    return f"proj_{project_key}"
 
 
 def fact_uri(
     memory_id: str,
     *,
-    project_key: str | None,
-    user_key: str | None = None,
+    project_key: str,
 ) -> str:
     _require_memory_id(memory_id)
-    return f"{scope_root(project_key=project_key, user_key=user_key)}/facts/{memory_id}.md"
+    return f"{scope_root(project_key=project_key)}/facts/{memory_id}.md"
 
 
-def uri_matches_scope(
-    uri: str, *, memory_id: str, project_key: str | None, user_key: str | None = None
-) -> bool:
-    return uri == fact_uri(memory_id, project_key=project_key, user_key=user_key)
+def uri_matches_scope(uri: str, *, memory_id: str, project_key: str) -> bool:
+    return uri == fact_uri(memory_id, project_key=project_key)
 
 
 def _require_scope_key(value: str) -> None:
@@ -253,7 +110,6 @@ class FactMetadata(BaseModel):
     source: FactSource
     created_at: str = Field(min_length=20, max_length=40)
     updated_at: str = Field(min_length=20, max_length=40)
-    last_verified_at: str | None = None
 
 
 class MemoryFact(BaseModel):
@@ -293,7 +149,6 @@ class MemoryFact(BaseModel):
                 },
                 "created_at": self.metadata.created_at,
                 "updated_at": self.metadata.updated_at,
-                "last_verified_at": self.metadata.last_verified_at,
             },
         }
         block = yaml.safe_dump(
@@ -309,25 +164,6 @@ class MemoryFact(BaseModel):
     @property
     def injectable(self) -> bool:
         return self.metadata.status in INJECTABLE_STATUSES
-
-    def as_record_metadata(self) -> dict[str, Any]:
-        """转成后端记录元数据的稳定形状，供治理/召回按其既有键读取。"""
-        return {
-            "fact_type": self.metadata.type,
-            "scope_id": self.metadata.scope_id,
-            "version": self.metadata.version,
-            "status": self.metadata.status,
-            "source_kind": self.metadata.source.kind,
-            "source": self.metadata.source.kind,
-            "source_ref": self.metadata.source.ref,
-            "created_at": self.metadata.created_at,
-            "updated_at": self.metadata.updated_at,
-            "last_verified_at": self.metadata.last_verified_at,
-            "schema_version": self.schema_version,
-            "description": self.description,
-            "why": self.why,
-            "how_to_apply": self.how_to_apply,
-        }
 
 
 def parse_fact(text: str, *, expected_uri: str | None = None) -> MemoryFact:
@@ -474,7 +310,6 @@ def build_fact(
     how_to_apply: str | None = None,
     created_at: str | None = None,
     updated_at: str | None = None,
-    last_verified_at: str | None = None,
 ) -> MemoryFact:
     timestamp = utc_now()
     return MemoryFact.model_validate(
@@ -490,7 +325,6 @@ def build_fact(
                 "source": {"kind": source_kind, "ref": source_ref},
                 "created_at": created_at or timestamp,
                 "updated_at": updated_at or timestamp,
-                "last_verified_at": last_verified_at,
             },
             "content": content.strip(),
             "why": why.strip() if why else None,

@@ -24,7 +24,7 @@ from typing import Any, Literal
 from filelock import FileLock
 
 JobStatus = Literal["pending", "running", "done", "failed", "blocked"]
-CandidateStatus = Literal["inbox", "approved", "rejected", "deferred"]
+CandidateStatus = Literal["inbox", "submitted", "approved", "rejected", "deferred"]
 Decision = Literal["ADD", "UPDATE", "NO_OP", "DEFER"]
 Relation = Literal["DUPLICATE", "SUPERSEDE", "COEXIST", "CONFLICT"]
 
@@ -54,6 +54,7 @@ _SCHEMA = (
         scope_id TEXT NOT NULL,
         scope_identity TEXT NOT NULL,
         fact_type TEXT NOT NULL,
+        source_kind TEXT NOT NULL DEFAULT 'tool_observation',
         description TEXT NOT NULL,
         content TEXT NOT NULL,
         why TEXT,
@@ -106,6 +107,7 @@ class CandidateRecord:
     scope_id: str
     scope_identity: str
     fact_type: str
+    source_kind: str
     description: str
     content: str
     why: str | None
@@ -131,6 +133,15 @@ class MemoryInbox:
         with self._connect() as conn:
             for statement in _SCHEMA:
                 conn.execute(statement)
+            columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(memory_candidates)").fetchall()
+            }
+            if "source_kind" not in columns:
+                conn.execute(
+                    "ALTER TABLE memory_candidates ADD COLUMN source_kind TEXT "
+                    "NOT NULL DEFAULT 'tool_observation'"
+                )
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -350,10 +361,11 @@ class MemoryInbox:
                     """
                     INSERT INTO memory_candidates (
                         candidate_id, job_id, candidate_index, scope_id, scope_identity,
-                        fact_type, description, content, why, how_to_apply, evidence_refs,
+                        fact_type, source_kind, description, content, why, how_to_apply,
+                        evidence_refs,
                         status, relation, decision, reason_code, target_memory_id,
                         memory_id, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT DO NOTHING
                     """,
                     (
@@ -363,6 +375,7 @@ class MemoryInbox:
                         record.scope_id,
                         record.scope_identity,
                         record.fact_type,
+                        record.source_kind,
                         record.description,
                         record.content,
                         record.why,
@@ -498,6 +511,7 @@ def _candidate(row: sqlite3.Row) -> CandidateRecord:
         scope_id=str(row["scope_id"]),
         scope_identity=str(row["scope_identity"]),
         fact_type=str(row["fact_type"]),
+        source_kind=str(row["source_kind"]),
         description=str(row["description"]),
         content=str(row["content"]),
         why=row["why"],

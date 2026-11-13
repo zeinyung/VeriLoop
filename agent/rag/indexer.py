@@ -8,6 +8,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,9 @@ from typing import Any
 from agent.errors import ToolError
 from agent.memory.embeddings import Embedder
 from agent.rag.chunker import chunk_text
+from agent.rag.identity import absolute_source_root, document_key
 from agent.rag.store import ChunkStore, checksum
-from agent.workspace.protected import ProtectedPaths
+from agent.workspace.protected import ProtectedPaths, is_sensitive_path
 
 log = logging.getLogger(__name__)
 
@@ -110,8 +112,11 @@ class Indexer:
         report = IndexReport()
         digest = checksum(text)
         source_digest = source_digest or hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if kind == "file" and not (metadata or {}).get("source_root"):
-            raise ToolError("file sources require an explicit source_root; use index_file")
+        source_root = (metadata or {}).get("source_root")
+        if kind == "file" and not absolute_source_root(source_root):
+            raise ToolError("file sources require an absolute source_root; use index_file")
+        if kind == "file" and (is_sensitive_path(source) or is_sensitive_path(str(source_root))):
+            raise ToolError("sensitive file sources cannot be indexed")
         with self.store.transaction() as writer:
             doc_id, changed = writer.upsert_document(
                 source=source,
@@ -146,7 +151,8 @@ class Indexer:
         report = IndexReport()
         try:
             source = path.relative_to(root).as_posix()
-            if not ProtectedPaths(root).is_protected(source):
+            paths = ProtectedPaths(root)
+            if is_sensitive_path(path) or not paths.is_protected(source):
                 report.skipped += 1
                 return report
             if path.stat().st_size > MAX_FILE_BYTES:
@@ -180,20 +186,31 @@ class Indexer:
         root = Path(directory).expanduser().resolve()
         paths = ProtectedPaths(root)
         report = IndexReport()
+        if is_sensitive_path(root):
+            report.skipped += 1
+            return report
         seen: set[str] = set()
-        for path in sorted(root.rglob("*")):
-            if not path.is_file():
-                continue
-            as_posix = path.as_posix()
-            if any(fnmatch.fnmatch(as_posix, pattern) for pattern in exclude):
-                continue
-            if not any(fnmatch.fnmatch(path.name, pattern) for pattern in include):
-                continue
-            relative = path.relative_to(root).as_posix()
-            if not paths.is_protected(relative):
-                continue
-            seen.add(relative)
-            report.merge(self.index_file(path, root=root))
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            current = Path(directory)
+            dirs[:] = sorted(
+                name
+                for name in dirs
+                if not is_sensitive_path((current / name).relative_to(root))
+                and not (current / name).is_symlink()
+                and paths.is_protected((current / name).relative_to(root))
+            )
+            for name in sorted(files):
+                path = current / name
+                relative = path.relative_to(root).as_posix()
+                if is_sensitive_path(relative) or not paths.is_protected(relative):
+                    continue
+                as_posix = path.as_posix()
+                if any(fnmatch.fnmatch(as_posix, pattern) for pattern in exclude):
+                    continue
+                if not any(fnmatch.fnmatch(name, pattern) for pattern in include):
+                    continue
+                seen.add(relative)
+                report.merge(self.index_file(path, root=root))
         if prune:
             for doc in self.store.documents():
                 if (
@@ -201,7 +218,12 @@ class Indexer:
                     and doc["metadata"].get("source_root") == str(root)
                     and doc["source"] not in seen
                 ):
-                    report.pruned += int(self.store.delete(doc["source"]))
+                    report.pruned += int(
+                        self.store.delete(
+                            doc["source"],
+                            document_key=document_key(doc["source"], doc["kind"], doc["metadata"]),
+                        )
+                    )
         log.info(
             "indexed %d files (%d chunks), skipped %d",
             report.indexed,

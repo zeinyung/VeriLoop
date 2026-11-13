@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
+import hashlib
+import uuid
 from pathlib import Path
 from typing import Any
 
 from agent.config import Settings
 from agent.memory.audit import append_memory_audit
-from agent.memory.backend import VALID_KINDS, VALID_STATUSES, MemoryBackend
 from agent.memory.capture import ApprovalResult, CandidateService
+from agent.memory.commit import MemoryCommitService
 from agent.memory.facts import (
     FACT_STATUSES,
     FACT_TYPES,
+    FactCandidate,
     FactStatus,
     FactType,
     MemoryFact,
+    SourceKind,
+    utc_now,
 )
-from agent.memory.governance import MemoryGovernance, memory_project
 from agent.memory.inbox import CandidateRecord, MemoryInbox
-from agent.memory.models import MemoryCandidate
 from agent.memory.openviking_backend import (
     FactProposal,
     FactScope,
@@ -26,157 +29,24 @@ from agent.memory.openviking_backend import (
     OpenVikingMemoryBackend,
     RecallOutcome,
 )
-from agent.memory.store import source_digest
-from agent.memory.subject import SubjectResolver
+from agent.memory.scope import memory_project
 from agent.memory.trace import MemoryTrace
 from agent.observability.events import EventType
-from agent.types import MemoryRecord
-
-_KEYED_KINDS = frozenset({"preference", "project_config", "decision"})
 
 
-def _scope(settings: Settings, project: str | None) -> dict[str, str]:
+def _scope(settings: Settings, project: str | None) -> FactScope:
     if project is not None and not project.strip():
         raise ValueError("project must not be blank")
-    return {
-        "project": memory_project(
+    return FactScope.project(
+        memory_project(
             settings.workspace_root,
             explicit=project if project is not None else settings.memory_project,
         )
-    }
-
-
-def add_user_memory(
-    backend: MemoryBackend,
-    settings: Settings,
-    text: str,
-    *,
-    kind: str = "fact",
-    project: str | None = None,
-    subject: str | None = None,
-    stability: str | None = None,
-    source_path: str | None = None,
-    audit_dir: str | Path | None = None,
-) -> str:
-    """A manual fact needs an explicit stable claim or a verified source file."""
-    if kind not in VALID_KINDS:
-        raise ValueError(f"kind must be one of {sorted(VALID_KINDS)}")
-    if not text.strip():
-        raise ValueError("memory text must not be blank")
-    scope = _scope(settings, project)
-    if kind in _KEYED_KINDS:
-        if not (subject or "").strip():
-            raise ValueError(f"{kind} memories require subject")
-        candidate = MemoryCandidate.model_validate(
-            {
-                "kind": kind,
-                "statement": text,
-                "evidence_event_ids": ["manual"],
-            }
-        )
-        resolution = SubjectResolver().resolve(
-            candidate,
-            explicit_subject=subject,
-        )
-        if resolution.outcome != "resolved" or resolution.canonical_subject is None:
-            raise ValueError(f"invalid {kind} subject: {resolution.reason}")
-        subject = resolution.canonical_subject
-    elif subject is not None:
-        raise ValueError("subject applies to keyed memory kinds only")
-
-    if kind == "fact":
-        if stability == "stable":
-            if source_path is not None:
-                raise ValueError("stable facts cannot also bind a source file")
-        elif stability in (None, "volatile") and source_path:
-            root = Path(settings.workspace_root).expanduser().resolve()
-            path = (root / source_path).resolve()
-            if not path.is_relative_to(root) or not path.is_file():
-                raise ValueError("source_path must be an existing file inside workspace_root")
-            scope["source_path"] = path.relative_to(root).as_posix()
-            scope["source_digest"] = source_digest(path)
-            stability = "volatile"
-        else:
-            raise ValueError("facts require stability='stable' or an existing source_path")
-    elif stability is not None or source_path is not None:
-        raise ValueError("stability and source_path apply to facts only")
-
-    memory_id = MemoryGovernance(backend).add(
-        text.strip(),
-        kind=kind,
-        scope=scope,
-        source="user",
-        subject=subject.strip() if subject else None,
-        stability=stability,
     )
-    if audit_dir is not None:
-        append_memory_audit(
-            audit_dir,
-            EventType.MEMORY_WRITE,
-            memory_id=memory_id,
-            project=scope["project"],
-            kind=kind,
-            source="user",
-        )
-    return memory_id
-
-
-def forget_user_memory(
-    backend: MemoryBackend,
-    settings: Settings,
-    memory_id: str,
-    *,
-    project: str | None = None,
-    audit_dir: str | Path | None = None,
-) -> bool:
-    """Forget one record only when it belongs to the selected project."""
-    scope = _scope(settings, project)
-    record = next(
-        (
-            item
-            for item in backend.list(scope=scope, limit=1000)
-            if item.id == memory_id
-        ),
-        None,
-    )
-    if record is None or not backend.forget(memory_id):
-        return False
-    if audit_dir is not None:
-        append_memory_audit(
-            audit_dir,
-            EventType.MEMORY_FORGOTTEN,
-            memory_id=memory_id,
-            project=scope["project"],
-            kind=record.kind,
-            source="user",
-        )
-    return True
-
-
-def browse_user_memory(
-    backend: MemoryBackend,
-    settings: Settings,
-    *,
-    project: str | None = None,
-    status: str = "active",
-    query: str | None = None,
-    limit: int = 20,
-) -> list[MemoryRecord]:
-    """Administrative browse, scoped to one project and one status."""
-    if status not in VALID_STATUSES:
-        raise ValueError(f"status must be one of {sorted(VALID_STATUSES)}")
-    if limit < 1 or limit > 100:
-        raise ValueError("limit must be between 1 and 100")
-    scope = _scope(settings, project)
-    if query:
-        return backend.search(
-            query, k=limit, scope=scope, statuses=[status],
-        )
-    return backend.list(scope=scope, statuses=[status], limit=limit)
 
 
 # --- 原生四类事实入口（CLI/API 的显式记住、修改、忘记、召回） -------------
-def _fact_backend(backend: MemoryBackend) -> OpenVikingMemoryBackend:
+def _fact_backend(backend: OpenVikingMemoryBackend) -> OpenVikingMemoryBackend:
     if not isinstance(backend, OpenVikingMemoryBackend):
         raise ValueError(
             "this operation needs the OpenViking backend; "
@@ -187,13 +57,13 @@ def _fact_backend(backend: MemoryBackend) -> OpenVikingMemoryBackend:
 
 def _fact_scope(backend: OpenVikingMemoryBackend, settings: Settings,
                 project: str | None) -> FactScope:
-    scope = backend.scope_for(_scope(settings, project))
+    scope = _scope(settings, project)
     backend.state.remember_scope(scope_id=scope.scope_id, identity=scope.identity)
     return scope
 
 
 def fact_scope_for(
-    backend: MemoryBackend, settings: Settings, project: str | None = None
+    backend: OpenVikingMemoryBackend, settings: Settings, project: str | None = None
 ) -> FactScope:
     """公开的作用域解析入口（CLI/API 共用），不写任何事实。"""
     return _fact_scope(_fact_backend(backend), settings, project)
@@ -212,7 +82,7 @@ def _require_fact_status(status: str) -> FactStatus:
 
 
 def remember_project_fact(
-    backend: MemoryBackend,
+    backend: OpenVikingMemoryBackend,
     settings: Settings,
     *,
     description: str,
@@ -220,7 +90,7 @@ def remember_project_fact(
     fact_type: str = "project",
     why: str | None = None,
     how_to_apply: str | None = None,
-    source_kind: str = "user_message",
+    source_kind: SourceKind = "user_message",
     source_ref: str = "manual",
     project: str | None = None,
     operation_id: str | None = None,
@@ -231,20 +101,59 @@ def remember_project_fact(
         raise ValueError("description and content must not be blank")
     store = _fact_backend(backend)
     scope = _fact_scope(store, settings, project)
-    result = store.remember_fact(
-        FactProposal(
-            description=description.strip(),
-            content=content.strip(),
-            fact_type=_require_fact_type(fact_type),
-            source_kind=source_kind,
-            source_ref=source_ref,
-            why=why,
-            how_to_apply=how_to_apply,
-        ),
-        scope=scope,
-        operation_id=operation_id,
+    fact_type_value = _require_fact_type(fact_type)
+    if settings.memory_native_sessions:
+        from agent.memory.native_session import NativeSessionJobs, SessionMessage
+
+        source_id = operation_id or f"manual:{uuid.uuid4().hex}"
+        message = SessionMessage(
+            "user",
+            f"Please remember this for the current project. {description.strip()}\n"
+            f"{content.strip()}\n"
+            f"Suggested category: {fact_type_value}. OpenViking should classify it "
+            "according to the enabled schemas."
+            + (f"\nReason supplied by user: {why.strip()}" if why else "")
+            + (f"\nApplication supplied by user: {how_to_apply.strip()}" if how_to_apply else ""),
+            source_id,
+        )
+        job = NativeSessionJobs(settings.effective_memory_state_path).enqueue(
+            scope=scope, source_key=source_id, messages=[message]
+        )
+        return MemoryOpResult(
+            status="queued", operation_id=job.job_id, scope_id=scope.scope_id,
+            detail="OpenViking session extraction queued",
+        )
+    proposal = FactProposal(
+        description=description.strip(),
+        content=content.strip(),
+        fact_type=fact_type_value,
+        source_kind=source_kind,
+        source_ref=source_ref,
+        why=why,
+        how_to_apply=how_to_apply,
     )
-    if audit_dir is not None and result.memory_id is not None:
+    op_id = operation_id or f"op_{uuid.uuid4().hex[:16]}"
+    committed = MemoryCommitService(store).commit(
+        FactCandidate(
+            type=fact_type_value,
+            description=proposal.description,
+            content=proposal.content,
+            why=proposal.why,
+            how_to_apply=proposal.how_to_apply,
+            evidence_refs=[source_ref],
+        ),
+        proposal,
+        scope=scope,
+        operation_id=op_id,
+    )
+    result = committed.operation
+    if (
+        audit_dir is not None
+        and committed.reconciliation.writes
+        and result.done
+        and not result.replayed
+        and result.memory_id is not None
+    ):
         append_memory_audit(
             audit_dir,
             EventType.MEMORY_WRITE,
@@ -257,7 +166,7 @@ def remember_project_fact(
 
 
 def revise_project_fact(
-    backend: MemoryBackend,
+    backend: OpenVikingMemoryBackend,
     settings: Settings,
     memory_id: str,
     *,
@@ -284,6 +193,43 @@ def revise_project_fact(
             error_code="not_found",
             detail="当前作用域内找不到该记忆",
         )
+    if settings.memory_native_sessions:
+        if store._find_native_uri(memory_id, scope=scope) is None:
+            return MemoryOpResult(
+                status="rejected", operation_id=operation_id or f"revise:{memory_id}",
+                memory_id=memory_id, scope_id=scope.scope_id,
+                error_code="legacy_memory_requires_migration",
+                detail="旧目录记忆不在 OpenViking 原生提取的更新范围内；请先完成迁移",
+            )
+        if current.metadata.version != expected_version:
+            return MemoryOpResult(
+                status="conflict", operation_id=operation_id or f"revise:{memory_id}",
+                memory_id=memory_id, version=current.metadata.version,
+                scope_id=scope.scope_id, error_code="version_mismatch",
+            )
+        if status is not None:
+            raise ValueError("native session correction cannot directly change memory status")
+        from agent.memory.native_session import NativeSessionJobs, SessionMessage
+
+        source_id = operation_id or f"correction:{uuid.uuid4().hex}"
+        corrected = (content if content is not None else current.content).strip()
+        message = SessionMessage(
+            "user",
+            f"Correction to an existing project memory (id {memory_id}, "
+            f"version {expected_version}): {current.content}\n"
+            f"The corrected information is: {corrected}"
+            + (f"\nDescription: {description.strip()}" if description else "")
+            + (f"\nReason supplied by user: {why.strip()}" if why else "")
+            + (f"\nApplication supplied by user: {how_to_apply.strip()}" if how_to_apply else ""),
+            source_id,
+        )
+        job = NativeSessionJobs(settings.effective_memory_state_path).enqueue(
+            scope=scope, source_key=source_id, messages=[message]
+        )
+        return MemoryOpResult(
+            status="queued", operation_id=job.job_id, scope_id=scope.scope_id,
+            detail="OpenViking session correction queued; target update is model-decided",
+        )
     proposal = FactProposal(
         description=(description or current.description).strip(),
         content=(content or current.content).strip(),
@@ -301,7 +247,7 @@ def revise_project_fact(
         operation_id=operation_id,
         status=_require_fact_status(status) if status is not None else None,
     )
-    if audit_dir is not None and result.done:
+    if audit_dir is not None and result.done and not result.replayed:
         append_memory_audit(
             audit_dir,
             EventType.MEMORY_WRITE,
@@ -314,7 +260,7 @@ def revise_project_fact(
 
 
 def forget_project_fact(
-    backend: MemoryBackend,
+    backend: OpenVikingMemoryBackend,
     settings: Settings,
     memory_id: str,
     *,
@@ -349,7 +295,7 @@ def forget_project_fact(
 
 
 def recall_project_facts(
-    backend: MemoryBackend,
+    backend: OpenVikingMemoryBackend,
     settings: Settings,
     query: str,
     *,
@@ -357,7 +303,7 @@ def recall_project_facts(
     project: str | None = None,
     on_signal: Any = None,
 ) -> RecallOutcome:
-    """按授权 scope 召回；索引未就绪时会说明退化到 ls/read。
+    """按授权 scope 使用 OpenViking 索引召回。
 
     `on_signal` 用于把召回期的 Review 信号交给装配处（写事件/Trace），召回层自己
     不修改任何事实状态。
@@ -377,7 +323,7 @@ def recall_project_facts(
 
 
 def list_project_facts(
-    backend: MemoryBackend,
+    backend: OpenVikingMemoryBackend,
     settings: Settings,
     *,
     project: str | None = None,
@@ -426,7 +372,7 @@ def memory_trace(settings: Settings, *, trace_id: str = "manual") -> MemoryTrace
 
 
 def candidate_service(
-    backend: MemoryBackend, settings: Settings, *, trace_id: str = "manual"
+    backend: OpenVikingMemoryBackend, settings: Settings, *, trace_id: str = "manual"
 ) -> CandidateService:
     return CandidateService(
         _fact_backend(backend),
@@ -435,8 +381,77 @@ def candidate_service(
     )
 
 
+def submit_agent_candidate(
+    backend: OpenVikingMemoryBackend,
+    settings: Settings,
+    *,
+    run_id: str,
+    description: str,
+    content: str,
+    fact_type: str = "project",
+    why: str | None = None,
+    how_to_apply: str | None = None,
+    project: str | None = None,
+) -> CandidateRecord:
+    """Persist an Agent proposal in the inbox without writing an active fact.
+
+    The project derives scope, provenance, IDs, job state, and status. Model supplied text is
+    limited to the four fact content fields and remains unavailable to recall until approval.
+    """
+    if not description.strip() or not content.strip():
+        raise ValueError("description and content must not be blank")
+    fact_type_value = _require_fact_type(fact_type)
+    store = _fact_backend(backend)
+    scope = _fact_scope(store, settings, project)
+    digest = hashlib.sha256(
+        "\0".join((run_id, scope.scope_id, fact_type_value, description, content)).encode()
+    ).hexdigest()
+    job_id = f"job_agent_{digest[:32]}"
+    evidence_ref = f"agent-run:{run_id}"
+    inbox = memory_inbox(settings)
+    with inbox.job_lock(job_id):
+        job = inbox.begin_job(
+            job_id=job_id,
+            run_id=run_id,
+            scope_id=scope.scope_id,
+            scope_identity=scope.identity,
+            first_event_id=evidence_ref,
+            last_event_id=evidence_ref,
+            extractor_schema="agent-remember-v1",
+        )
+        now = utc_now()
+        record = CandidateRecord(
+            candidate_id=f"candidate_{digest[:32]}",
+            job_id=job_id,
+            candidate_index=0,
+            scope_id=scope.scope_id,
+            scope_identity=scope.identity,
+            fact_type=fact_type_value,
+            source_kind="inference",
+            description=description.strip(),
+            content=content.strip(),
+            why=why.strip() if why else None,
+            how_to_apply=how_to_apply.strip() if how_to_apply else None,
+            evidence_refs=[evidence_ref],
+            status="inbox",
+            relation=None,
+            decision=None,
+            reason_code=None,
+            target_memory_id=None,
+            memory_id=None,
+            created_at=now,
+            updated_at=now,
+        )
+        inbox.add_candidates([record])
+        if job.status == "running":
+            inbox.finish_job(
+                job_id, processed_until=evidence_ref, expected_attempt=job.attempt
+            )
+    return inbox.get_candidate(record.candidate_id) or record
+
+
 def list_candidates(
-    backend: MemoryBackend,
+    backend: OpenVikingMemoryBackend,
     settings: Settings,
     *,
     project: str | None = None,
@@ -456,7 +471,7 @@ def list_candidates(
 
 
 def approve_candidate(
-    backend: MemoryBackend,
+    backend: OpenVikingMemoryBackend,
     settings: Settings,
     candidate_id: str,
     *,
@@ -468,7 +483,12 @@ def approve_candidate(
     scope = _fact_scope(store, settings, project)
     service = candidate_service(store, settings, trace_id=trace_id)
     result = service.approve(candidate_id, scope=scope)
-    if result.status == "done" and result.memory_id is not None:
+    if (
+        result.status == "done"
+        and result.decision in {"ADD", "UPDATE"}
+        and not result.replayed
+        and result.memory_id is not None
+    ):
         append_memory_audit(
             settings.trace_dir,
             EventType.MEMORY_WRITE,
@@ -481,7 +501,7 @@ def approve_candidate(
 
 
 def reject_candidate(
-    backend: MemoryBackend,
+    backend: OpenVikingMemoryBackend,
     settings: Settings,
     candidate_id: str,
     *,
@@ -499,6 +519,7 @@ def candidate_view(record: CandidateRecord) -> dict[str, Any]:
         "job_id": record.job_id,
         "scope_id": record.scope_id,
         "type": record.fact_type,
+        "source_kind": record.source_kind,
         "description": record.description,
         "content": record.content,
         "why": record.why,

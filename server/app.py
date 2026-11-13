@@ -32,7 +32,7 @@ from agent.loop import Agent
 from agent.observability.metrics import registry as metrics_registry
 from agent.observability.tracing import read_trace
 from agent.tools import registry as tool_registry
-from agent.tools.sandbox import SENSITIVE_DIRS, SENSITIVE_NAMES, SENSITIVE_SUFFIXES
+from agent.workspace.protected import is_sensitive_path
 from server.runs import RunManager
 
 log = logging.getLogger(__name__)
@@ -48,13 +48,8 @@ class StartRunRequest(BaseModel):
 
 class MemoryRequest(BaseModel):
     text: str = Field(min_length=8, max_length=2000)
-    kind: str = "fact"
     project: str | None = None
-    subject: str | None = None
-    stability: str | None = None
-    source_path: str | None = None
-    # 四类事实入口：给出 type 时走 OpenViking 原生事实契约并返回操作结果码。
-    type: str | None = None
+    type: str = "project"
     description: str | None = None
     why: str | None = None
     how_to_apply: str | None = None
@@ -138,9 +133,7 @@ def _allowed_path(raw: str | Path, settings: Settings, *, index: bool = False) -
             detail={"error": "path outside allowed workspace roots",
                     "allowed_roots": [str(root) for root in roots]},
         )
-    if index and (any(part.lower() in SENSITIVE_DIRS for part in target.parts)
-                  or target.name.lower() in SENSITIVE_NAMES
-                  or target.suffix.lower() in SENSITIVE_SUFFIXES):
+    if index and is_sensitive_path(target):
         raise HTTPException(status_code=400, detail="sensitive path cannot be indexed")
     return target
 
@@ -242,7 +235,21 @@ async def lifespan(app: FastAPI):
     chunk_store = build_chunk_store(settings)
 
     app.state.settings = settings
-    app.state.memory = build_memory_store(settings, embedder)
+    app.state.memory = build_memory_store(settings)
+    native_stop = None
+    native_thread = None
+    if settings.memory_native_sessions:
+        from agent.memory.native_session import NativeSessionJobs, run_native_worker
+
+        native_stop = threading.Event()
+        native_jobs = NativeSessionJobs(settings.effective_memory_state_path)
+        native_thread = threading.Thread(
+            target=run_native_worker,
+            args=(app.state.memory.client, native_jobs, native_stop),
+            name="aca-native-memory-worker",
+            daemon=True,
+        )
+        native_thread.start()
     app.state.retriever = Retriever(
         chunk_store,
         embedder,
@@ -266,6 +273,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if native_stop is not None and native_thread is not None:
+            native_stop.set()
+            native_thread.join(timeout=5.0)
         app.state.runs.shutdown()
 
 
@@ -399,35 +409,54 @@ async def _close_quietly(websocket: WebSocket) -> None:
 # -- 记忆 ------------------------------------------------------------------
 
 @app.get("/api/memory")
-async def list_memory(
+def list_memory(
     limit: int = 25, q: str | None = None,
     project: str | None = None, status: str = "active",
 ) -> dict[str, Any]:
-    from agent.memory.manual import browse_user_memory
+    from agent.memory.manual import fact_view, list_project_facts, recall_project_facts
 
     store = app.state.memory
     try:
-        records = browse_user_memory(
-            store, app.state.settings, project=project,
-            status=status, query=q, limit=limit,
-        )
+        if q:
+            outcome = recall_project_facts(
+                store, app.state.settings, q, project=project, k=limit
+            )
+            if outcome.status == "unavailable":
+                raise HTTPException(status_code=503, detail="memory_unavailable")
+            records = outcome.facts
+        else:
+            records = list_project_facts(
+                store, app.state.settings, project=project, status=status, limit=limit
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
-        "stats": store.stats(),
-        "memories": [r.model_dump(mode="json") for r in records],
+        "stats": {"backend": "openviking", "count": len(records)},
+        "memories": [fact_view(record) for record in records],
     }
 
 
+@app.get("/api/memory/jobs/{job_id}")
+def get_native_memory_job(job_id: str) -> dict[str, Any]:
+    """Report the asynchronous outcome of a native session extraction."""
+    from agent.memory.native_session import NativeSessionJobs
+
+    job = NativeSessionJobs(app.state.settings.effective_memory_state_path).get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="no such memory job")
+    return {"job_id": job.job_id, "status": job.status, "task_id": job.task_id,
+            "error": job.error, "scope_id": job.scope_id}
+
+
 @app.get("/api/memory/audit")
-async def list_memory_audit(
+def list_memory_audit(
     limit: int = 100,
     project: str | None = None,
     run_id: str | None = None,
     review_only: bool = False,
 ) -> dict[str, Any]:
     from agent.memory.audit import read_memory_audit
-    from agent.memory.governance import memory_project
+    from agent.memory.scope import memory_project
 
     settings = app.state.settings
     project_id = memory_project(
@@ -452,55 +481,47 @@ async def list_memory_audit(
 
 
 @app.post("/api/memory", status_code=201)
-async def add_memory(payload: MemoryRequest) -> dict[str, Any]:
-    from agent.memory.manual import add_user_memory, remember_project_fact
+def add_memory(payload: MemoryRequest) -> dict[str, Any]:
+    from agent.memory.manual import remember_project_fact
 
-    if payload.type is not None:
-        try:
-            result = remember_project_fact(
-                app.state.memory,
-                app.state.settings,
-                description=payload.description or payload.text,
-                content=payload.text,
-                fact_type=payload.type,
-                why=payload.why,
-                how_to_apply=payload.how_to_apply,
-                project=payload.project,
-                audit_dir=app.state.settings.trace_dir,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if not result.done:
-            raise HTTPException(
-                status_code=_memory_status_code(result.status),
-                detail={
-                    "status": result.status,
-                    "error_code": result.error_code,
-                    "detail": result.detail,
-                    "memory_id": result.memory_id,
-                },
-            )
-        return {
-            "id": result.memory_id,
-            "status": result.status,
-            "version": result.version,
-            "index_ready": result.index_ready,
-        }
     try:
-        memory_id = add_user_memory(
-            app.state.memory, app.state.settings, payload.text,
-            kind=payload.kind, project=payload.project,
-            subject=payload.subject, stability=payload.stability,
-            source_path=payload.source_path,
+        result = remember_project_fact(
+            app.state.memory,
+            app.state.settings,
+            description=payload.description or payload.text,
+            content=payload.text,
+            fact_type=payload.type,
+            why=payload.why,
+            how_to_apply=payload.how_to_apply,
+            project=payload.project,
             audit_dir=app.state.settings.trace_dir,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"id": memory_id}
+    if result.status == "queued":
+        return JSONResponse(
+            status_code=202, content={"status": "queued", "job_id": result.operation_id}
+        )
+    if not result.done:
+        raise HTTPException(
+            status_code=_memory_status_code(result.status),
+            detail={
+                "status": result.status,
+                "error_code": result.error_code,
+                "detail": result.detail,
+                "memory_id": result.memory_id,
+            },
+        )
+    return {
+        "id": result.memory_id,
+        "status": result.status,
+        "version": result.version,
+        "index_ready": result.index_ready,
+    }
 
 
 @app.patch("/api/memory/{memory_id}")
-async def update_memory(memory_id: str, payload: MemoryUpdateRequest) -> dict[str, Any]:
+def update_memory(memory_id: str, payload: MemoryUpdateRequest) -> dict[str, Any]:
     """显式修改：必须带 expected_version，版本不符返回 409 而不是覆盖。"""
     from agent.memory.manual import revise_project_fact
 
@@ -520,6 +541,10 @@ async def update_memory(memory_id: str, payload: MemoryUpdateRequest) -> dict[st
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if result.status == "queued":
+        return JSONResponse(
+            status_code=202, content={"status": "queued", "job_id": result.operation_id}
+        )
     if not result.done:
         raise HTTPException(
             status_code=_memory_status_code(result.status),
@@ -539,7 +564,7 @@ async def update_memory(memory_id: str, payload: MemoryUpdateRequest) -> dict[st
 
 
 @app.get("/api/memory/recall")
-async def recall_memory(
+def recall_memory(
     q: str, k: int = 4, project: str | None = None
 ) -> dict[str, Any]:
     """按授权 scope 召回；服务不可用返回 503，索引未就绪如实说明。"""
@@ -605,7 +630,7 @@ async def recall_memory(
 
 
 @app.get("/api/memory/candidates")
-async def list_memory_candidates(
+def list_memory_candidates(
     limit: int = 25, project: str | None = None, status: str = "inbox"
 ) -> dict[str, Any]:
     """列出自动提取候选；这些候选在确认前不可召回。"""
@@ -625,7 +650,7 @@ async def list_memory_candidates(
 
 
 @app.post("/api/memory/candidates/{candidate_id}/approve")
-async def approve_memory_candidate(
+def approve_memory_candidate(
     candidate_id: str, project: str | None = None
 ) -> dict[str, Any]:
     """逐条确认：重新核对 scope/job/证据 → 冲突裁决 → 写入 OpenViking。"""
@@ -645,17 +670,20 @@ async def approve_memory_candidate(
         "decision": result.decision,
         "relation": result.relation,
         "memory_id": result.memory_id,
+        "job_id": result.job_id,
         "reason_code": result.reason_code,
     }
     if result.status == "retryable":
         raise HTTPException(status_code=503, detail=body)
     if result.status == "rejected":
         raise HTTPException(status_code=422, detail=body)
+    if result.status == "queued":
+        return JSONResponse(status_code=202, content=body)
     return body
 
 
 @app.post("/api/memory/candidates/{candidate_id}/reject")
-async def reject_memory_candidate(
+def reject_memory_candidate(
     candidate_id: str, reason: str = "rejected_by_user"
 ) -> dict[str, Any]:
     """拒绝候选：不写入 OpenViking。"""
@@ -669,38 +697,27 @@ async def reject_memory_candidate(
 
 
 @app.delete("/api/memory/{memory_id}")
-async def forget_memory(memory_id: str, project: str | None = None) -> dict[str, Any]:
-    from agent.memory.manual import forget_project_fact, forget_user_memory
-    from agent.memory.openviking_backend import OpenVikingMemoryBackend
+def forget_memory(memory_id: str, project: str | None = None) -> dict[str, Any]:
+    from agent.memory.manual import forget_project_fact
 
     store = app.state.memory
-    if isinstance(store, OpenVikingMemoryBackend):
-        result = forget_project_fact(
-            store,
-            app.state.settings,
-            memory_id,
-            project=project,
-            audit_dir=app.state.settings.trace_dir,
-        )
-        if not result.done:
-            raise HTTPException(
-                status_code=_memory_status_code(result.status),
-                detail={
-                    "status": result.status,
-                    "error_code": result.error_code,
-                    "detail": result.detail,
-                },
-            )
-        return {"deleted": memory_id, "status": result.status}
-    if not forget_user_memory(
-        app.state.memory,
+    result = forget_project_fact(
+        store,
         app.state.settings,
         memory_id,
         project=project,
         audit_dir=app.state.settings.trace_dir,
-    ):
-        raise HTTPException(status_code=404, detail="no such memory")
-    return {"deleted": memory_id}
+    )
+    if not result.done:
+        raise HTTPException(
+            status_code=_memory_status_code(result.status),
+            detail={
+                "status": result.status,
+                "error_code": result.error_code,
+                "detail": result.detail,
+            },
+        )
+    return {"deleted": memory_id, "status": result.status}
 
 
 def _memory_status_code(status: str) -> int:
@@ -715,7 +732,7 @@ def _memory_status_code(status: str) -> int:
 # -- 知识库 ----------------------------------------------------------------
 
 @app.get("/api/knowledge")
-async def knowledge(q: str | None = None, k: int = 6) -> dict[str, Any]:
+def knowledge(q: str | None = None, k: int = 6) -> dict[str, Any]:
     retriever = app.state.retriever
     if q:
         try:

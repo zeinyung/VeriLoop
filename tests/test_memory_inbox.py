@@ -17,6 +17,7 @@ def _candidate(index: int = 0, **fields: Any) -> CandidateRecord:
         "scope_id": "proj_" + "a" * 26,
         "scope_identity": "project-a",
         "fact_type": "project",
+        "source_kind": "tool_observation",
         "description": "项目测试约定",
         "content": "本项目统一使用 pytest 运行单元测试。",
         "why": None,

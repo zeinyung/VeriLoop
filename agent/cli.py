@@ -136,7 +136,7 @@ def run(
         if db.is_available(settings.database_url):
             db.validate_dimensions(settings.database_url, embedder.dim)
 
-    memory = None if no_memory else build_memory_store(settings, embedder)
+    memory = None if no_memory else build_memory_store(settings)
     retriever = None if no_retrieval else build_retriever(settings)
 
     bus = EventBus()
@@ -173,14 +173,10 @@ def demo(
     _setup_logging(False)
     from agent.llm.scripted import ScriptedClient
     from agent.loop import Agent
-    from agent.memory.embeddings import HashingEmbedder
-    from agent.memory.store import InMemoryStore
 
     bus = EventBus()
     bus.subscribe(_printer(False))
-    agent = Agent(
-        llm=ScriptedClient.demo(), memory=InMemoryStore(HashingEmbedder(256)), retriever=None
-    )
+    agent = Agent(llm=ScriptedClient.demo(), memory=None, retriever=None)
     result = agent.run(
         "Write a fizzbuzz helper in solution.py and verify it runs", workspace=workspace, bus=bus
     )
@@ -241,80 +237,63 @@ def memory_list(
     status: str = typer.Option("active", "--status", help="Memory lifecycle status"),
 ) -> None:
     """显示当前项目的 active 记忆；其他状态需显式指定。"""
-    from agent.memory.manual import browse_user_memory
+    from agent.memory.manual import list_project_facts
     from agent.memory.store import build_memory_store
 
     settings = get_settings()
     try:
-        records = browse_user_memory(
+        records = list_project_facts(
             build_memory_store(settings), settings,
             project=project, status=status, limit=limit,
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
-    table = Table("kind", "text", "written", box=None)
+    table = Table("id", "type", "version", "description", box=None)
     for record in records:
-        table.add_row(record.kind, record.text[:100], f"{record.created_at:.0f}")
+        table.add_row(
+            record.id,
+            record.metadata.type,
+            str(record.metadata.version),
+            record.description[:100],
+        )
     console.print(table)
 
 
 @memory_app.command("add")
 def memory_add(
     text: str = typer.Argument(...),
-    kind: str = typer.Option("fact", "--kind"),
     project: str = typer.Option(None, "--project", help="Stable memory project ID"),
-    subject: str = typer.Option(
-        None,
-        "--subject",
-        help="Canonical dotted key for preference, project_config, or decision",
-    ),
-    stability: str = typer.Option(None, "--stability", help="'stable' for file-independent facts"),
-    source_path: str = typer.Option(
-        None, "--source-path", help="File inside workspace root for volatile facts",
-    ),
     fact_type: str = typer.Option(
-        None,
+        "project",
         "--type",
-        help="Four-type vocabulary (user|feedback|project|reference); "
-        "uses the OpenViking fact contract and reports done/conflict/retryable/rejected",
+        help="user|feedback|project|reference",
     ),
     description: str = typer.Option(
         None, "--description", help="Standalone description shown by recall"
     ),
 ) -> None:
     """手动添加一条初始记忆。"""
-    from agent.memory.manual import add_user_memory, remember_project_fact
+    from agent.memory.manual import remember_project_fact
     from agent.memory.store import build_memory_store
 
     settings = get_settings()
     store = build_memory_store(settings)
-    if fact_type is not None:
-        try:
-            result = remember_project_fact(
-                store,
-                settings,
-                description=description or text,
-                content=text,
-                fact_type=fact_type,
-                project=project,
-                audit_dir=settings.trace_dir,
-            )
-        except ValueError as exc:
-            raise typer.BadParameter(str(exc)) from exc
-        console.print(f"{result.status} {result.memory_id or '-'}")
-        if not result.done:
-            console.print(f"[red]{result.error_code or ''} {result.detail}[/]")
-            raise typer.Exit(1)
-        return
     try:
-        memory_id = add_user_memory(
-            store, settings, text, kind=kind, project=project,
-            subject=subject, stability=stability, source_path=source_path,
+        result = remember_project_fact(
+            store,
+            settings,
+            description=description or text,
+            content=text,
+            fact_type=fact_type,
+            project=project,
             audit_dir=settings.trace_dir,
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
-    console.print(memory_id)
+    console.print(f"{result.status} {result.memory_id or '-'}")
+    if not result.done:
+        console.print(f"[red]{result.error_code or ''} {result.detail}[/]")
+        raise typer.Exit(1)
 
 
 @memory_app.command("update")
@@ -387,8 +366,6 @@ def memory_recall(
     if outcome.status == "unavailable":
         console.print(f"[red]memory_unavailable[/] {outcome.detail}")
         raise typer.Exit(1)
-    if outcome.status == "index_not_ready":
-        console.print(f"[yellow]index_not_ready[/] {outcome.detail}")
     table = Table("id", "type", "status", "content", box=None)
     for fact in outcome.facts:
         table.add_row(
@@ -475,15 +452,10 @@ def memory_replay_tombstones(
 ) -> None:
     """恢复备份后先重放墓碑：把被"恢复"回来的已删事实重新删掉。"""
     from agent.memory.manual import fact_scope_for
-    from agent.memory.openviking_backend import OpenVikingMemoryBackend
     from agent.memory.store import build_memory_store
 
     settings = get_settings()
     store = build_memory_store(settings)
-    if not isinstance(store, OpenVikingMemoryBackend):
-        raise typer.BadParameter(
-            f"tombstones live in OpenViking only; current backend is {store.backend!r}"
-        )
     scope = None if all_projects else fact_scope_for(store, settings, project)
     report = store.replay_tombstones(scope=scope)
     console.print_json(json.dumps(report))
@@ -510,112 +482,6 @@ def memory_trace_show(
     console.print(table)
 
 
-@memory_app.command("migrate")
-def memory_migrate(
-    source: str = typer.Option(
-        "auto", "--source", help="auto|pg|mem0|dump；旧库只读"
-    ),
-    dump: str = typer.Option(None, "--dump", help="离线快照 JSON（无旧库时演练用）"),
-    out: str = typer.Option(None, "--out", help="把只读导出写成离线快照"),
-    report_path: str = typer.Option(None, "--report", help="迁移报告输出路径"),
-    project_map: list[str] = typer.Option(
-        None, "--project-map", help="OLD=NEW；旧项目标识到新项目的显式映射"
-    ),
-    keep_ambiguous: bool = typer.Option(
-        False, "--keep-ambiguous", help="保留 default/空项目（仍以 needs_review 导入）"
-    ),
-    apply: bool = typer.Option(False, "--apply", help="真正写入 OpenViking（默认 dry-run）"),
-    limit: int = typer.Option(5_000, "--limit"),
-) -> None:
-    """只读导出旧 mem0/PG 并幂等迁移到 OpenViking。"""
-    from agent.memory.migrate import (
-        apply_migration,
-        build_report,
-        dump_records,
-        export_legacy,
-        load_plans_from_dump,
-        plan_migration,
-        reconcile,
-        write_report,
-    )
-    from agent.memory.openviking_backend import OpenVikingMemoryBackend
-    from agent.memory.store import build_memory_store
-
-    settings = get_settings()
-    mapping: dict[str, str] = {}
-    for item in project_map or []:
-        old, _, new = item.partition("=")
-        if not old.strip() or not new.strip():
-            raise typer.BadParameter(f"--project-map expects OLD=NEW, got {item!r}")
-        mapping[old.strip()] = new.strip()
-
-    resolved = source
-    if resolved == "auto":
-        resolved = "dump" if dump else "pg"
-
-    try:
-        if resolved == "dump":
-            if not dump:
-                raise typer.BadParameter("--source dump requires --dump PATH")
-            export = load_plans_from_dump(dump, source="dump")
-        else:
-            legacy = _legacy_backend(settings, resolved)
-            export = export_legacy(legacy, limit=limit)
-            if out:
-                console.print(f"snapshot written to {dump_records(export, out)}")
-    except (ValueError, RuntimeError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-
-    plans = plan_migration(export, project_map=mapping, keep_ambiguous=keep_ambiguous)
-    store = build_memory_store(settings)
-    if not isinstance(store, OpenVikingMemoryBackend):
-        raise typer.BadParameter(
-            f"migration writes OpenViking only; current backend is {store.backend!r}"
-        )
-    try:
-        outcome = apply_migration(store, export, plans, dry_run=not apply)
-        reconciliation = reconcile(store, export, plans) if apply else {}
-    finally:
-        client = getattr(store, "client", None)
-        if client is not None:
-            client.close()
-
-    report = build_report(
-        export=export,
-        plans=plans,
-        outcome=outcome,
-        reconciliation=reconciliation,
-        dry_run=not apply,
-    )
-    console.print_json(json.dumps(report.as_dict(), ensure_ascii=False))
-    if report_path:
-        console.print(f"report written to {write_report(report, report_path)}")
-    if not apply:
-        console.print("[yellow]dry-run[/] 未写入 OpenViking；确认后用 --apply")
-
-
-def _legacy_backend(settings: Any, source: str) -> Any:
-    """构造只读旧后端；不可用就明确失败，不静默跳过迁移。"""
-    from agent.memory.embeddings import build_embedder
-
-    embedder = build_embedder(settings)
-    if source == "pg":
-        from agent.memory.pg_backend import PgMemoryBackend
-
-        return PgMemoryBackend(settings.database_url, embedder)
-    if source == "mem0":
-        from agent.memory.mem0_backend import Mem0Backend
-
-        try:
-            return Mem0Backend(settings, embedder)
-        except Exception as exc:  # noqa: BLE001 - mem0ai 已不是默认依赖
-            raise RuntimeError(
-                "the mem0 backend is legacy and optional; install mem0ai manually "
-                f"to export old mem0 data ({exc})"
-            ) from exc
-    raise ValueError(f"unknown legacy source: {source!r}")
-
-
 @memory_app.command("forget")
 def memory_forget(
     memory_id: str = typer.Argument(...),
@@ -623,39 +489,26 @@ def memory_forget(
     expected_version: int = typer.Option(None, "--expected-version"),
 ) -> None:
     """Forget one memory from the selected project and append an audit event."""
-    from agent.memory.manual import forget_project_fact, forget_user_memory
-    from agent.memory.openviking_backend import OpenVikingMemoryBackend
+    from agent.memory.manual import forget_project_fact
     from agent.memory.store import build_memory_store
 
     settings = get_settings()
     store = build_memory_store(settings)
-    if isinstance(store, OpenVikingMemoryBackend):
-        try:
-            result = forget_project_fact(
-                store,
-                settings,
-                memory_id,
-                expected_version=expected_version,
-                project=project,
-                audit_dir=settings.trace_dir,
-            )
-        except ValueError as exc:
-            raise typer.BadParameter(str(exc)) from exc
-        console.print(f"{result.status} {memory_id}")
-        if not result.done:
-            console.print(f"[red]{result.error_code or ''} {result.detail}[/]")
-            raise typer.Exit(1)
-        return
-    if not forget_user_memory(
-        store,
-        settings,
-        memory_id,
-        project=project,
-        audit_dir=settings.trace_dir,
-    ):
-        console.print(f"[red]no memory {memory_id!r} in the selected project[/]")
+    try:
+        result = forget_project_fact(
+            store,
+            settings,
+            memory_id,
+            expected_version=expected_version,
+            project=project,
+            audit_dir=settings.trace_dir,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    console.print(f"{result.status} {memory_id}")
+    if not result.done:
+        console.print(f"[red]{result.error_code or ''} {result.detail}[/]")
         raise typer.Exit(1)
-    console.print(memory_id)
 
 
 @memory_app.command("audit")
@@ -667,7 +520,7 @@ def memory_audit(
 ) -> None:
     """Inspect redacted Gate and lifecycle events for one project."""
     from agent.memory.audit import read_memory_audit
-    from agent.memory.governance import memory_project
+    from agent.memory.scope import memory_project
 
     settings = get_settings()
     project_id = memory_project(
@@ -693,37 +546,61 @@ def memory_audit(
 
 @memory_app.command("stats")
 def memory_stats() -> None:
-    """显示各类型的数量以及当前实际使用的后端。"""
+    """显示 OpenViking 事实与候选状态计数。"""
+    from collections import Counter
+
+    from agent.memory.manual import list_project_facts, memory_inbox
     from agent.memory.store import build_memory_store
 
-    console.print_json(json.dumps(build_memory_store().stats()))
-
-
-@memory_app.command("reject-pending")
-def memory_reject_pending(
-    run_id: str = typer.Argument(..., help="Abandoned run ID whose candidates to reject"),
-    project: str = typer.Option(None, "--project", help="Memory project ID for that run"),
-) -> None:
-    """Explicitly reject an abandoned run's pending memories in one project."""
-    from agent.memory.governance import MemoryGovernance, memory_project
-    from agent.memory.store import build_memory_store
-
-    if not run_id.strip():
-        raise typer.BadParameter("run_id must not be empty")
     settings = get_settings()
     store = build_memory_store(settings)
-    if store.backend != settings.memory_backend:
-        raise typer.BadParameter("durable memory backend is unavailable; no cleanup attempted")
-    project_id = memory_project(
-        settings.workspace_root,
-        explicit=project if project is not None else settings.memory_project,
-    )
-    rejected = MemoryGovernance(store).reject_pending_for_run(
-        run_id=run_id.strip(), scope={"project": project_id},
-    )
+    facts = []
+    for status in ("active", "needs_review", "superseded"):
+        facts.extend(list_project_facts(store, settings, status=status, limit=200))
     console.print_json(json.dumps({
-        "run_id": run_id.strip(), "project": project_id, "rejected": rejected,
+        "backend": "openviking",
+        "facts": dict(Counter(fact.metadata.status for fact in facts)),
+        "inbox": memory_inbox(settings).stats(),
     }))
+
+
+@memory_app.command("jobs")
+def memory_jobs() -> None:
+    """Show recent native OpenViking extraction jobs and their outcomes."""
+    from agent.memory.native_session import NativeSessionJobs
+
+    settings = get_settings()
+    jobs = NativeSessionJobs(settings.effective_memory_state_path)
+    console.print_json(json.dumps([
+        {"job_id": job.job_id, "status": job.status, "task_id": job.task_id,
+         "error": job.error}
+        for job in jobs.recent(limit=100)
+    ]))
+
+
+@memory_app.command("worker")
+def memory_worker(once: bool = typer.Option(False, "--once")) -> None:
+    """Submit queued sessions and poll their OpenViking extraction tasks."""
+    import threading
+
+    from agent.memory.native_session import NativeSessionCommitter, NativeSessionJobs, run_native_worker
+    from agent.memory.store import build_memory_store
+
+    settings = get_settings()
+    if not settings.memory_native_sessions:
+        raise typer.BadParameter("set ACA_MEMORY_NATIVE_SESSIONS=true first")
+    jobs = NativeSessionJobs(settings.effective_memory_state_path)
+    backend = build_memory_store(settings)
+    if once:
+        committer = NativeSessionCommitter(backend.client, jobs)
+        for job_id in jobs.pending(limit=100):
+            committer.step(job_id)
+        return
+    stop = threading.Event()
+    try:
+        run_native_worker(backend.client, jobs, stop)
+    except KeyboardInterrupt:
+        stop.set()
 
 
 @app.command()
@@ -782,14 +659,12 @@ def approvals_show(approval_id: str) -> None:
 
 
 def _decide_approval(approval_id: str, approved: bool, reason: str) -> None:
-    from agent.memory.embeddings import build_embedder
     from agent.memory.store import build_memory_store
     from agent.rag.retriever import build_retriever
     from server.app import ApprovalDecision, resolve_approval
 
     settings = get_settings()
-    embedder = build_embedder(settings)
-    memory = build_memory_store(settings, embedder)
+    memory = build_memory_store(settings)
     retriever = build_retriever(settings)
     try:
         outcome = resolve_approval(

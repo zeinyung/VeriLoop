@@ -10,14 +10,17 @@
 from __future__ import annotations
 
 import os
-from urllib.parse import urlsplit
+import uuid
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import pytest
 
+from agent.errors import StoreError
 from agent.memory import db
 from agent.memory.embeddings import HashingEmbedder
-from agent.memory.store import PgVectorStore
 from agent.rag.chunker import chunk_text
+from agent.rag.identity import document_key
 from agent.rag.indexer import Indexer
 from agent.rag.retriever import Retriever
 from agent.rag.store import PgChunkStore, checksum
@@ -48,7 +51,7 @@ def migrated() -> str:
 @pytest.fixture
 def clean(migrated: str) -> str:
     with db.connect(migrated) as conn:
-        conn.execute("TRUNCATE memories, chunks, documents CASCADE")
+        conn.execute("TRUNCATE chunks, documents CASCADE")
     return migrated
 
 
@@ -56,25 +59,6 @@ def test_migration_is_idempotent(migrated: str):
     first = db.migrate(migrated, DIM)
     second = db.migrate(migrated, DIM)
     assert first and len(first) == len(second)
-
-
-def test_memories_round_trip_through_pgvector(clean: str):
-    store = PgVectorStore(clean, HashingEmbedder(DIM))
-    store.write("the deploy job needs AWS_PROFILE set to staging", kind="lesson")
-    store.write("frontend tests live under web/tests", kind="fact")
-
-    hits = store.search("which profile does the deploy need", k=2)
-    assert hits
-    assert "AWS_PROFILE" in hits[0].text
-    assert store.stats()["backend"] == "pgvector"
-
-
-def test_forgetting_a_memory_deletes_the_row(clean: str):
-    store = PgVectorStore(clean, HashingEmbedder(DIM))
-    memory_id = store.write("something that turned out to be wrong", kind="failure")
-
-    assert store.forget(memory_id) is True
-    assert store.forget(memory_id) is False
 
 
 def test_hybrid_retrieval_finds_an_exact_identifier(clean: str):
@@ -111,3 +95,105 @@ def test_reindexing_replaces_chunks_rather_than_duplicating(clean: str):
 def test_checksums_are_stable():
     assert checksum("abc") == checksum("abc")
     assert checksum("abc") != checksum("abd")
+
+
+def test_same_named_workspace_files_have_distinct_pg_identities(clean: str, tmp_path: Path):
+    store = PgChunkStore(clean)
+    embedder = HashingEmbedder(DIM)
+    indexer = Indexer(store, embedder)
+    roots = [tmp_path / "first", tmp_path / "second"]
+    for root, symbol in zip(roots, ("alpha_unique", "beta_unique"), strict=True):
+        root.mkdir()
+        (root / "app.py").write_text(f"def {symbol}(): pass\n", encoding="utf-8")
+        assert indexer.index_file(root / "app.py", root=root).indexed == 1
+    docs = store.documents()
+    assert len(docs) == 2
+    assert len({document_key(doc["source"], doc["kind"], doc["metadata"]) for doc in docs}) == 2
+    with pytest.raises(ValueError, match="ambiguous"):
+        store.delete("app.py")
+    with pytest.raises(ValueError, match="ambiguous"):
+        store.mark_stale("app.py")
+    for root, symbol in zip(roots, ("alpha_unique", "beta_unique"), strict=True):
+        hits = Retriever(store, embedder, min_score=0, workspace=root).search(symbol)
+        assert hits and all(symbol in hit.text for hit in hits)
+    (roots[0] / "app.py").write_text("def alpha_revised(): pass\n", encoding="utf-8")
+    assert indexer.index_file(roots[0] / "app.py", root=roots[0]).indexed == 1
+    assert len(store.documents()) == 2
+    assert Retriever(store, embedder, min_score=0, workspace=roots[1]).search("beta_unique")
+    first = next(doc for doc in docs if doc["metadata"]["source_root"] == str(roots[0]))
+    first_key = document_key(first["source"], first["kind"], first["metadata"])
+    assert store.mark_stale("app.py", document_key=first_key)
+    marked = next(doc for doc in store.documents() if doc["metadata"] == first["metadata"])
+    assert marked["stale_at"]
+    assert store.delete("app.py", document_key=first_key)
+    assert [doc["metadata"]["source_root"] for doc in store.documents()] == [str(roots[1])]
+
+
+def test_legacy_schema_migration_preserves_rows_and_is_repeatable(migrated: str):
+    from psycopg import sql
+
+    schema = f"c3_{uuid.uuid4().hex[:12]}"
+    with db.connect(migrated) as conn:
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+    parts = urlsplit(migrated)
+    options = urlencode({"options": f"-csearch_path={schema},public"})
+    scoped = urlunsplit(parts._replace(query=options))
+    try:
+        with db.connect(scoped) as conn:
+            conn.execute(
+                "CREATE TABLE documents (id text PRIMARY KEY, source text NOT NULL UNIQUE, "
+                "title text NOT NULL DEFAULT '', kind text NOT NULL DEFAULT 'file', "
+                "checksum text NOT NULL, metadata jsonb NOT NULL DEFAULT '{}'::jsonb, "
+                "indexed_at timestamptz NOT NULL DEFAULT now())"
+            )
+            conn.execute(
+                "CREATE TABLE chunks (id text PRIMARY KEY, document_id text NOT NULL "
+                "REFERENCES documents(id) ON DELETE CASCADE, ordinal integer NOT NULL, "
+                "text text NOT NULL, embedding vector(256) NOT NULL, "
+                "metadata jsonb NOT NULL DEFAULT '{}'::jsonb, "
+                "tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', text)) STORED)"
+            )
+            conn.execute(
+                "INSERT INTO documents (id,source,title,checksum,metadata) VALUES "
+                "('old-file','app.py','app','digest',%s::jsonb), "
+                "('unknown-root','legacy.py','legacy','digest','{}'::jsonb), "
+                "('conflict','APP.py','app','digest',%s::jsonb)",
+                ('{"source_root":"C:\\\\Projects\\\\One"}', '{"source_root":"c:/projects/one"}'),
+            )
+            conn.execute(
+                "INSERT INTO chunks (id,document_id,ordinal,text,embedding) "
+                "VALUES ('old-chunk','old-file',0,'legacy content',%s::vector)",
+                (db.vector_literal([0.0] * DIM),),
+            )
+        with pytest.raises(StoreError, match="conflicting document identities"):
+            db.migrate(scoped, DIM)
+        with db.connect(scoped) as conn:
+            assert conn.execute("SELECT count(*) FROM documents").fetchone()[0] == 3
+            assert conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == 1
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM information_schema.columns WHERE table_schema=%s "
+                    "AND table_name='documents' AND column_name='document_key'",
+                    (schema,),
+                ).fetchone()
+                is None
+            )
+            conn.execute("DELETE FROM documents WHERE id='conflict'")
+        assert db.migrate(scoped, DIM)
+        assert db.migrate(scoped, DIM)
+        with db.connect(scoped) as conn:
+            rows = conn.execute(
+                "SELECT id, source, document_key, stale_at FROM documents ORDER BY id"
+            ).fetchall()
+            chunk = conn.execute("SELECT id,document_id,text FROM chunks").fetchone()
+            source_unique = conn.execute(
+                "SELECT 1 FROM pg_constraint WHERE conrelid='documents'::regclass "
+                "AND conname='documents_source_key'"
+            ).fetchone()
+        assert len(rows) == 2 and all(row[2] for row in rows)
+        assert next(row for row in rows if row[0] == "unknown-root")[3] is not None
+        assert chunk == ("old-chunk", "old-file", "legacy content")
+        assert source_unique is None
+    finally:
+        with db.connect(migrated) as conn:
+            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))

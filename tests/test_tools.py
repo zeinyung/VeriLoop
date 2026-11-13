@@ -181,23 +181,6 @@ def test_remember_rejects_thin_memories(ctx):
     assert result.ok is False
 
 
-def test_recall_waits_for_memory_activation(ctx):
-    from agent.memory.governance import run_governance, run_scope
-
-    written = registry.invoke(
-        call("remember", text="the integration suite needs POSTGRES_URL set"), ctx
-    )
-    assert written.ok
-    result = registry.invoke(call("recall", query="postgres url integration"), ctx)
-    assert "POSTGRES_URL" not in result.content
-    governed = run_governance(ctx)
-    pending = governed.pending_for_run(run_id=ctx.run_id, scope=run_scope(ctx))
-    assert len(pending) == 1
-    assert governed.activate(pending[0].id, evidence_ids=["trusted_check"])
-    result = registry.invoke(call("recall", query="postgres url integration"), ctx)
-    assert "POSTGRES_URL" in result.content
-
-
 def test_knowledge_tools_fail_loudly_without_a_backend(ctx):
     ctx.memory = None
     result = registry.invoke(call("recall", query="anything"), ctx)

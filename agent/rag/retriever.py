@@ -19,9 +19,10 @@ from typing import Any
 
 from agent.errors import StaleIndexError, ToolError
 from agent.memory.embeddings import Embedder
+from agent.rag.identity import document_key
 from agent.rag.store import ChunkStore
 from agent.types import RetrievedChunk
-from agent.workspace.protected import ProtectedPaths
+from agent.workspace.protected import ProtectedPaths, is_sensitive_path
 from agent.workspace.watcher import WorkspaceChange, WorkspaceWatcher
 
 log = logging.getLogger(__name__)
@@ -93,9 +94,15 @@ class Retriever:
                 continue
             if doc["source"] in change.snapshot.digests:
                 if doc["source_digest"] != change.snapshot.digests[doc["source"]]:
-                    self.store.mark_stale(doc["source"])
+                    self.store.mark_stale(
+                        doc["source"],
+                        document_key=document_key(doc["source"], doc["kind"], doc["metadata"]),
+                    )
             else:
-                self.store.delete(doc["source"])
+                self.store.delete(
+                    doc["source"],
+                    document_key=document_key(doc["source"], doc["kind"], doc["metadata"]),
+                )
 
     def search(self, query: str, k: int | None = None) -> list[RetrievedChunk]:
         if self.watcher is not None:
@@ -146,7 +153,10 @@ class Retriever:
         stale: set[str] = set()
         verified: dict[tuple[str, str | None], bool] = {}
         for chunk in blended.values():
-            key = (chunk.source, chunk.metadata.get("source_digest"))
+            key = (
+                self._document_key(chunk),
+                chunk.metadata.get("source_digest"),
+            )
             if key not in verified:
                 verified[key] = self._source_is_fresh(chunk)
             if verified[key]:
@@ -177,6 +187,8 @@ class Retriever:
             return False
         if self.workspace is not None and origin != str(self.workspace):
             return False  # 当前任务不读取其它工作区的同名来源。
+        if is_sensitive_path(chunk.source) or is_sensitive_path(origin):
+            return False  # 拒绝返回修复前已建立的敏感索引，也不再读取原始文件。
         try:
             path = ProtectedPaths(origin).require_protected(chunk.source)
             content = path.read_bytes()
@@ -184,11 +196,11 @@ class Retriever:
             log.warning(
                 "cannot verify indexed source %s: %s; reindex or read_file", chunk.source, exc
             )
-            self.store.mark_stale(chunk.source)
+            self.store.mark_stale(chunk.source, document_key=self._document_key(chunk))
             return False
         current = hashlib.sha256(content).hexdigest()
         if current != metadata["source_digest"]:
-            self.store.mark_stale(chunk.source)
+            self.store.mark_stale(chunk.source, document_key=self._document_key(chunk))
             return False
         return True
 
@@ -197,14 +209,26 @@ class Retriever:
         per_source: dict[str, int] = {}
         out: list[RetrievedChunk] = []
         for chunk in chunks:
-            count = per_source.get(chunk.source, 0)
+            source_key = self._document_key(chunk)
+            count = per_source.get(source_key, 0)
             if count >= MAX_PER_SOURCE:
                 continue
-            per_source[chunk.source] = count + 1
+            per_source[source_key] = count + 1
             out.append(chunk)
             if len(out) >= k:
                 break
         return out
+
+    @staticmethod
+    def _document_key(chunk: RetrievedChunk) -> str:
+        metadata = chunk.metadata
+        if metadata.get("source_kind") == "file" and not metadata.get("source_root"):
+            return chunk.source  # 无法归属的旧文件在新鲜度检查中会被拒绝。
+        return document_key(
+            chunk.source,
+            metadata.get("source_kind", "doc"),
+            {"source_root": metadata.get("source_root")},
+        )
 
     def as_context_block(self, chunks: list[RetrievedChunk]) -> str:
         if not chunks:

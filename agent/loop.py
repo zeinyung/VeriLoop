@@ -25,8 +25,8 @@ from agent.graph.nodes import Deps
 from agent.graph.state import AgentState, initial_state
 from agent.graph.verification import CheckSpec, build_required_checks
 from agent.llm.base import LLMClient, build_client
-from agent.memory.backend import MemoryBackend
-from agent.memory.governance import MemoryGovernance, memory_project
+from agent.memory.openviking_backend import OpenVikingMemoryBackend
+from agent.memory.scope import memory_project
 from agent.observability.events import EventBus, EventType
 from agent.observability.metrics import RunMetrics
 from agent.observability.metrics import registry as metrics_registry
@@ -48,7 +48,7 @@ class Agent:
         *,
         settings: Settings | None = None,
         llm: LLMClient | None = None,
-        memory: MemoryBackend | None = None,
+        memory: OpenVikingMemoryBackend | None = None,
         retriever: Retriever | None = None,
         registry: ToolRegistry | None = None,
         tools: list[str] | None = None,
@@ -102,15 +102,7 @@ class Agent:
         if writer:
             writer.attach(bus)
 
-        memory_governance = (
-            MemoryGovernance(self.memory) if isinstance(self.memory, MemoryBackend) else None
-        )
-
         def on_files_changed(change: WorkspaceChange) -> None:
-            if change.changed_paths and memory_governance is not None:
-                memory_governance.invalidate_sources(
-                    scope={"project": project_id}, changed_paths=change.changed_paths,
-                )
             if retriever is not None:
                 retriever.on_files_changed(change)
 
@@ -125,7 +117,7 @@ class Agent:
             memory_project=project_id,
             retriever=retriever,
             events=bus,
-            scratch={"workspace_watcher": watcher},
+            scratch={"workspace_watcher": watcher, "memory_source_task": task},
             on_files_changed=on_files_changed,
         )
         deps = Deps(
@@ -212,22 +204,6 @@ class Agent:
             )
             bus.emit(EventType.RUN_FINISHED, status=result.status.value, summary=result.summary)
         finally:
-            if (result is not None and result.status in {RunStatus.FAILED, RunStatus.ABORTED}
-                    and memory_governance is not None):
-                try:
-                    rejected = memory_governance.reject_pending_for_run(
-                        run_id=run_id, scope={"project": project_id},
-                    )
-                    for memory_id in rejected:
-                        bus.emit(
-                            EventType.MEMORY_REJECTED, memory_id=memory_id,
-                            project=project_id, reasons=["run ended without acceptance"],
-                        )
-                except Exception as cleanup_exc:  # noqa: BLE001 - preserve the run result
-                    log.exception("run %s could not settle pending memories", run_id)
-                    detail = f"memory cleanup failed: {type(cleanup_exc).__name__}: {cleanup_exc}"
-                    result.error = f"{result.error}; {detail}" if result.error else detail
-                    bus.emit(EventType.WARNING, message=detail)
             if backend is not None:
                 backend.stop()
             if checkpoint_conn is not None:

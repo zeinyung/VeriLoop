@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -19,6 +20,7 @@ from typing import Any, Protocol, runtime_checkable
 from agent.memory import db
 from agent.memory.embeddings import cosine
 from agent.rag.chunker import Chunk
+from agent.rag.identity import document_key as make_document_key
 from agent.types import RetrievedChunk
 
 log = logging.getLogger(__name__)
@@ -60,9 +62,9 @@ class ChunkStore(Protocol):
 
     def stats(self) -> dict[str, Any]: ...
 
-    def delete(self, source: str) -> bool: ...
+    def delete(self, source: str, *, document_key: str | None = None) -> bool: ...
 
-    def mark_stale(self, source: str) -> bool: ...
+    def mark_stale(self, source: str, *, document_key: str | None = None) -> bool: ...
 
 
 class InMemoryChunkStore:
@@ -71,68 +73,101 @@ class InMemoryChunkStore:
     def __init__(self) -> None:
         self._docs: dict[str, dict[str, Any]] = {}
         self._chunks: dict[str, dict[str, Any]] = {}
+        self._lock = threading.RLock()
 
     @contextmanager
     def transaction(self) -> Iterator[ChunkWriter]:
         """先写副本，成功退出后才发布，避免失败写入污染原索引。"""
-        docs = {doc_id: doc.copy() for doc_id, doc in self._docs.items()}
-        chunks = self._chunks.copy()
-        yield _InMemoryChunkWriter(docs, chunks)
-        self._docs, self._chunks = docs, chunks
+        with self._lock:
+            docs = {doc_id: doc.copy() for doc_id, doc in self._docs.items()}
+            chunks = self._chunks.copy()
+            yield _InMemoryChunkWriter(docs, chunks)
+            self._docs, self._chunks = docs, chunks
 
     def vector_search(self, vector: list[float], k: int) -> list[RetrievedChunk]:
-        scored = [(cosine(vector, row["embedding"]), row) for row in self._chunks.values()]
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [_to_chunk(row, score, self._docs[row["document_id"]]) for score, row in scored[:k]]
+        with self._lock:
+            scored = [(cosine(vector, row["embedding"]), row) for row in self._chunks.values()]
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            return [
+                _to_chunk(row, score, self._docs[row["document_id"]])
+                for score, row in scored[:k]
+            ]
 
     def text_search(self, query: str, k: int) -> list[RetrievedChunk]:
-        terms = {t for t in query.lower().split() if len(t) > 2}
-        if not terms:
-            return []
-        scored = []
-        for row in self._chunks.values():
-            body = row["text"].lower()
-            hits = sum(1 for t in terms if t in body)
-            if hits:
-                scored.append((hits / len(terms), row))
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [_to_chunk(row, score, self._docs[row["document_id"]]) for score, row in scored[:k]]
+        with self._lock:
+            terms = {t for t in query.lower().split() if len(t) > 2}
+            if not terms:
+                return []
+            scored = []
+            for row in self._chunks.values():
+                body = row["text"].lower()
+                hits = sum(1 for t in terms if t in body)
+                if hits:
+                    scored.append((hits / len(terms), row))
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            return [
+                _to_chunk(row, score, self._docs[row["document_id"]])
+                for score, row in scored[:k]
+            ]
 
     def documents(self) -> list[dict[str, Any]]:
-        counts: dict[str, int] = {}
-        for row in self._chunks.values():
-            counts[row["document_id"]] = counts.get(row["document_id"], 0) + 1
-        return [
-            {
-                "source": d["source"],
-                "title": d["title"],
-                "kind": d["kind"],
-                "chunks": counts.get(d["id"], 0),
-                "metadata": d["metadata"].copy(),
-                "source_digest": d.get("source_digest"),
-                "stale_at": d.get("stale_at"),
-            }
-            for d in self._docs.values()
-        ]
+        with self._lock:
+            counts: dict[str, int] = {}
+            for row in self._chunks.values():
+                counts[row["document_id"]] = counts.get(row["document_id"], 0) + 1
+            return [
+                {
+                    "source": d["source"],
+                    "title": d["title"],
+                    "kind": d["kind"],
+                    "chunks": counts.get(d["id"], 0),
+                    "metadata": d["metadata"].copy(),
+                    "source_digest": d.get("source_digest"),
+                    "stale_at": d.get("stale_at"),
+                }
+                for d in self._docs.values()
+            ]
 
     def stats(self) -> dict[str, Any]:
-        return {"backend": self.backend, "documents": len(self._docs), "chunks": len(self._chunks)}
+        with self._lock:
+            return {
+                "backend": self.backend,
+                "documents": len(self._docs),
+                "chunks": len(self._chunks),
+            }
 
-    def delete(self, source: str) -> bool:
-        doc_id = next((i for i, d in self._docs.items() if d["source"] == source), None)
-        if doc_id is None:
-            return False
-        self._docs.pop(doc_id)
-        for cid in [c for c, v in self._chunks.items() if v["document_id"] == doc_id]:
-            self._chunks.pop(cid)
-        return True
+    def delete(self, source: str, *, document_key: str | None = None) -> bool:
+        with self._lock:
+            matches = [
+                i
+                for i, d in self._docs.items()
+                if d["source"] == source
+                and (document_key is None or d["document_key"] == document_key)
+            ]
+            if not matches:
+                return False
+            if len(matches) > 1:
+                raise ValueError(f"ambiguous document source: {source}")
+            doc_id = matches[0]
+            self._docs.pop(doc_id)
+            for cid in [c for c, v in self._chunks.items() if v["document_id"] == doc_id]:
+                self._chunks.pop(cid)
+            return True
 
-    def mark_stale(self, source: str) -> bool:
-        for doc in self._docs.values():
-            if doc["source"] == source:
-                doc["stale_at"] = doc.get("stale_at") or datetime.now(UTC)
-                return True
-        return False
+    def mark_stale(self, source: str, *, document_key: str | None = None) -> bool:
+        with self._lock:
+            matches = [
+                d
+                for d in self._docs.values()
+                if d["source"] == source
+                and (document_key is None or d["document_key"] == document_key)
+            ]
+            if len(matches) > 1:
+                raise ValueError(f"ambiguous document source: {source}")
+            if not matches:
+                return False
+            matches[0]["stale_at"] = matches[0].get("stale_at") or datetime.now(UTC)
+            return True
 
 
 class _InMemoryChunkWriter:
@@ -150,16 +185,19 @@ class _InMemoryChunkWriter:
         *,
         source_digest: str | None = None,
     ) -> tuple[str, bool]:
+        key = make_document_key(source, kind, metadata)
         for doc_id, doc in self._docs.items():
-            if doc["source"] == source:
+            if doc["document_key"] == key:
                 if (
-                    doc["checksum"] == digest
+                    doc["source"] == source
+                    and doc["checksum"] == digest
                     and doc.get("source_digest") == source_digest
                     and doc.get("stale_at") is None
                     and doc["metadata"] == (metadata or {})
                 ):
                     return doc_id, False
                 doc.update(
+                    source=source,
                     title=title,
                     kind=kind,
                     checksum=digest,
@@ -172,6 +210,7 @@ class _InMemoryChunkWriter:
         self._docs[doc_id] = {
             "id": doc_id,
             "source": source,
+            "document_key": key,
             "title": title,
             "kind": kind,
             "checksum": digest,
@@ -271,16 +310,41 @@ class PgChunkStore:
             chunks = conn.execute("SELECT count(*) FROM chunks").fetchone()[0]
         return {"backend": self.backend, "documents": int(docs), "chunks": int(chunks)}
 
-    def delete(self, source: str) -> bool:
+    def delete(self, source: str, *, document_key: str | None = None) -> bool:
         with db.connect(self.url) as conn:
-            result = conn.execute("DELETE FROM documents WHERE source = %s", (source,))
+            if document_key is None:
+                ids = conn.execute(
+                    "SELECT id FROM documents WHERE source=%s LIMIT 2", (source,)
+                ).fetchall()
+                if len(ids) > 1:
+                    raise ValueError(f"ambiguous document source: {source}")
+                if not ids:
+                    return False
+                result = conn.execute("DELETE FROM documents WHERE id=%s", (ids[0][0],))
+            else:
+                result = conn.execute(
+                    "DELETE FROM documents WHERE source=%s AND document_key=%s",
+                    (source, document_key),
+                )
         return bool(getattr(result, "rowcount", 0))
 
-    def mark_stale(self, source: str) -> bool:
+    def mark_stale(self, source: str, *, document_key: str | None = None) -> bool:
         with db.connect(self.url) as conn:
+            params: tuple[Any, ...]
+            if document_key is None:
+                ids = conn.execute(
+                    "SELECT id FROM documents WHERE source=%s LIMIT 2", (source,)
+                ).fetchall()
+                if len(ids) > 1:
+                    raise ValueError(f"ambiguous document source: {source}")
+                if not ids:
+                    return False
+                where, params = "id=%s", (ids[0][0],)
+            else:
+                where, params = "source=%s AND document_key=%s", (source, document_key)
             result = conn.execute(
-                "UPDATE documents SET stale_at=COALESCE(stale_at, now()) WHERE source=%s",
-                (source,),
+                f"UPDATE documents SET stale_at=COALESCE(stale_at, now()) WHERE {where}",
+                params,
             )
         return bool(result.rowcount)
 
@@ -299,10 +363,11 @@ class _PgChunkWriter:
         *,
         source_digest: str | None = None,
     ) -> tuple[str, bool]:
+        key = make_document_key(source, kind, metadata)
         row = self._conn.execute(
-            "SELECT id, checksum, source_digest, stale_at, metadata FROM documents "
-            "WHERE source = %s FOR UPDATE",
-            (source,),
+            "SELECT id, checksum, source_digest, stale_at, metadata, source FROM documents "
+            "WHERE document_key = %s FOR UPDATE",
+            (key,),
         ).fetchone()
         if (
             row
@@ -310,20 +375,23 @@ class _PgChunkWriter:
             and row[2] == source_digest
             and row[3] is None
             and (row[4] or {}) == (metadata or {})
+            and row[5] == source
         ):
             return row[0], False
         if row:
             self._conn.execute(
-                "UPDATE documents SET title=%s, kind=%s, checksum=%s, metadata=%s::jsonb, "
+                "UPDATE documents SET source=%s, title=%s, kind=%s, checksum=%s, "
+                "metadata=%s::jsonb, "
                 "source_digest=%s, stale_at=NULL, indexed_at=now() WHERE id=%s",
-                (title, kind, digest, json.dumps(metadata or {}), source_digest, row[0]),
+                (source, title, kind, digest, json.dumps(metadata or {}), source_digest, row[0]),
             )
             return row[0], True
         doc_id = f"doc_{uuid.uuid4().hex[:12]}"
         self._conn.execute(
-            "INSERT INTO documents (id, source, title, kind, checksum, metadata, source_digest) "
-            "VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)",
-            (doc_id, source, title, kind, digest, json.dumps(metadata or {}), source_digest),
+            "INSERT INTO documents (id, source, document_key, title, kind, "
+            "checksum, metadata, source_digest) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)",
+            (doc_id, source, key, title, kind, digest, json.dumps(metadata or {}), source_digest),
         )
         return doc_id, True
 
@@ -367,7 +435,12 @@ def _pg_chunk(row: Any) -> RetrievedChunk:
     return _to_chunk(
         {"id": row[0], "source": row[1], "text": row[2], "metadata": row[3] or {}},
         row[4],
-        {"kind": row[5], "source_digest": row[6], "stale_at": row[7], "metadata": row[8] or {}},
+        {
+            "kind": row[5],
+            "source_digest": row[6],
+            "stale_at": row[7],
+            "metadata": row[8] or {},
+        },
     )
 
 

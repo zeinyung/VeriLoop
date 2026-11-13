@@ -3,7 +3,6 @@ from __future__ import annotations
 import math
 
 from agent.memory.embeddings import cosine
-from agent.memory.store import InMemoryStore
 from agent.rag.chunker import chunk_text
 from agent.rag.indexer import Indexer
 from agent.rag.retriever import Retriever
@@ -26,39 +25,6 @@ def test_similar_text_scores_above_unrelated_text(embedder):
 
 def test_empty_text_does_not_blow_up(embedder):
     assert embedder.embed([""])[0] == [0.0] * embedder.dim
-
-
-# -- 记忆 ------------------------------------------------------------------
-
-
-def test_memory_search_ranks_the_relevant_record_first(memory: InMemoryStore):
-    memory.write("the build entrypoint is scripts/build.sh", kind="fact")
-    memory.write("pytest needs -p no:randomly in this repo", kind="lesson")
-
-    top = memory.search("how do I run pytest here")[0]
-    assert "pytest" in top.text
-
-
-def test_memory_filters_by_kind(memory: InMemoryStore):
-    memory.write("prefers tabs over spaces in this repo", kind="preference")
-    memory.write("the deploy script is flaky on fridays", kind="failure")
-
-    results = memory.search("repo", kinds=["preference"])
-    assert all(r.kind == "preference" for r in results)
-
-
-def test_forgetting_removes_the_record(memory: InMemoryStore):
-    memory_id = memory.write("something worth forgetting later")
-    assert memory.forget(memory_id) is True
-    assert memory.forget(memory_id) is False
-    assert memory.stats()["count"] == 0
-
-
-def test_use_count_is_incremented_on_recall(memory: InMemoryStore):
-    memory.write("the migration command is make migrate")
-    memory.search("migration command")
-    memory.search("migration command")
-    assert memory.stats()["count"] == 1
 
 
 # -- 分块 ------------------------------------------------------------------

@@ -1,0 +1,42 @@
+memory_type: reference
+stage: user
+enabled: true
+operation_mode: upsert
+peer_enabled: true
+description: |
+  Durable conclusions from a named document, source, or tool result that the
+  user may need again. Do not treat an unverified model inference as a source.
+  One conclusion per file. Preserve the source and its version or date when
+  given; conclusions from different source versions may coexist.
+directory: "viking://user/{{ user_space }}/memories/reference"
+filename_template: "{{ fact_key }}.md"
+content_template: |-
+  {{ subject }} — {{ attribute }}: {{ value }}{% if conditions %} ({{ conditions }}){% endif %}
+embedding_template: |-
+  {{ subject }} {{ attribute }} {{ value }} {{ conditions }}
+fields:
+  - name: fact_key
+    type: string
+    merge_op: immutable
+    description: Stable short snake_case key for one source, conclusion, and source version.
+  - name: subject
+    type: string
+    merge_op: immutable
+    description: Named document, source, or referenced topic.
+  - name: attribute
+    type: string
+    merge_op: immutable
+    description: Exactly one question or conclusion dimension.
+  - name: value
+    type: string
+    merge_op: patch
+    description: One concise sourced conclusion; no unrelated bullet list.
+  - name: conditions
+    type: string
+    required: false
+    merge_op: patch
+    description: Source version, date, or applicability condition.
+  - name: source_ref
+    type: string
+    merge_op: immutable
+    description: Exact document URI, task, or tool evidence reference; do not invent one.

@@ -29,6 +29,7 @@ class FakeOpenViking:
     def __init__(self) -> None:
         self.files: dict[str, str] = {}
         self.write_calls: list[dict[str, Any]] = []
+        self.retrieval_calls: list[dict[str, Any]] = []
         self.commit_then_timeout = False
         #: 接下来 N 次写入直接返回 503 且**不落盘**，用于制造可恢复的 retryable。
         self.fail_writes = 0
@@ -45,6 +46,7 @@ class FakeOpenViking:
         self.fail_read_uris: set[str] = set()
         #: 非 None 时 commit 会"像原生提取一样"写入该 URI（用于探针的负向用例）。
         self.native_extraction_writes: tuple[str, str] | None = None
+        self.native_extraction_tokens = 0
         self.sessions: dict[str, int] = {}
         self.tasks: dict[str, dict[str, Any]] = {}
         #: 为 True 时删除 session 返回 503（模拟清理失败）。
@@ -52,6 +54,9 @@ class FakeOpenViking:
         #: 为 False 时 commit 不返回 task_id（模拟无法跟踪后台任务）。
         self.commit_returns_task_id = True
         self.reindex_calls: list[str] = []
+        self.reindex_status = 200
+        self.reindex_result_status = "completed"
+        self.write_vector_status: str | None = "complete"
         self.task_seq = 0
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -71,8 +76,14 @@ class FakeOpenViking:
         if path == "/api/v1/content/reindex":
             body = json.loads(request.content or b"{}")
             self.reindex_calls.append(str(body.get("uri")))
-            return _ok({"uri": body.get("uri"), "status": "completed"})
+            if self.reindex_status != 200:
+                return httpx.Response(
+                    self.reindex_status, json=_error("UNAVAILABLE", "reindex down")
+                )
+            return _ok({"uri": body.get("uri"), "status": self.reindex_result_status})
         if path == "/api/v1/search/find":
+            return self._find(request)
+        if path == "/api/v1/search/search":
             return self._find(request)
         if path == "/api/v1/sessions" and request.method == "POST":
             return self._create_session(request)
@@ -104,7 +115,7 @@ class FakeOpenViking:
                 "memories_extracted": {},
                 "session_skills_extracted": 0,
                 "memory_extraction": {"skipped": 0, "skipped_operations": []},
-                "token_usage": {"llm": {"total_tokens": 0}},
+                "token_usage": {"llm": {"total_tokens": self.native_extraction_tokens}},
             }
             if self.native_extraction_writes is not None:
                 uri, text = self.native_extraction_writes
@@ -153,7 +164,15 @@ class FakeOpenViking:
                 404, json=_error("NOT_FOUND", f"directory not found: {uri}")
             )
         limit = int(query.get("node_limit", "256"))
-        return _ok(entries[:limit])
+        offset = int(query.get("offset", "0"))
+        return httpx.Response(
+            200,
+            json={
+                "status": "ok",
+                "result": entries[offset : offset + limit],
+                "has_more": offset + limit < len(entries),
+            },
+        )
 
     def _rm(self, request: httpx.Request) -> httpx.Response:
         uri = _query(request)["uri"]
@@ -199,14 +218,14 @@ class FakeOpenViking:
             return httpx.Response(
                 504, json=_error("DEADLINE_EXCEEDED", "queue processing timed out")
             )
-        return _ok(
-            {
-                "uri": uri,
-                "task_id": f"task-{self.task_seq}",
-                "semantic_status": "skipped",
-                "vector_status": "complete",
-            }
-        )
+        result: dict[str, Any] = {
+            "uri": uri,
+            "task_id": f"task-{self.task_seq}",
+            "semantic_status": "skipped",
+        }
+        if self.write_vector_status is not None:
+            result["vector_status"] = self.write_vector_status
+        return _ok(result)
 
     def _find(self, request: httpx.Request) -> httpx.Response:
         if self.find_status != 200:
@@ -214,6 +233,7 @@ class FakeOpenViking:
                 self.find_status, json=_error("UNAVAILABLE", "find down")
             )
         body = json.loads(request.content or b"{}")
+        self.retrieval_calls.append(body)
         targets = body.get("target_uri") or []
         if isinstance(targets, str):
             targets = [targets]
@@ -262,7 +282,6 @@ def make_settings(tmp_path: Path, *, project: str = "aca-test-project") -> Setti
         trace_dir=tmp_path / "traces",
         embedding_provider="hashing",
         embedding_dim=256,
-        memory_backend="openviking",
         memory_project=project,
         openviking_url="http://ov.test",
         openviking_api_key="test-key",

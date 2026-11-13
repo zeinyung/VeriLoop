@@ -15,8 +15,15 @@
     },
     "text_source": "content_only"
   },
+  "vlm": {
+    "provider": "openai",
+    "api_base": "REPLACE_WITH_OPENAI_COMPATIBLE_BASE_URL",
+    "model": "REPLACE_WITH_EXTRACTION_MODEL",
+    "api_key": "REPLACE_WITH_EXTRACTION_API_KEY"
+  },
   "memory": {
-    "extraction_enabled": false
+    "extraction_enabled": true,
+    "custom_templates_dir": "/app/aca-memory-templates"
   },
   "log": {
     "level": "INFO"

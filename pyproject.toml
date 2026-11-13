@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aca"
 version = "0.4.0"
-description = "An autonomous coding agent with a plan-act-observe loop, pgvector-backed memory, and an eval harness"
+description = "An autonomous coding agent with a plan-act-observe loop, OpenViking memory, and an eval harness"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -30,8 +30,6 @@ dependencies = [
 
 [project.optional-dependencies]
 voyage = ["voyageai>=0.3"]
-# 旧 mem0 后端只保留为"只读导出旧数据"的回滚路径，默认不安装。
-legacy-mem0 = ["mem0ai>=2.2,<3"]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",

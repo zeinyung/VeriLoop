@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
@@ -159,48 +158,6 @@ def test_index_failure_is_repaired_without_rewriting_body(store, fake) -> None:
     assert result.status == "done"
     assert len(fake.write_calls) == 1  # 回读判定已提交，不重写
     assert fake.reindex_calls  # 针对 URI 触发索引修复
-
-
-def test_partial_migration_state_can_be_resumed(store, fake) -> None:
-    """中途失败后重跑：已完成的不重写，未完成的补齐。"""
-    from agent.memory.migrate import (
-        apply_migration,
-        export_legacy,
-        plan_migration,
-    )
-    from agent.types import MemoryRecord
-
-    records = [
-        MemoryRecord(
-            id=f"legacy-{index}",
-            kind="project_config",
-            text=f"旧事实 {index}：本项目使用 pytest。",
-            metadata={"status": "active", "scope": {"project": PROJECT}, "source": "user"},
-        )
-        for index in range(3)
-    ]
-
-    class Legacy:
-        backend = "pg"
-
-        def list(self, **_kwargs: Any) -> list[MemoryRecord]:
-            return records
-
-    report = export_legacy(Legacy())
-    plans = plan_migration(report)
-    first = apply_migration(store, report, plans)
-    assert first.imported == 3
-
-    # 模拟部分损坏：删掉其中一条正文（不写墓碑，等于"未完成的迁移"）。
-    scope = _scope()
-    dropped = plans[1].memory_id
-    fake.files.pop(scope.fact_uri(dropped), None)
-
-    second = apply_migration(store, report, plans)
-
-    assert second.replayed == 2
-    assert second.imported == 1
-    assert scope.fact_uri(dropped) in fake.files
 
 
 def test_tombstone_store_keeps_no_body(tmp_path: Path) -> None:

@@ -12,7 +12,8 @@
 | 读正文 | `GET /api/v1/content/read` | `openviking/server/routers/content.py` |
 | 写正文 | `POST /api/v1/content/write` | 同上 |
 | 重建索引 | `POST /api/v1/content/reindex` | 同上 |
-| 检索 | `POST /api/v1/search/find` | `openviking/server/routers/search.py` |
+| 简单检索 | `POST /api/v1/search/find` | `openviking/server/routers/search.py` |
+| 可重排检索 | `POST /api/v1/search/search` (`mode=list`) | 同上 |
 
 `write(mode="create")` 在 0.5.2.1 的服务端会被规范化成 `replace`（`content_write.py`
 中 `response_mode = mode; if mode == "create": mode = "replace"`），因此 **不能用它表达
@@ -109,10 +110,15 @@ class WriteResult:
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
+    def index_ready(self) -> bool:
+        """Only an explicit successful vector state proves recall readiness."""
+        vector_done = {"complete", "completed", "ok"}
+        semantic_done = {None, "complete", "completed", "ok", "skipped", "not_supported"}
+        return self.vector_status in vector_done and self.semantic_status in semantic_done
+
+    @property
     def index_pending(self) -> bool:
-        """正文提交与索引提交是两件事：非 complete 都算索引未就绪。"""
-        done = {None, "complete", "completed", "ok", "skipped", "not_supported"}
-        return self.semantic_status not in done or self.vector_status not in done
+        return not self.index_ready
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +128,12 @@ class ListedEntry:
     is_dir: bool
     size: int | None = None
     raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ListingPage:
+    entries: list[ListedEntry]
+    has_more: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +237,22 @@ class OpenVikingClient:
         node_limit: int = 256,
         show_all_hidden: bool = True,
     ) -> list[ListedEntry]:
+        return self.ls_page(
+            uri,
+            recursive=recursive,
+            node_limit=node_limit,
+            show_all_hidden=show_all_hidden,
+        ).entries
+
+    def ls_page(
+        self,
+        uri: str,
+        *,
+        recursive: bool = False,
+        node_limit: int = 256,
+        offset: int = 0,
+        show_all_hidden: bool = True,
+    ) -> ListingPage:
         body = self._request(
             "GET",
             "/api/v1/fs/ls",
@@ -232,11 +260,18 @@ class OpenVikingClient:
                 "uri": uri,
                 "recursive": str(recursive).lower(),
                 "node_limit": node_limit,
+                "offset": offset,
                 "output": "original",
                 "show_all_hidden": str(show_all_hidden).lower(),
             },
         )
-        return [_entry(item) for item in _as_list(body.get("result"))]
+        has_more = body.get("has_more")
+        if not isinstance(has_more, bool):
+            raise OpenVikingError("OpenViking ls response is missing boolean has_more")
+        return ListingPage(
+            entries=[_entry(item) for item in _as_list(body.get("result"))],
+            has_more=has_more,
+        )
 
     def exists(self, uri: str) -> bool:
         try:
@@ -255,8 +290,11 @@ class OpenVikingClient:
         return body.get("result") or {}
 
     # --- 内容 -------------------------------------------------------------
-    def read(self, uri: str) -> str:
-        body = self._request("GET", "/api/v1/content/read", params={"uri": uri})
+    def read(self, uri: str, *, raw: bool = False) -> str:
+        params: dict[str, Any] = {"uri": uri}
+        if raw:
+            params["raw"] = "true"
+        body = self._request("GET", "/api/v1/content/read", params=params)
         return _text_of(body.get("result"))
 
     def write(
@@ -301,6 +339,7 @@ class OpenVikingClient:
         limit: int = 8,
         context_type: str | None = "memory",
         score_threshold: float | None = None,
+        level: int | list[int] | None = None,
     ) -> list[RetrievedHit]:
         payload: dict[str, Any] = {
             "query": query,
@@ -311,26 +350,73 @@ class OpenVikingClient:
             payload["context_type"] = context_type
         if score_threshold is not None:
             payload["score_threshold"] = score_threshold
+        if level is not None:
+            payload["level"] = level
         body = self._request("POST", "/api/v1/search/find", json_body=payload)
         return _hits(body.get("result"))
 
+    def search_list(
+        self,
+        query: str,
+        *,
+        target_uri: str | Iterable[str],
+        limit: int = 8,
+        context_type: str | None = "memory",
+        score_threshold: float | None = None,
+        level: int | list[int] | None = None,
+    ) -> list[RetrievedHit]:
+        """Ranked-hit search; OpenViking reranks only when its server config can do so."""
+        payload: dict[str, Any] = {
+            "query": query,
+            "search_type": "semantic",
+            "target_uri": list(target_uri) if not isinstance(target_uri, str) else target_uri,
+            "limit": limit,
+            "mode": "list",
+        }
+        if context_type is not None:
+            payload["context_type"] = context_type
+        if score_threshold is not None:
+            payload["score_threshold"] = score_threshold
+        if level is not None:
+            payload["level"] = level
+        body = self._request("POST", "/api/v1/search/search", json_body=payload)
+        return _hits(body.get("result"))
+
     # --- session / task（R2-3 原生提取探针用）-----------------------------
-    def create_session(self, *, session_id: str | None = None) -> dict[str, Any]:
+    def create_session(
+        self,
+        *,
+        session_id: str | None = None,
+        memory_policy: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """`POST /api/v1/sessions`；固定版本的 CreateSessionRequest。"""
         payload: dict[str, Any] = {}
         if session_id is not None:
             payload["session_id"] = session_id
+        if memory_policy is not None:
+            payload["memory_policy"] = memory_policy
         body = self._request("POST", "/api/v1/sessions", json_body=payload)
         return body.get("result") or {}
 
     def add_session_message(
-        self, session_id: str, *, role: str, content: str
+        self,
+        session_id: str,
+        *,
+        role: str,
+        content: str,
+        peer_id: str | None = None,
+        options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """`POST /api/v1/sessions/{id}/messages`；简单模式（role + content）。"""
+        payload: dict[str, Any] = {"role": role, "content": content}
+        if peer_id is not None:
+            payload["peer_id"] = peer_id
+        if options is not None:
+            payload["options"] = options
         body = self._request(
             "POST",
             f"/api/v1/sessions/{session_id}/messages",
-            json_body={"role": role, "content": content},
+            json_body=payload,
         )
         return body.get("result") or {}
 

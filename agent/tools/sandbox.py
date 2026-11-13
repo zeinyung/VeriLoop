@@ -9,15 +9,13 @@ from __future__ import annotations
 
 import os
 import shutil
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from agent.errors import SandboxViolation
-
-# 与 workspace/protected.py 的 assert_no_sensitive_files 保持同一口径；
-# 断言层拒绝创建任务，遮蔽层把仍存在的文件在容器内表现为空文件。
-SENSITIVE_NAMES = {".env", "id_rsa"}
-SENSITIVE_SUFFIXES = (".pem", ".key")
-SENSITIVE_DIRS = {".ssh"}
+from agent.workspace.protected import SENSITIVE_DIRS as SENSITIVE_DIRS
+from agent.workspace.protected import SENSITIVE_NAMES as SENSITIVE_NAMES
+from agent.workspace.protected import SENSITIVE_SUFFIXES as SENSITIVE_SUFFIXES
+from agent.workspace.protected import ProtectedPaths, is_sensitive_path
 
 IGNORED_DIRS = {
     ".git",
@@ -150,17 +148,9 @@ class Workspace:
         与 `ProtectedPaths.assert_no_sensitive_files` 同一口径：断言层负责拒绝创建
         任务，本方法供 DockerBackend 在挂载时用 `/dev/null` 覆盖残余文件。
         """
-        from agent.workspace.protected import ProtectedPaths
-
         found: list[str] = []
         for item in ProtectedPaths(self.root).inventory():
-            parts = PurePosixPath(item.path).parts
-            name = parts[-1].casefold()
-            if (
-                name in SENSITIVE_NAMES
-                or name.endswith(SENSITIVE_SUFFIXES)
-                or SENSITIVE_DIRS & {part.casefold() for part in parts}
-            ):
+            if is_sensitive_path(item.path):
                 found.append(item.path)
         return found
 

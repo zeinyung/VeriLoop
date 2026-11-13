@@ -1,18 +1,7 @@
-"""OpenViking 长期记忆后端。
+"""OpenViking-backed four-type long-term-memory facts.
 
-一条 active 事实的权威正文只存在 OpenViking（`viking://~/memories/aca/...`）。本地 SQLite
-只保留幂等操作结果、墓碑和 scope 映射，不保存第二份正文。
-
-这里把两个契约分开实现，避免把旧模型硬塞进新 schema：
-
-* **原生事实 API**（`remember_fact/revise_fact/forget_fact/get_fact/list_facts/
-  recall_facts`）：四类 type、三态 status、`expected_version`、`operation_id`，
-  结果只有 `done/conflict/retryable/rejected`，`done` 必须通过原 URI 回读核验。
-* **旧 `MemoryBackend` 协议**（`add/list/search/update/activate_pending/forget/stats`）：
-  让现有 CLI/API/Agent/Governance 调用链继续工作。旧 6 kind 按
-  `agent.memory.facts.LEGACY_KIND_RULES` 显式映射到 4 type，并把治理簿记（subject、
-  stability、evidence、run_id、candidate_id 等）放进同 scope 下的
-  `meta/<id>.json` 边车，`legacy_kind` 原样保留，不做静默字段改名。
+An active fact's authoritative body exists only in OpenViking. Local SQLite stores operation
+results, tombstones, and scope mappings; it never stores a second fact body.
 
 并发边界（V1，必须如实声明）：OpenViking 0.5.2.1 的单文件 `write` 没有
 `expected_version` 之类的服务端条件写，`mode=create` 会被服务端规范化成 `replace`。
@@ -23,9 +12,7 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
-import os
 import re
 import threading
 import uuid
@@ -39,15 +26,13 @@ from typing import Any, Literal, TypeAlias
 from filelock import FileLock
 
 from agent.errors import StoreError
-from agent.memory.backend import content_hash
 from agent.memory.facts import (
     FACT_TYPES,
-    LEGACY_KIND_RULES,
     FactSchemaError,
-    FactSource,
     FactStatus,
     FactType,
     MemoryFact,
+    SourceKind,
     build_fact,
     fact_uri,
     new_memory_id,
@@ -68,33 +53,10 @@ from agent.memory.openviking_client import (
     OpenVikingUnavailable,
 )
 from agent.memory.openviking_state import MemoryStateStore, OperationRecord
-from agent.types import MemoryRecord
 
 log = logging.getLogger(__name__)
 
-OpStatus = Literal["done", "conflict", "retryable", "rejected"]
-
-#: 旧 6 kind → 新 4 type 的在线写入映射（迁移另有 LEGACY_KIND_RULES.requires_review）。
-LEGACY_KIND_TO_TYPE: dict[str, FactType] = {
-    kind: rule.fact_type for kind, rule in LEGACY_KIND_RULES.items()
-}
-#: 旧状态 → 新三态；`deleted` 只用于“即将物理删除”，映射成不可注入状态。
-LEGACY_STATUS_TO_FACT: dict[str, FactStatus] = {
-    "active": "active",
-    "pending": "needs_review",
-    "needs_review": "needs_review",
-    "superseded": "superseded",
-    "rejected": "needs_review",
-    "expired": "needs_review",
-    "archived": "needs_review",
-    "deleted": "needs_review",
-}
-FACT_TO_LEGACY_KIND: dict[str, str] = {
-    "user": "preference",
-    "feedback": "preference",
-    "project": "project_config",
-    "reference": "fact",
-}
+OpStatus = Literal["done", "queued", "conflict", "retryable", "rejected"]
 
 _DEFAULT_RECALL_TOKENS = 800
 _APPROX_CHARS_PER_TOKEN = 3
@@ -122,43 +84,12 @@ class FactScope:
             extras=dict(extras or {}),
         )
 
-    @classmethod
-    def user(cls, identity: str) -> FactScope:
-        key = scope_key(f"user|{identity}")
-        return cls(
-            identity=identity,
-            key=key,
-            scope_id=scope_id_of(project_key=None, user_key=key),
-            root_uri=scope_root(project_key=None, user_key=key),
-        )
-
-    @classmethod
-    def from_legacy(cls, scope: dict[str, Any] | None) -> FactScope:
-        """把历史 `{"project": ...}` 作用域转成事实作用域。"""
-        project = str((scope or {}).get("project") or "").strip()
-        if not project:
-            raise ValueError("memory operations require a scope.project")
-        reserved = {"project"}
-        extras = {
-            str(key): str(value)
-            for key, value in (scope or {}).items()
-            if key not in reserved and value is not None
-        }
-        return cls.project(project, extras=extras)
-
     @property
     def facts_root(self) -> str:
         return f"{self.root_uri}/facts"
 
-    @property
-    def meta_root(self) -> str:
-        return f"{self.root_uri}/meta"
-
     def fact_uri(self, memory_id: str) -> str:
         return fact_uri(memory_id, project_key=self.key)
-
-    def meta_uri(self, memory_id: str) -> str:
-        return f"{self.meta_root}/{memory_id}.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +99,7 @@ class FactProposal:
     description: str
     content: str
     fact_type: FactType
-    source_kind: str = "user_message"
+    source_kind: SourceKind = "user_message"
     source_ref: str = "manual"
     why: str | None = None
     how_to_apply: str | None = None
@@ -207,19 +138,16 @@ class RecallOutcome:
     """召回结果与服务的可用性状态；不可用绝不等价于“没有记忆”。"""
 
     facts: FactList = field(default_factory=list)
-    status: Literal["ok", "index_not_ready", "unavailable"] = "ok"
+    status: Literal["ok", "unavailable"] = "ok"
     detail: str = ""
     dropped: int = 0
     review_signals: tuple[RecallSignal, ...] = ()
 
 
-#: 类里实现了 `list` 协议方法，会遮蔽内置 `list`；模块级别名让注解仍指向内置类型。
 FactList: TypeAlias = list[MemoryFact]
-RecordList: TypeAlias = list[MemoryRecord]
-ScopeList: TypeAlias = list[FactScope]
 
 class OpenVikingMemoryBackend:
-    """实现 `MemoryBackend` 协议，并额外提供原生事实 API。"""
+    """Own the fact API; OpenViking owns durable bodies and derived indexes."""
 
     backend = "openviking"
 
@@ -240,6 +168,7 @@ class OpenVikingMemoryBackend:
         )
         self._state = state or MemoryStateStore(Path(settings.memory_state_path))
         self._thread_lock = threading.RLock()
+        self._admission_thread_lock = threading.RLock()
         self._lock_path = Path(settings.memory_state_path).with_suffix(".lock")
         self.trace_writer = None
 
@@ -269,6 +198,19 @@ class OpenVikingMemoryBackend:
         return FileLock(f"{self._lock_path}.op.{digest}")
 
     @contextmanager
+    def admission_scope(self, scope: FactScope) -> Iterator[None]:
+        """Serialize reconciliation and persistence for one project scope.
+
+        This lock is deliberately outside the Store's operation/scope lock. Candidate and
+        explicit-user submissions take it before listing current facts, so two different
+        candidates cannot both observe the same snapshot and independently decide ADD.
+        """
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(f"{self._lock_path}.admission.{scope.key}")
+        with self._admission_thread_lock, lock:
+            yield
+
+    @contextmanager
     def _operation_scope(self, operation_id: str, scope: FactScope) -> Iterator[None]:
         """固定锁顺序：进程内锁 → operation 锁 → scope 锁。
 
@@ -281,9 +223,6 @@ class OpenVikingMemoryBackend:
     def _remember_scope(self, scope: FactScope) -> None:
         self._state.remember_scope(scope_id=scope.scope_id, identity=scope.identity)
 
-    def scope_for(self, scope: dict[str, Any] | None) -> FactScope:
-        return FactScope.from_legacy(scope)
-
     def ping(self) -> dict[str, Any]:
         """启动诊断：能力、版本与就绪状态。"""
         return {
@@ -293,6 +232,16 @@ class OpenVikingMemoryBackend:
             "pinned_image": OPENVIKING_PINNED_IMAGE,
             "ready": self._client.ready(),
         }
+
+    def scope_for(self, scope: dict[str, str]) -> FactScope:
+        """Create a project scope for trusted application and test callers.
+
+        Only the project identity is accepted. Fact APIs still require the resulting typed
+        scope, so arbitrary legacy filter dictionaries cannot reach storage operations.
+        """
+        if set(scope) != {"project"} or not scope["project"].strip():
+            raise ValueError("scope must contain exactly one non-empty project identity")
+        return FactScope.project(scope["project"])
 
     def replay_tombstones(self, *, scope: FactScope | None = None) -> dict[str, Any]:
         """备份恢复演练用：把仍能读到正文的已删 ID 重新删掉。
@@ -315,7 +264,7 @@ class OpenVikingMemoryBackend:
             if scope is not None and tombstone.scope_id != scope.scope_id:
                 continue
             checked += 1
-            uri = self._resolve_tombstone_uri(tombstone.scope_id, tombstone.memory_id)
+            uri = tombstone.uri or self._resolve_tombstone_uri(tombstone.scope_id, tombstone.memory_id)
             if uri is None:
                 unresolved.append(
                     {
@@ -388,9 +337,6 @@ class OpenVikingMemoryBackend:
         identity = self._state.scope_identity(scope_id)
         if identity is not None:
             return FactScope.project(identity).fact_uri(memory_id)
-        for scope in self._known_scopes():
-            if scope.scope_id == scope_id:
-                return scope.fact_uri(memory_id)
         return None
 
     # --- 原生事实 API：ADD --------------------------------------------
@@ -408,6 +354,8 @@ class OpenVikingMemoryBackend:
         `memory_id` 只给迁移脚本用来锁定稳定 ID：已存在同 ID 且正文一致时视为重放，
         直接返回 `done`；正文不一致返回 `conflict`，绝不覆盖。
         """
+        if bool(getattr(self.settings, "memory_native_sessions", False)):
+            raise ValueError("direct fact writes are disabled in native session mode")
         op_id = operation_id or f"op_{uuid.uuid4().hex[:16]}"
         self._remember_scope(scope)
         with self._operation_scope(op_id, scope):
@@ -475,6 +423,22 @@ class OpenVikingMemoryBackend:
             verified = self._verify(uri=uri, expected=fact)
             if isinstance(verified, MemoryOpResult):
                 return self._finish(op_id, action="add", scope=scope, result=verified)
+            if not self._ensure_index_ready(uri, written):
+                return self._finish(
+                    op_id,
+                    action="add",
+                    scope=scope,
+                    result=MemoryOpResult(
+                        status="retryable",
+                        operation_id=op_id,
+                        memory_id=target_id,
+                        version=1,
+                        scope_id=scope.scope_id,
+                        error_code="index_not_ready",
+                        detail="正文已提交，但 OpenViking 未确认向量索引完成",
+                        index_ready=False,
+                    ),
+                )
             return self._finish(
                 op_id,
                 action="add",
@@ -485,8 +449,8 @@ class OpenVikingMemoryBackend:
                     memory_id=target_id,
                     version=1,
                     scope_id=scope.scope_id,
-                    detail="正文已回读核验",
-                    index_ready=not written.index_pending if written else None,
+                    detail="正文与向量索引均已核验",
+                    index_ready=True,
                 ),
             )
 
@@ -527,6 +491,22 @@ class OpenVikingMemoryBackend:
                 ),
             )
         if existing.content.strip() == proposal.content.strip():
+            if not self._ensure_index_ready(uri, None):
+                return self._finish(
+                    op_id,
+                    action="add",
+                    scope=scope,
+                    result=MemoryOpResult(
+                        status="retryable",
+                        operation_id=op_id,
+                        memory_id=memory_id,
+                        version=existing.metadata.version,
+                        scope_id=scope.scope_id,
+                        error_code="index_not_ready",
+                        detail="正文已存在，但 OpenViking 未确认向量索引完成",
+                        index_ready=False,
+                    ),
+                )
             return self._finish(
                 op_id,
                 action="add",
@@ -538,6 +518,7 @@ class OpenVikingMemoryBackend:
                     version=existing.metadata.version,
                     scope_id=scope.scope_id,
                     detail="目标 ID 已存在且正文一致，按重放处理",
+                    index_ready=True,
                     replayed=True,
                 ),
             )
@@ -568,6 +549,8 @@ class OpenVikingMemoryBackend:
         status: FactStatus | None = None,
     ) -> MemoryOpResult:
         """UPDATE：锁内重读 → 版本比对 → version+1 全量重写 → 回读核验。"""
+        if bool(getattr(self.settings, "memory_native_sessions", False)):
+            raise ValueError("direct fact updates are disabled in native session mode")
         op_id = operation_id or f"op_{uuid.uuid4().hex[:16]}"
         uri = scope.fact_uri(memory_id)
         with self._operation_scope(op_id, scope):
@@ -647,14 +630,25 @@ class OpenVikingMemoryBackend:
             verified = self._verify(uri=uri, expected=next_fact)
             if isinstance(verified, MemoryOpResult):
                 return finish(verified)
+            if not self._ensure_index_ready(uri, written):
+                return finish(MemoryOpResult(
+                    status="retryable",
+                    operation_id=op_id,
+                    memory_id=memory_id,
+                    version=next_fact.metadata.version,
+                    scope_id=scope.scope_id,
+                    error_code="index_not_ready",
+                    detail="正文已提交，但 OpenViking 未确认向量索引完成",
+                    index_ready=False,
+                ))
             return finish(MemoryOpResult(
                     status="done",
                     operation_id=op_id,
                     memory_id=memory_id,
                     version=next_fact.metadata.version,
                     scope_id=scope.scope_id,
-                    detail="新版本已回读核验",
-                    index_ready=not written.index_pending if written else None,
+                    detail="新版本正文与向量索引均已核验",
+                    index_ready=True,
                 ),
             )
 
@@ -669,7 +663,10 @@ class OpenVikingMemoryBackend:
     ) -> MemoryOpResult:
         """DELETE：先写最小墓碑 → `rm` → 原 URI 读不到才算 done。"""
         op_id = operation_id or f"op_{uuid.uuid4().hex[:16]}"
-        uri = scope.fact_uri(memory_id)
+        native_uri = self._find_native_uri(memory_id, scope=scope) if bool(
+            getattr(self.settings, "memory_native_sessions", False)
+        ) else None
+        uri = native_uri or scope.fact_uri(memory_id)
         with self._operation_scope(op_id, scope):
             prior = self._state.get_operation(op_id)
             if prior is not None:
@@ -691,7 +688,12 @@ class OpenVikingMemoryBackend:
                     expected_version=expected_version,
                 )
             try:
-                current = parse_fact(self._client.read(uri), expected_uri=uri)
+                if native_uri:
+                    from agent.memory.native_reader import parse_native_fact
+
+                    current = parse_native_fact(self._client.read(uri, raw=True), uri=uri, scope=scope)
+                else:
+                    current = parse_fact(self._client.read(uri), expected_uri=uri)
             except OpenVikingNotFound:
                 if self._state.is_tombstoned_in(
                     memory_id=memory_id, scope_id=scope.scope_id
@@ -746,6 +748,7 @@ class OpenVikingMemoryBackend:
                 scope_id=scope.scope_id,
                 operation_id=op_id,
                 version=current.metadata.version,
+                uri=native_uri,
             )
             try:
                 self._client.rm(uri)
@@ -760,7 +763,6 @@ class OpenVikingMemoryBackend:
                     ),
                 )
             still_there = self._exists(uri)
-            self._drop_sidecar(scope, memory_id)
             if still_there is None:
                 return finish(MemoryOpResult(
                         status="retryable",
@@ -801,6 +803,8 @@ class OpenVikingMemoryBackend:
         try:
             fact = parse_fact(self._client.read(uri), expected_uri=uri)
         except OpenVikingNotFound:
+            if bool(getattr(self.settings, "memory_native_sessions", False)):
+                return self._get_native_fact(memory_id, scope=scope)
             return None
         except (OpenVikingError, FactSchemaError) as exc:
             raise StoreError(f"cannot read memory {memory_id}: {exc}") from exc
@@ -815,7 +819,86 @@ class OpenVikingMemoryBackend:
         statuses: Sequence[str] | None = None,
         limit: int = 50,
     ) -> FactList:
-        return self._list_facts(scope, statuses=statuses, limit=limit)
+        facts = self._list_facts(scope, statuses=statuses)
+        if bool(getattr(self.settings, "memory_native_sessions", False)):
+            facts.extend(self._list_native_facts(scope, statuses=statuses))
+        unique = {fact.id: fact for fact in facts}
+        return sorted(
+            unique.values(), key=self._listing_sort_key, reverse=True
+        )[:limit]
+
+    @staticmethod
+    def _listing_sort_key(fact: MemoryFact) -> tuple[datetime, str]:
+        try:
+            updated_at = datetime.fromisoformat(fact.metadata.updated_at)
+        except ValueError:
+            log.warning("memory %s has invalid updated_at; listing it last", fact.id)
+            updated_at = datetime.min.replace(tzinfo=UTC)
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=UTC)
+        return updated_at.astimezone(UTC), fact.id
+
+    def _list_all_entries(self, uri: str) -> list[Any]:
+        entries: list[Any] = []
+        offset = 0
+        while True:
+            page = self._client.ls_page(uri, node_limit=256, offset=offset)
+            entries.extend(page.entries)
+            if not page.has_more:
+                return entries
+            if not page.entries:
+                raise StoreError(f"OpenViking ls returned an empty non-final page: {uri}")
+            offset += len(page.entries)
+
+    def _native_entries(self, scope: FactScope, *, limit: int | None) -> list[Any]:
+        from agent.memory.native_reader import native_roots
+
+        entries: list[Any] = []
+        for root in native_roots(scope):
+            try:
+                if limit is None:
+                    entries.extend(self._list_all_entries(root))
+                else:
+                    entries.extend(self._client.ls(root, node_limit=limit))
+            except OpenVikingNotFound:
+                continue
+        return entries
+
+    def _list_native_facts(
+        self, scope: FactScope, *, statuses: Sequence[str] | None
+    ) -> FactList:
+        from agent.memory.native_reader import native_id, parse_native_fact
+
+        if statuses is not None and "active" not in statuses:
+            return []
+        tombstones = self._state.tombstoned_ids(scope.scope_id)
+        facts: FactList = []
+        for entry in self._native_entries(scope, limit=None):
+            if entry.is_dir or native_id(entry.uri) in tombstones:
+                continue
+            try:
+                fact = parse_native_fact(self._client.read(entry.uri, raw=True), uri=entry.uri, scope=scope)
+            except (OpenVikingNotFound, OpenVikingError, FactSchemaError) as exc:
+                log.info("skipping unreadable native memory %s: %s", entry.uri, exc)
+                continue
+            facts.append(fact)
+        return facts
+
+    def _get_native_fact(self, memory_id: str, *, scope: FactScope) -> MemoryFact | None:
+        from agent.memory.native_reader import native_id, parse_native_fact
+
+        for entry in self._native_entries(scope, limit=5000):
+            if not entry.is_dir and native_id(entry.uri) == memory_id:
+                return parse_native_fact(self._client.read(entry.uri, raw=True), uri=entry.uri, scope=scope)
+        return None
+
+    def _find_native_uri(self, memory_id: str, *, scope: FactScope) -> str | None:
+        from agent.memory.native_reader import native_id
+
+        for entry in self._native_entries(scope, limit=5000):
+            if not entry.is_dir and native_id(entry.uri) == memory_id:
+                return entry.uri
+        return None
 
     # --- 召回 ---------------------------------------------------------
     def recall_facts(
@@ -825,17 +908,16 @@ class OpenVikingMemoryBackend:
         scope: FactScope,
         k: int = 4,
         token_budget: int = _DEFAULT_RECALL_TOKENS,
-        allow_scan_fallback: bool = True,
         min_score: float | None = None,
         lexical_anchor: bool | None = None,
     ) -> RecallOutcome:
-        """`find(target_uri=...)` 取候选，再逐条按 URI 回读并过滤。
+        """Use configured OpenViking ranked retrieval, then read and filter each URI.
 
         OpenViking 的索引是派生数据：命中不等于事实仍有效，所以每个 hit 都要回读正文，
         再过墓碑、scope、status 与来源有效性。
 
-        `find` 本身**没有相关性阈值**：索引不完整或 embedding 区分度低时，无关查询也会
-        拿到 top-k。因此默认要求命中与查询至少有一个关键词/技术实体交集
+        向量检索在无阈值时可能为无关查询返回 top-k。因此默认要求命中与查询至少有一个
+        关键词/技术实体交集
         （`lexical_anchor`），宁可少注入也不错注入；需要纯语义召回时显式关闭。
         """
         if not query.strip():
@@ -851,19 +933,23 @@ class OpenVikingMemoryBackend:
             else bool(getattr(self.settings, "memory_recall_lexical_anchor", True))
         )
         tombstones = self._state.tombstoned_ids(scope.scope_id)
+        native_enabled = bool(getattr(self.settings, "memory_native_sessions", False))
+        if native_enabled:
+            from agent.memory.native_reader import native_roots
+
         try:
-            hits = self._client.find(
+            retrieval = str(getattr(self.settings, "memory_retrieval_mode", "find"))
+            retrieve = (
+                self._client.search_list if retrieval == "search_list" else self._client.find
+            )
+            hits = retrieve(
                 query,
-                target_uri=[scope.facts_root],
+                target_uri=[scope.facts_root, *native_roots(scope)] if native_enabled else [scope.facts_root],
                 limit=max(k * 3, k),
                 context_type="memory",
+                level=2,
             )
         except OpenVikingUnavailable as exc:
-            if not allow_scan_fallback:
-                return RecallOutcome(status="unavailable", detail=str(exc))
-            outcome = self._scan_recall(query, scope=scope, k=k, token_budget=token_budget)
-            if outcome is not None:
-                return outcome
             return RecallOutcome(status="unavailable", detail=str(exc))
         except OpenVikingError as exc:
             return RecallOutcome(status="unavailable", detail=str(exc))
@@ -872,15 +958,32 @@ class OpenVikingMemoryBackend:
         dropped = 0
         budget = token_budget
         for hit in hits:
+            if hit.level is not None and hit.level != 2:
+                dropped += 1
+                continue
+            legacy_hit = hit.uri.startswith(f"{scope.facts_root}/") and bool(re.search(
+                r"/mem_[0-9a-f]{32}\.md$", hit.uri
+            ))
+            if not legacy_hit and not native_enabled:
+                dropped += 1
+                continue
             if threshold and hit.score < threshold:
                 dropped += 1
                 continue
-            if self._memory_id_of(hit.uri) in tombstones:
+            if legacy_hit and self._memory_id_of(hit.uri) in tombstones:
                 dropped += 1
                 continue
             try:
-                fact = parse_fact(self._client.read(hit.uri), expected_uri=hit.uri)
+                if legacy_hit:
+                    fact = parse_fact(self._client.read(hit.uri), expected_uri=hit.uri)
+                else:
+                    from agent.memory.native_reader import parse_native_fact
+
+                    fact = parse_native_fact(self._client.read(hit.uri, raw=True), uri=hit.uri, scope=scope)
             except (OpenVikingNotFound, OpenVikingError, FactSchemaError):
+                dropped += 1
+                continue
+            if fact.id in tombstones:
                 dropped += 1
                 continue
             if not fact.injectable or fact.metadata.scope_id != scope.scope_id:
@@ -896,363 +999,10 @@ class OpenVikingMemoryBackend:
             facts.append(fact)
             if len(facts) >= k:
                 break
-        if not facts and allow_scan_fallback:
-            scanned = self._scan_recall(query, scope=scope, k=k, token_budget=token_budget)
-            if scanned is not None and scanned.facts:
-                return scanned
         signals = _conflict_signals(facts)
-        if not hits:
-            return RecallOutcome(
-                facts=facts,
-                status="index_not_ready" if not facts else "ok",
-                detail="find 没有返回命中；索引可能尚未覆盖最新写入",
-                dropped=dropped,
-                review_signals=signals,
-            )
         return RecallOutcome(
             facts=facts, status="ok", dropped=dropped, review_signals=signals
         )
-
-    def _scan_recall(
-        self,
-        query: str,
-        *,
-        scope: FactScope,
-        k: int,
-        token_budget: int,
-        max_scan: int | None = None,
-    ) -> RecallOutcome | None:
-        """`ls/read` + 本地关键词匹配的兜底；仍然只注入 active 且授权的事实。
-
-        设计容量边界是单项目 ≤1000 条，所以兜底按**全量**扫描（可配置上限），否则
-        "最新 N 条之外的事实"会永久召回不到。
-        """
-        scan_limit = max_scan or int(
-            getattr(self.settings, "memory_recall_scan_limit", 2_000) or 2_000
-        )
-        try:
-            facts = self._list_facts(
-                scope, statuses=["active"], limit=max(k * 20, scan_limit)
-            )
-        except (OpenVikingError, StoreError):
-            return None
-        terms = _anchor_terms(query)
-        best = terms[0] or terms[1]
-        if not best:
-            return RecallOutcome(
-                facts=[], status="index_not_ready", detail="query 没有可匹配的关键词"
-            )
-        scored: list[tuple[float, MemoryFact]] = []
-        for fact in facts:
-            haystack = f"{fact.description}\n{fact.content}\n{fact.why or ''}".lower()
-            score = _keyword_score(best, haystack)
-            if score > 0:
-                scored.append((score, fact))
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        picked: FactList = []
-        budget = token_budget
-        for _, fact in scored:
-            cost = _approx_tokens(fact.content) + _approx_tokens(fact.description)
-            if cost > budget and picked:
-                break
-            budget = max(0, budget - cost)
-            picked.append(fact)
-            if len(picked) >= k:
-                break
-        return RecallOutcome(
-            facts=picked,
-            status="index_not_ready",
-            detail="语义索引不可用或不完整，本次使用 ls/read + 关键词匹配",
-        )
-
-    # --- 旧 MemoryBackend 协议 -----------------------------------------
-    def add(
-        self,
-        text: str,
-        *,
-        kind: str = "lesson",
-        scope: dict[str, Any] | None = None,
-        source: str = "tool",
-        subject: str | None = None,
-        status: str = "active",
-        metadata: dict[str, Any] | None = None,
-        expires_at: datetime | None = None,
-        supersedes_id: str | None = None,
-    ) -> str:
-        if not text.strip():
-            raise StoreError("memory text must not be blank")
-        fact_scope = self.scope_for(scope)
-        payload = dict(metadata or {})
-        idempotency = str(
-            payload.get("idempotency_key") or payload.get("candidate_id") or ""
-        )
-        if idempotency:
-            existing = self._find_by_idempotency(fact_scope, idempotency)
-            if existing is not None:
-                return existing
-        proposal = FactProposal(
-            description=_describe(text),
-            content=text.strip(),
-            fact_type=LEGACY_KIND_TO_TYPE.get(kind, "project"),
-            source_kind=_source_kind(source),
-            source_ref=str(
-                payload.get("run_id")
-                or payload.get("candidate_id")
-                or payload.get("source_ref")
-                or "manual"
-            ),
-        )
-        result = self.remember_fact(
-            proposal,
-            scope=fact_scope,
-            status=LEGACY_STATUS_TO_FACT.get(status, "needs_review"),
-        )
-        if result.status != "done" or result.memory_id is None:
-            raise StoreError(
-                f"openviking {result.status} while adding memory: "
-                f"{result.error_code or 'unknown'} {result.detail}"
-            )
-        if supersedes_id is not None:
-            self.update(supersedes_id, status="superseded")
-        self._write_sidecar(
-            fact_scope,
-            result.memory_id,
-            {
-                "legacy_kind": kind,
-                "kind": kind,
-                "legacy_status": status,
-                "subject": subject,
-                "canonical_subject": payload.get("canonical_subject") or subject,
-                "identity_mode": payload.get("identity_mode"),
-                "stability": payload.get("stability"),
-                "evidence_event_ids": payload.get("evidence_event_ids")
-                or payload.get("evidence_ids")
-                or [],
-                "run_id": payload.get("run_id"),
-                "candidate_id": payload.get("candidate_id"),
-                "idempotency_key": payload.get("idempotency_key"),
-                "gate_decision": payload.get("gate_decision"),
-                "gate_reasons": payload.get("gate_reasons"),
-                "problem_signature": payload.get("problem_signature"),
-                "action": payload.get("action"),
-                "outcome": payload.get("outcome"),
-                "environment": payload.get("environment"),
-                "content_hash": content_hash(text),
-                "expires_at": payload.get("expires_at")
-                or (expires_at.astimezone(UTC).isoformat(timespec="seconds")
-                    if expires_at is not None else None),
-                "scope_extras": {
-                    key: value
-                    for key, value in (scope or {}).items()
-                    if key != "project" and value is not None
-                },
-            },
-        )
-        return result.memory_id
-
-    def list(
-        self,
-        *,
-        scope: dict[str, Any] | None = None,
-        statuses: Sequence[str] | None = None,
-        limit: int = 20,
-    ) -> RecordList:
-        fact_scope = self.scope_for(scope)
-        wanted = (
-            sorted({LEGACY_STATUS_TO_FACT.get(s, s) for s in statuses})
-            if statuses
-            else None
-        )
-        facts = self._list_facts(fact_scope, statuses=wanted, limit=limit)
-        return [self._record(fact, fact_scope) for fact in facts][:limit]
-
-    def search(
-        self,
-        query: str,
-        *,
-        k: int = 5,
-        kinds: Sequence[str] | None = None,
-        scope: dict[str, Any] | None = None,
-        statuses: Sequence[str] | None = None,
-    ) -> RecordList:
-        fact_scope = self.scope_for(scope)
-        outcome = self.recall_facts(
-            query, scope=fact_scope, k=max(k * 2, k), allow_scan_fallback=True
-        )
-        if outcome.status == "unavailable":
-            raise StoreError(f"openviking memory recall is unavailable: {outcome.detail}")
-        records = [self._record(fact, fact_scope) for fact in outcome.facts]
-        wanted = {str(status) for status in statuses} if statuses else {"active"}
-        records = [
-            record
-            for record in records
-            if str(record.metadata.get("status", "active")) in wanted
-        ]
-        if kinds:
-            records = [record for record in records if record.kind in kinds]
-        return records[:k]
-
-    def update(
-        self,
-        memory_id: str,
-        *,
-        status: str | None = None,
-        metadata: dict[str, Any] | None = None,
-        text: str | None = None,
-    ) -> bool:
-        scope = self._scope_for_memory(memory_id)
-        if scope is None:
-            return False
-        uri = scope.fact_uri(memory_id)
-        try:
-            current = parse_fact(self._client.read(uri), expected_uri=uri)
-        except OpenVikingNotFound:
-            return False
-        except (OpenVikingError, FactSchemaError) as exc:
-            log.warning("openviking update cannot read %s: %s", memory_id, exc)
-            return False
-        new_status: FactStatus = (
-            LEGACY_STATUS_TO_FACT.get(status, "needs_review")
-            if status is not None
-            else current.metadata.status
-        )
-        proposal = FactProposal(
-            description=current.description,
-            content=(text or current.content),
-            fact_type=current.metadata.type,
-            source_kind=current.metadata.source.kind,
-            source_ref=current.metadata.source.ref,
-            why=current.why,
-            how_to_apply=current.how_to_apply,
-        )
-        result = self.revise_fact(
-            memory_id,
-            expected_version=current.metadata.version,
-            proposal=proposal,
-            scope=scope,
-            status=new_status,
-        )
-        if metadata:
-            self._merge_sidecar(scope, memory_id, metadata)
-        if result.status != "done":
-            log.warning(
-                "openviking update %s returned %s (%s)",
-                memory_id,
-                result.status,
-                result.error_code,
-            )
-            return False
-        return True
-
-    def activate_pending(
-        self,
-        memory_id: str,
-        *,
-        supersedes_id: str | None,
-        evidence_ids: Sequence[str],
-    ) -> bool:
-        """把 needs_review 候选提升为 active，并（可选）把旧事实置为 superseded。"""
-        scope = self._scope_for_memory(memory_id)
-        if scope is None:
-            return False
-        candidate = self.get_fact(memory_id, scope=scope)
-        if candidate is None or candidate.metadata.status != "needs_review":
-            return False
-        previous: MemoryFact | None = None
-        if supersedes_id is not None:
-            previous = self.get_fact(supersedes_id, scope=scope)
-            if previous is None or previous.metadata.status != "active":
-                return False
-        proposal = FactProposal(
-            description=candidate.description,
-            content=candidate.content,
-            fact_type=candidate.metadata.type,
-            source_kind=candidate.metadata.source.kind,
-            source_ref=candidate.metadata.source.ref,
-            why=candidate.why,
-            how_to_apply=candidate.how_to_apply,
-        )
-        activated = self.revise_fact(
-            memory_id,
-            expected_version=candidate.metadata.version,
-            proposal=proposal,
-            scope=scope,
-            status="active",
-        )
-        if activated.status != "done":
-            return False
-        self._merge_sidecar(
-            scope, memory_id, {"evidence_event_ids": list(evidence_ids)}
-        )
-        if previous is None or supersedes_id is None:
-            return True
-        superseded = self.revise_fact(
-            supersedes_id,
-            expected_version=previous.metadata.version,
-            proposal=FactProposal(
-                description=previous.description,
-                content=previous.content,
-                fact_type=previous.metadata.type,
-                source_kind=previous.metadata.source.kind,
-                source_ref=previous.metadata.source.ref,
-                why=previous.why,
-                how_to_apply=previous.how_to_apply,
-            ),
-            scope=scope,
-            status="superseded",
-        )
-        if superseded.status == "done":
-            return True
-        # 旧事实没被替代：把候选退回待复核，和 Mem0 后端一样不伪装原子性。
-        self.revise_fact(
-            memory_id,
-            expected_version=activated.version or candidate.metadata.version + 1,
-            proposal=proposal,
-            scope=scope,
-            status="needs_review",
-        )
-        raise StoreError(f"cannot supersede active memory {supersedes_id}")
-
-    def forget(self, memory_id: str) -> bool:
-        scope = self._scope_for_memory(memory_id)
-        if scope is None:
-            return False
-        result = self.forget_fact(memory_id, scope=scope)
-        if result.status != "done":
-            log.warning(
-                "openviking forget %s returned %s (%s)",
-                memory_id,
-                result.status,
-                result.error_code,
-            )
-            return False
-        return True
-
-    def stats(self) -> dict[str, Any]:
-        counts: dict[str, int] = {}
-        by_type: dict[str, int] = {}
-        roots: dict[str, str] = {}
-        for scope in self._known_scopes():
-            try:
-                facts = self._list_facts(scope, statuses=None, limit=1000)
-            except (OpenVikingError, StoreError) as exc:
-                counts["unavailable"] = counts.get("unavailable", 0) + 1
-                roots[scope.scope_id] = f"unavailable: {exc}"
-                continue
-            for fact in facts:
-                counts[fact.metadata.status] = counts.get(fact.metadata.status, 0) + 1
-                label = f"{fact.metadata.type}/{fact.metadata.status}"
-                by_type[label] = by_type.get(label, 0) + 1
-            roots[scope.scope_id] = scope.root_uri
-        return {
-            "backend": self.backend,
-            "count": sum(counts.values()),
-            "by_status": counts,
-            "by_type": by_type,
-            "tombstones": len(self._state.tombstones()),
-            "scopes": roots,
-            "openviking_version": OPENVIKING_PINNED_VERSION,
-        }
 
     # --- 内部：写入与核验 ---------------------------------------------
     def _build(
@@ -1275,7 +1025,7 @@ class OpenVikingMemoryBackend:
             scope_id_value=scope.scope_id,
             version=version,
             status=status,
-            source_kind=proposal.source_kind,  # type: ignore[arg-type]
+            source_kind=proposal.source_kind,
             source_ref=proposal.source_ref,
             why=proposal.why,
             how_to_apply=proposal.how_to_apply,
@@ -1287,7 +1037,7 @@ class OpenVikingMemoryBackend:
     ) -> tuple[Any, Exception | None]:
         """写入失败或超时后先回读：内容一致视为已提交，绝不盲目重试覆盖。"""
         try:
-            return self._client.write(uri, fact.render(), mode="replace", wait=False), None
+            return self._client.write(uri, fact.render(), mode="replace", wait=True), None
         except OpenVikingConflict:
             return None, None
         except OpenVikingError as exc:
@@ -1299,15 +1049,21 @@ class OpenVikingMemoryBackend:
                 existing.metadata.version == fact.metadata.version
                 and existing.content.strip() == fact.content.strip()
             ):
-                self._repair_index_safely(uri)
                 return None, None
             return None, exc
 
-    def _repair_index_safely(self, uri: str) -> None:
+    def _ensure_index_ready(self, uri: str, written: Any | None) -> bool:
+        """Confirm vector readiness; a successful read alone is insufficient."""
+        if written is not None and bool(getattr(written, "index_ready", False)):
+            return True
         try:
-            self._client.reindex(uri)
-        except OpenVikingError as exc:  # 索引修复失败不影响正文判定
+            result = self._client.reindex(uri)
+        except OpenVikingError as exc:
             log.info("openviking reindex of %s failed: %s", uri, exc)
+            return False
+        status = str(result.get("status") or "").lower()
+        failed = int(result.get("failed_records") or 0)
+        return status in {"complete", "completed", "ok"} and failed == 0
 
     def _verify(self, *, uri: str, expected: MemoryFact) -> MemoryOpResult | None:
         """写后不变量：原 URI 回读，ID/版本/正文都要对得上。"""
@@ -1481,11 +1237,10 @@ class OpenVikingMemoryBackend:
         scope: FactScope,
         *,
         statuses: Sequence[str] | None,
-        limit: int,
     ) -> FactList:
         tombstones = self._state.tombstoned_ids(scope.scope_id)
         try:
-            entries = self._client.ls(scope.facts_root, node_limit=max(limit, 1))
+            entries = self._list_all_entries(scope.facts_root)
         except OpenVikingNotFound:
             return []
         facts: FactList = []
@@ -1505,143 +1260,11 @@ class OpenVikingMemoryBackend:
             if statuses is not None and fact.metadata.status not in set(statuses):
                 continue
             facts.append(fact)
-            if len(facts) >= limit:
-                break
-        facts.sort(key=lambda fact: fact.metadata.updated_at, reverse=True)
         return facts
-
-    def _record(self, fact: MemoryFact, scope: FactScope) -> MemoryRecord:
-        sidecar = self._read_sidecar(scope, fact.id)
-        metadata: dict[str, Any] = {
-            **fact.as_record_metadata(),
-            "scope": {"project": scope.identity, **sidecar.get("scope_extras", {})},
-            "content_hash": sidecar.get("content_hash") or content_hash(fact.content),
-            "use_count": int(sidecar.get("use_count", 0)),
-            "last_used_at": sidecar.get("last_used_at"),
-        }
-        for key in (
-            "subject",
-            "canonical_subject",
-            "identity_mode",
-            "stability",
-            "evidence_event_ids",
-            "evidence_ids",
-            "run_id",
-            "candidate_id",
-            "idempotency_key",
-            "gate_decision",
-            "gate_reasons",
-            "problem_signature",
-            "action",
-            "outcome",
-            "environment",
-            "expires_at",
-        ):
-            if sidecar.get(key) is not None:
-                metadata[key] = sidecar[key]
-        kind = str(
-            sidecar.get("legacy_kind")
-            or FACT_TO_LEGACY_KIND.get(fact.metadata.type, "fact")
-        )
-        return MemoryRecord(
-            id=fact.id,
-            kind=kind,
-            text=fact.content,
-            score=0.0,
-            created_at=_epoch(fact.metadata.created_at),
-            metadata=metadata,
-        )
-
-    def _known_scopes(self) -> ScopeList:
-        scopes: ScopeList = []
-        seen: set[str] = set()
-        configured = str(getattr(self.settings, "memory_project", "") or "").strip()
-        identities: list[str] = []
-        if configured:
-            identities.append(configured)
-        workspace_root = getattr(self.settings, "workspace_root", None)
-        if workspace_root:
-            identities.append(os.path.normcase(str(Path(workspace_root).expanduser().resolve())))
-        for identity in identities:
-            scope = FactScope.project(identity)
-            if scope.scope_id not in seen:
-                seen.add(scope.scope_id)
-                scopes.append(scope)
-        return scopes
-
-    def _scope_for_memory(self, memory_id: str) -> FactScope | None:
-        """按 ID 找回作用域：先查本地 scope 映射，再退回当前配置的项目作用域。"""
-        for scope in self._known_scopes():
-            if self._state.is_tombstoned(memory_id):
-                continue
-            uri = scope.fact_uri(memory_id)
-            if self._exists(uri) is True:
-                return scope
-        return None
-
-    def _find_by_idempotency(self, scope: FactScope, key: str) -> str | None:
-        if not key:
-            return None
-        try:
-            entries = self._client.ls(scope.meta_root, node_limit=1000)
-        except OpenVikingNotFound:
-            # 该 scope 还没有任何边车文件：不存在可复用的幂等结果。
-            return None
-        for entry in entries:
-            if entry.is_dir or not entry.uri.endswith(".json"):
-                continue
-            try:
-                sidecar = json.loads(self._client.read(entry.uri))
-            except (OpenVikingError, ValueError):
-                continue
-            if not isinstance(sidecar, dict):
-                continue
-            if sidecar.get("idempotency_key") == key or sidecar.get("candidate_id") == key:
-                memory_id = self._memory_id_of(entry.uri)
-                if not self._state.is_tombstoned(memory_id):
-                    return memory_id
-        return None
-
-    def _read_sidecar(self, scope: FactScope, memory_id: str) -> dict[str, Any]:
-        try:
-            raw = self._client.read(scope.meta_uri(memory_id))
-        except (OpenVikingError, StoreError):
-            return {}
-        try:
-            value = json.loads(raw)
-        except ValueError:
-            return {}
-        return value if isinstance(value, dict) else {}
-
-    def _write_sidecar(
-        self, scope: FactScope, memory_id: str, payload: dict[str, Any]
-    ) -> None:
-        """治理簿记写在同 scope 的 meta/ 目录；失败不回滚正文，只记日志。"""
-        body = json.dumps(
-            {key: value for key, value in payload.items() if value is not None},
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        try:
-            self._client.write(scope.meta_uri(memory_id), body, mode="replace", wait=False)
-        except OpenVikingError as exc:
-            log.warning("cannot persist memory sidecar %s: %s", memory_id, exc)
-
-    def _merge_sidecar(
-        self, scope: FactScope, memory_id: str, patch: dict[str, Any]
-    ) -> None:
-        merged = {**self._read_sidecar(scope, memory_id), **patch}
-        self._write_sidecar(scope, memory_id, merged)
-
-    def _drop_sidecar(self, scope: FactScope, memory_id: str) -> None:
-        try:
-            self._client.rm(scope.meta_uri(memory_id))
-        except OpenVikingError as exc:
-            log.info("cannot drop memory sidecar %s: %s", memory_id, exc)
 
     @staticmethod
     def _memory_id_of(uri: str) -> str:
-        return uri.rstrip("/").rsplit("/", 1)[-1].removesuffix(".md").removesuffix(".json")
+        return uri.rstrip("/").rsplit("/", 1)[-1].removesuffix(".md")
 
     def _trace(self, result: MemoryOpResult, *, action: str) -> None:
         writer = self.trace_writer
@@ -1661,29 +1284,6 @@ class OpenVikingMemoryBackend:
 
 
 # --- 辅助 -----------------------------------------------------------------
-def _describe(text: str) -> str:
-    """旧协议没有 description；用首句生成可独立判断相关性的描述。"""
-    cleaned = " ".join(text.split())
-    for separator in ("。", ". ", "\n"):
-        head, sep, _ = cleaned.partition(separator)
-        if sep and 4 <= len(head) <= 200:
-            return head.strip()
-    return cleaned[:200]
-
-
-def _source_kind(source: str) -> str:
-    return {
-        "user": "user_message",
-        "tool": "tool_observation",
-        "verified-task": "tool_observation",
-    }.get(source, "inference")
-
-
-def _terms(query: str) -> list[str]:
-    raw = [part for part in re.split(r"\s+", query.strip()) if part]
-    return [part.lower() for part in raw if len(part) >= 2][:12]
-
-
 def _anchor_terms(query: str) -> tuple[list[str], list[str]]:
     """把查询拆成"完整标识"与"子词"两组。
 
@@ -1699,12 +1299,6 @@ def _anchor_terms(query: str) -> tuple[list[str], list[str]]:
             if len(piece) >= 3:
                 sub.append(piece.lower())
     return list(dict.fromkeys(full))[:12], list(dict.fromkeys(sub))[:12]
-
-
-def _keyword_score(terms: Sequence[str], haystack: str) -> float:
-    lowered = haystack.lower()
-    hits = sum(1 for term in terms if term in lowered)
-    return hits / max(len(terms), 1)
 
 
 def _approx_tokens(text: str) -> int:
@@ -1747,13 +1341,6 @@ def _conflict_signals(facts: Sequence[MemoryFact]) -> tuple[RecallSignal, ...]:
     )
 
 
-def _epoch(value: str) -> float:
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return 0.0
-
-
 def build_openviking_backend(settings: Any) -> OpenVikingMemoryBackend:
     return OpenVikingMemoryBackend(
         settings,
@@ -1771,14 +1358,8 @@ __all__ = [
     "FACT_TYPES",
     "FactProposal",
     "FactScope",
-    "LEGACY_KIND_TO_TYPE",
-    "LEGACY_STATUS_TO_FACT",
     "MemoryOpResult",
     "OpenVikingMemoryBackend",
     "RecallOutcome",
     "build_openviking_backend",
 ]
-
-
-# `FactSource` 与 `MemoryFact` 在类型注释里用到；显式引用避免 linter 误删导入。
-_ = (FactSource, OpenVikingConflict)

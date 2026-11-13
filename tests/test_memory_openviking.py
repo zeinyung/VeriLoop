@@ -21,12 +21,10 @@ from ov_fakes import (
 
 from agent.errors import StoreError
 from agent.memory.facts import (
-    LEGACY_KIND_RULES,
     FactSchemaError,
     build_fact,
     fact_uri,
     parse_fact,
-    plan_legacy_migration,
     scope_key,
 )
 from agent.memory.openviking_backend import (
@@ -80,6 +78,29 @@ def test_add_never_uses_create_mode_for_exclusivity(store, fake) -> None:
     store.remember_fact(_proposal(), scope=_scope(store), operation_id="op-add-mode")
 
     assert [call["mode"] for call in fake.write_calls] == ["replace"]
+
+
+def test_fact_write_waits_for_vector_index(store, fake) -> None:
+    result = store.remember_fact(_proposal(), scope=_scope(store), operation_id="op-index")
+
+    assert result.status == "done"
+    assert result.index_ready is True
+    assert fake.write_calls[0]["wait"] is True
+
+
+def test_committed_body_is_retryable_when_index_cannot_be_confirmed(store, fake) -> None:
+    fake.write_vector_status = "queued"
+    fake.reindex_status = 503
+
+    result = store.remember_fact(
+        _proposal(), scope=_scope(store), operation_id="op-index-pending"
+    )
+
+    assert result.status == "retryable"
+    assert result.error_code == "index_not_ready"
+    assert result.index_ready is False
+    assert result.memory_id is not None
+    assert _scope(store).fact_uri(result.memory_id) in fake.files
 
 
 def test_repeated_operation_id_is_replayed_without_second_write(store, fake) -> None:
@@ -138,6 +159,63 @@ def test_update_requires_matching_version(store) -> None:
     assert fact is not None
     assert fact.metadata.version == 2
     assert "unittest" in fact.content
+
+
+def test_concurrent_different_operations_cannot_both_update_same_version(store) -> None:
+    scope = _scope(store)
+    created = store.remember_fact(_proposal(), scope=scope, operation_id="op-cas-add")
+    memory_id = created.memory_id or ""
+
+    results = run_concurrently(
+        [
+            lambda: store.revise_fact(
+                memory_id,
+                expected_version=1,
+                proposal=_proposal("并发更新 A"),
+                scope=scope,
+                operation_id="op-cas-a",
+            ),
+            lambda: store.revise_fact(
+                memory_id,
+                expected_version=1,
+                proposal=_proposal("并发更新 B"),
+                scope=scope,
+                operation_id="op-cas-b",
+            ),
+        ]
+    )
+
+    assert sorted(result.status for result in results) == ["conflict", "done"]
+    stored = store.get_fact(memory_id, scope=scope)
+    assert stored is not None
+    assert stored.metadata.version == 2
+
+
+def test_concurrent_update_and_delete_have_one_winner(store) -> None:
+    scope = _scope(store)
+    created = store.remember_fact(_proposal(), scope=scope, operation_id="op-race-add")
+    memory_id = created.memory_id or ""
+
+    results = run_concurrently(
+        [
+            lambda: store.revise_fact(
+                memory_id,
+                expected_version=1,
+                proposal=_proposal("并发更新"),
+                scope=scope,
+                operation_id="op-race-update",
+            ),
+            lambda: store.forget_fact(
+                memory_id,
+                expected_version=1,
+                scope=scope,
+                operation_id="op-race-delete",
+            ),
+        ]
+    )
+
+    assert sum(result.status == "done" for result in results) == 1
+    assert {result.status for result in results} <= {"done", "conflict", "rejected"}
 
 
 # --- 写后超时 -------------------------------------------------------------
@@ -246,16 +324,6 @@ def test_recall_drops_needs_review_and_superseded(store, fake) -> None:
     assert review.memory_id not in ids
 
 
-def test_recall_falls_back_to_ls_when_find_is_down(store, fake) -> None:
-    scope = _scope(store)
-    store.remember_fact(_proposal(), scope=scope, operation_id="op-f1")
-    fake.find_status = 503
-
-    outcome = store.recall_facts("pytest", scope=scope, k=4)
-    assert outcome.status == "index_not_ready"
-    assert outcome.facts and "pytest" in outcome.facts[0].content
-
-
 def test_recall_reports_unavailable_when_service_is_down(store, fake) -> None:
     scope = _scope(store)
     fake.find_status = 503
@@ -266,85 +334,34 @@ def test_recall_reports_unavailable_when_service_is_down(store, fake) -> None:
     assert outcome.facts == []
 
 
-# --- 旧协议适配 ---------------------------------------------------------
-def test_legacy_add_maps_kind_and_keeps_sidecar(store, fake) -> None:
-    memory_id = store.add(
-        "本项目统一使用 pytest 运行单元测试。",
-        kind="lesson",
-        scope={"project": "aca-test-project"},
-        source="tool",
-        metadata={"run_id": "run_7", "candidate_id": "cand_1", "idempotency_key": "cand_1"},
-    )
-
+def test_recall_find_requests_only_l2_facts(store, fake) -> None:
     scope = _scope(store)
-    fact = store.get_fact(memory_id, scope=scope)
-    assert fact is not None
-    assert fact.metadata.type == LEGACY_KIND_RULES["lesson"].fact_type
-    records = store.list(scope={"project": "aca-test-project"}, limit=10)
-    record = next(item for item in records if item.id == memory_id)
-    assert record.kind == "lesson"
-    assert record.metadata["run_id"] == "run_7"
-    assert record.metadata["scope"]["project"] == "aca-test-project"
+    store.remember_fact(_proposal(), scope=scope, operation_id="op-find-l2")
+
+    outcome = store.recall_facts("pytest", scope=scope, k=4)
+
+    assert outcome.facts
+    request = fake.retrieval_calls[-1]
+    assert request["level"] == 2
+    assert request["target_uri"] == [scope.facts_root]
+    assert request.get("mode") is None
 
 
-def test_legacy_add_is_idempotent_by_candidate_id(store) -> None:
-    first = store.add(
-        "本项目统一使用 pytest 运行单元测试。",
-        kind="fact",
-        scope={"project": "aca-test-project"},
-        source="user",
-        metadata={"candidate_id": "cand_x", "idempotency_key": "cand_x", "run_id": "run_1"},
-    )
-    second = store.add(
-        "本项目统一使用 pytest 运行单元测试。",
-        kind="fact",
-        scope={"project": "aca-test-project"},
-        source="user",
-        metadata={"candidate_id": "cand_x", "idempotency_key": "cand_x", "run_id": "run_1"},
-    )
+def test_recall_can_use_openviking_search_list(tmp_path, fake) -> None:
+    settings = make_settings(tmp_path)
+    settings.memory_retrieval_mode = "search_list"
+    store = make_store(settings, fake)
+    scope = _scope(store)
+    store.remember_fact(_proposal(), scope=scope, operation_id="op-search-list")
 
-    assert first == second
+    outcome = store.recall_facts("pytest", scope=scope, k=4)
 
-
-def test_legacy_pending_maps_to_needs_review(store) -> None:
-    memory_id = store.add(
-        "候选事实：本项目使用 uv 安装依赖。",
-        kind="fact",
-        scope={"project": "aca-test-project"},
-        source="tool",
-        status="pending",
-        metadata={"run_id": "run_9", "candidate_id": "cand_9", "idempotency_key": "cand_9"},
-    )
-    fact = store.get_fact(memory_id, scope=_scope(store))
-
-    assert fact is not None
-    assert fact.metadata.status == "needs_review"
-    assert store.activate_pending(memory_id, supersedes_id=None, evidence_ids=["ev_1"])
-    activated = store.get_fact(memory_id, scope=_scope(store))
-    assert activated is not None
-    assert activated.metadata.status == "active"
-
-
-# --- 迁移映射 ---------------------------------------------------------
-def test_legacy_kind_mapping_is_explicit_and_reviewable() -> None:
-    plans = {
-        kind: plan_legacy_migration(legacy_kind=kind, legacy_status="active")
-        for kind in LEGACY_KIND_RULES
-    }
-    assert plans["project_config"].fact_type == "project"
-    assert plans["project_config"].requires_review is False
-    assert plans["preference"].requires_review is True
-    assert plans["preference"].fact_status == "needs_review"
-
-    pending = plan_legacy_migration(legacy_kind="decision", legacy_status="pending")
-    assert pending.fact_status == "needs_review"
-
-    deleted = plan_legacy_migration(legacy_kind="fact", legacy_status="deleted")
-    assert deleted.action == "tombstone"
-    assert deleted.fact_status is None
-
-    unknown = plan_legacy_migration(legacy_kind="mystery", legacy_status="active")
-    assert unknown.action == "skip"
+    assert outcome.facts
+    request = fake.retrieval_calls[-1]
+    assert request["mode"] == "list"
+    assert request["search_type"] == "semantic"
+    assert request["level"] == 2
+    assert request["target_uri"] == [scope.facts_root]
 
 
 # --- 事实 schema -------------------------------------------------------

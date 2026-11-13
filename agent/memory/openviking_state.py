@@ -42,6 +42,7 @@ _SCHEMA = (
         scope_id TEXT NOT NULL,
         operation_id TEXT NOT NULL,
         version INTEGER,
+        uri TEXT,
         deleted_at TEXT NOT NULL
     )
     """,
@@ -76,6 +77,7 @@ class Tombstone:
     operation_id: str
     version: int | None
     deleted_at: str
+    uri: str | None = None
 
 
 def _now() -> str:
@@ -91,6 +93,12 @@ class MemoryStateStore:
         with self._connect() as conn:
             for statement in _SCHEMA:
                 conn.execute(statement)
+            columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(memory_tombstones)").fetchall()
+            }
+            if "uri" not in columns:
+                conn.execute("ALTER TABLE memory_tombstones ADD COLUMN uri TEXT")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -172,18 +180,19 @@ class MemoryStateStore:
         scope_id: str,
         operation_id: str,
         version: int | None,
+        uri: str | None = None,
     ) -> None:
         """删除前写入最小墓碑；重复写入保持幂等。"""
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO memory_tombstones (
-                    memory_id, scope_id, operation_id, version, deleted_at
+                    memory_id, scope_id, operation_id, version, uri, deleted_at
                 )
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(memory_id) DO NOTHING
                 """,
-                (memory_id, scope_id, operation_id, version, _now()),
+                (memory_id, scope_id, operation_id, version, uri, _now()),
             )
 
     def is_tombstoned(self, memory_id: str) -> bool:
@@ -221,6 +230,7 @@ class MemoryStateStore:
                 operation_id=str(row["operation_id"]),
                 version=row["version"],
                 deleted_at=str(row["deleted_at"]),
+                uri=row["uri"],
             )
             for row in rows
         ]

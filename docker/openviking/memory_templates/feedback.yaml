@@ -1,0 +1,43 @@
+memory_type: feedback
+stage: user
+enabled: true
+operation_mode: upsert
+peer_enabled: true
+description: |
+  Durable feedback explicitly given by the human peer about the agent's
+  behavior or a delivered result. Extract only from user-role messages.
+  One behavioral correction or reusable evaluation per file. Preserve the
+  target and conditions; unrelated feedback belongs in separate files.
+directory: "viking://user/{{ user_space }}/memories/feedback"
+filename_template: "{{ fact_key }}.md"
+content_template: |-
+  Feedback on {{ subject }} — {{ attribute }}: {{ value }}{% if conditions %} ({{ conditions }}){% endif %}
+embedding_template: |-
+  {{ subject }} {{ attribute }} {{ value }} {{ conditions }}
+fields:
+  - name: fact_key
+    type: string
+    merge_op: immutable
+    description: Stable short snake_case key for one feedback target, dimension, and condition; reuse for an update.
+  - name: subject
+    type: string
+    merge_op: immutable
+    description: The specific behavior or delivered result being evaluated.
+  - name: attribute
+    type: string
+    merge_op: immutable
+    description: Exactly one feedback dimension.
+  - name: value
+    type: string
+    merge_op: patch
+    description: One concise correction or evaluation, not a list of unrelated requests.
+  - name: conditions
+    type: string
+    required: false
+    merge_op: patch
+    description: Situation in which this feedback applies, if stated.
+  - name: source_ref
+    type: string
+    required: false
+    merge_op: patch
+    description: Exact user message reference when present; never invent one.

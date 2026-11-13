@@ -20,4 +20,12 @@ RUN /app/.venv/bin/python -m ensurepip --upgrade \
       "${LLAMA_CPP_WHEEL}" \
  && /app/.venv/bin/python -c "import llama_cpp; print('llama_cpp ok')"
 
+COPY aca_atomic_guard.py /app/aca_atomic_guard.py
+COPY patch_memory_updater.py /tmp/patch_memory_updater.py
+COPY memory_templates/ /app/aca-memory-templates/
+RUN PYTHONPATH=/app /app/.venv/bin/python /tmp/patch_memory_updater.py \
+ && PYTHONPATH=/app /app/.venv/bin/python -m py_compile /app/aca_atomic_guard.py
+
+ENV PYTHONPATH=/app
+
 ENV OPENVIKING_CONFIG_FILE=/app/.openviking/ov.conf

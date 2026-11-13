@@ -8,6 +8,7 @@ import time
 
 import pytest
 from fastapi.testclient import TestClient
+from ov_fakes import FakeOpenViking, make_store
 from starlette.websockets import WebSocketDisconnect
 
 from agent.config import get_settings
@@ -21,9 +22,13 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ACA_TRACE_DIR", str(tmp_path / "traces"))
     monkeypatch.setenv("ACA_DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none")
     monkeypatch.setenv("ACA_EMBEDDING_PROVIDER", "hashing")
-    # 授权用例同样不依赖外部记忆服务：见 tests/test_api.py 的同名说明。
-    monkeypatch.setenv("ACA_MEMORY_BACKEND", "pg")
+    monkeypatch.setenv("ACA_MEMORY_STATE_PATH", str(tmp_path / "memory.sqlite3"))
     monkeypatch.setenv("ACA_API_TOKEN", "test-secret")
+    fake = FakeOpenViking()
+    monkeypatch.setattr(
+        "agent.memory.store.build_memory_store",
+        lambda settings=None: make_store(settings, fake),
+    )
     get_settings.cache_clear()
     with TestClient(app) as test_client:
         yield test_client
@@ -34,9 +39,12 @@ def _auth() -> dict[str, str]:
     return {"Authorization": "Bearer test-secret"}
 
 
-def test_explicit_preference_write_requires_bearer_token(client):
-    payload = {"text": "Always show concise test output", "kind": "preference",
-               "subject": "test-output"}
+def test_explicit_memory_write_requires_bearer_token(client):
+    payload = {
+        "text": "Always show concise test output",
+        "description": "User output preference",
+        "type": "user",
+    }
     denied = client.post("/api/memory", json=payload)
     assert denied.status_code == 401
     allowed = client.post("/api/memory", json=payload, headers=_auth())

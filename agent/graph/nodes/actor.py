@@ -5,7 +5,6 @@ import time
 from langchain_core.messages import HumanMessage
 
 from agent import prompts
-from agent.graph.nodes.approval import preference_approval_targets
 from agent.graph.nodes.common import ModelNode
 from agent.graph.nodes.recovery import record_terminal_round
 from agent.graph.state import AgentState, merge_usage, note
@@ -53,9 +52,6 @@ class ActorNode(ModelNode):
             updates["idle_turns"] = 0
             updates["approval_deadline_at"] = (
                 time.time() + self.d.settings.approval_timeout_s
-            )
-            updates["preference_approval_targets"] = preference_approval_targets(
-                message, self.d
             )
             return updates
         idle = state.get("idle_turns", 0) + 1

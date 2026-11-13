@@ -33,6 +33,23 @@ EXCLUDED_DIRECTORIES = frozenset(
     }
 )
 
+SENSITIVE_NAMES = frozenset({".env", "id_rsa"})
+SENSITIVE_SUFFIXES = (".pem", ".key")
+SENSITIVE_DIRS = frozenset({".ssh"})
+
+
+def is_sensitive_path(path: str | Path) -> bool:
+    """Use one rule for task admission, sandbox masking, and RAG indexing."""
+    parts = PurePosixPath(str(path).replace("\\", "/")).parts
+    if not parts:
+        return False
+    name = parts[-1].casefold()
+    return (
+        name in SENSITIVE_NAMES
+        or name.endswith(SENSITIVE_SUFFIXES)
+        or any(part.casefold() in SENSITIVE_DIRS for part in parts)
+    )
+
 
 @dataclass(frozen=True)
 class FileStamp:
@@ -128,13 +145,7 @@ class ProtectedPaths:
     def assert_no_sensitive_files(self) -> None:
         """按设计拒绝 .env、私钥和 .ssh 路径，包括被摘要规则排除的目录。"""
         for item in self.inventory():
-            parts = PurePosixPath(item.path).parts
-            name = parts[-1].casefold()
-            if (
-                name in {".env", "id_rsa"}
-                or name.endswith((".pem", ".key"))
-                or ".ssh" in (part.casefold() for part in parts)
-            ):
+            if is_sensitive_path(item.path):
                 raise SandboxViolation(
                     f"remove sensitive workspace file before creating task: {item.path}"
                 )

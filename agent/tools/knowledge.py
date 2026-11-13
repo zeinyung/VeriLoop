@@ -7,16 +7,14 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from pydantic import BaseModel, Field
 
-from agent.errors import StoreError, ToolError
-from agent.memory.governance import run_governance, run_scope
-from agent.memory.store import source_digest
+from agent.errors import ToolError
+from agent.memory.manual import submit_agent_candidate
+from agent.memory.openviking_backend import RecallSignal
+from agent.memory.scope import run_scope
 from agent.observability.events import EventType
 from agent.tools.registry import ToolContext, registry
-from agent.types import MemoryRecord
 
 
 def submission_already_recorded(
@@ -59,9 +57,6 @@ def search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> str:
 class RecallArgs(BaseModel):
     query: str = Field(description="What to look for in past runs")
     k: int = Field(default=5, ge=1, le=10, description="How many memories to return")
-    source_path: str | None = Field(
-        default=None, description="Source file when recalling a volatile fact",
-    )
 
 
 @registry.register(RecallArgs)
@@ -73,66 +68,48 @@ def recall(ctx: ToolContext, args: RecallArgs) -> str:
     """
     if ctx.memory is None:
         raise ToolError("long-term memory is not available on this run")
-    governed = run_governance(ctx)
-    if governed is None:
-        raise ToolError("long-term memory backend lacks the governance contract")
     scope = run_scope(ctx)
-    if args.source_path is not None:
-        path = ctx.workspace.resolve(args.source_path)
-        if not path.is_file():
-            raise ToolError("memory source_path must name an existing file")
-        scope["source_path"] = path.relative_to(ctx.workspace.root).as_posix()
-        scope["source_digest"] = source_digest(path)
     watcher = ctx.scratch.get("workspace_watcher")
     if watcher is not None:
         change = watcher.scan(full=True)
         if ctx.on_files_changed is not None:
             ctx.on_files_changed(change)
-    records = _safe_recall(governed, args.query, scope=scope, k=args.k)
-    if not records:
+    outcome = ctx.memory.recall_facts(
+        args.query,
+        scope=scope,
+        k=args.k,
+        token_budget=ctx.settings.memory_recall_tokens,
+    )
+    if outcome.status == "unavailable":
+        raise ToolError(f"long-term memory is unavailable: {outcome.detail}")
+    if not outcome.facts:
         return f"no memories matched {args.query!r}"
-    _emit_recall_reviews(ctx, records)
-    return "\n\n".join(f"[{r.kind} - {r.score:.2f}] {r.text.strip()}" for r in records)
+    _emit_recall_reviews(ctx, outcome.review_signals)
+    return "\n\n".join(
+        f"[{fact.metadata.type}] {fact.description}\n{fact.content.strip()}"
+        for fact in outcome.facts
+    )
 
 
-def _emit_recall_reviews(ctx: ToolContext, records: list[MemoryRecord]) -> None:
-    """召回发现相互冲突的 active 事实时只记 Review 事件，不修改事实。"""
-    from agent.memory.reconciler import pairwise_conflicts
-
+def _emit_recall_reviews(ctx: ToolContext, signals: tuple[RecallSignal, ...]) -> None:
+    """召回发现可疑事实时只记 Review 事件，不修改事实。"""
     if ctx.events is None:
         return
-    pairs = pairwise_conflicts([(record.id, record.kind, record.text) for record in records])
-    for left, right, reason in pairs:
+    for signal in signals:
         ctx.events.emit(
             EventType.MEMORY_RECALL_REVIEW,
-            memory_ids=[left, right],
-            reason_code=reason,
+            memory_ids=list(signal.memory_ids),
+            reason_code=signal.reason_code,
             project=ctx.memory_project,
         )
 
 
-def _safe_recall(
-    governed: Any, query: str, *, scope: dict[str, Any], k: int
-) -> list[MemoryRecord]:
-    """记忆后端不可用时返回明确 ToolError，绝不返回空列表冒充“没有记忆”。"""
-    try:
-        return governed.recall(query, scope=scope, k=k)
-    except StoreError as exc:
-        raise ToolError(f"long-term memory is unavailable: {exc}") from exc
-
-
 class RememberArgs(BaseModel):
-    text: str = Field(description="The lesson, stated so it is useful without this run's context")
-    kind: str = Field(default="lesson", description="One of: lesson, fact, preference, failure")
-    subject: str | None = Field(
-        default=None, description="Required stable topic key for a preference",
-    )
-    source_path: str | None = Field(
-        default=None, description="Source file for a volatile fact",
-    )
-    stability: str | None = Field(
-        default=None, description="Explicitly mark a file-independent fact as stable",
-    )
+    description: str = Field(description="A short standalone description")
+    content: str = Field(description="The reusable fact, understandable outside this run")
+    type: str = Field(default="project", description="user|feedback|project|reference")
+    why: str | None = None
+    how_to_apply: str | None = None
 
 
 @registry.register(RememberArgs, mutating=True)
@@ -144,40 +121,31 @@ def remember(ctx: ToolContext, args: RememberArgs) -> str:
     """
     if ctx.memory is None:
         raise ToolError("long-term memory is not available on this run")
-    if len(args.text.strip()) < 12:
+    if len(args.content.strip()) < 12:
         raise ToolError("that memory is too thin to be useful later; be specific")
-    if args.kind == "preference" and not (args.subject or "").strip():
-        raise ToolError("preferences require an explicit subject")
-    governed = run_governance(ctx)
-    if governed is None:
-        raise ToolError("long-term memory backend lacks the governance contract")
-    scope = run_scope(ctx)
-    if args.source_path is not None:
-        path = ctx.workspace.resolve(args.source_path)
-        if not path.is_file():
-            raise ToolError("memory source_path must name an existing file")
-        scope["source_path"] = path.relative_to(ctx.workspace.root).as_posix()
-        scope["source_digest"] = source_digest(path)
     try:
-        record_id = governed.add(
-            args.text.strip(), kind=args.kind, scope=scope, source="tool",
-            subject=args.subject.strip() if args.subject else None,
-            run_id=ctx.run_id, evidence_ids=[], stability=args.stability,
+        candidate = submit_agent_candidate(
+            ctx.memory,
+            ctx.settings,
+            run_id=ctx.run_id,
+            description=args.description,
+            content=args.content,
+            fact_type=args.type,
+            why=args.why,
+            how_to_apply=args.how_to_apply,
+            project=ctx.memory_project,
         )
-    except StoreError as exc:
-        # 显式写入失败必须反馈，不能静默当作已记住。
-        raise ToolError(f"long-term memory write failed: {exc}") from exc
-    pending = any(
-        record.id == record_id
-        for record in governed.pending_for_run(run_id=ctx.run_id, scope=scope)
-    )
-    if pending and ctx.events is not None:
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    if ctx.events is not None:
         ctx.events.emit(
-            EventType.MEMORY_CANDIDATE, memory_id=record_id,
-            kind=args.kind, project=scope["project"], run_id=ctx.run_id,
+            EventType.MEMORY_CANDIDATE,
+            memory_id=candidate.candidate_id,
+            kind=candidate.fact_type,
+            project=ctx.memory_project,
+            run_id=ctx.run_id,
         )
-    return (f"memory candidate {record_id} pending verification"
-            if pending else f"memory {record_id} already active")
+    return f"memory candidate {candidate.candidate_id} pending explicit approval"
 
 
 class SubmitArgs(BaseModel):

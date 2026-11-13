@@ -4,7 +4,6 @@ import pytest
 
 from agent.config import Settings, get_settings
 from agent.memory.embeddings import HashingEmbedder
-from agent.memory.store import InMemoryStore
 from agent.tools.registry import ToolContext
 from agent.tools.sandbox import Workspace
 
@@ -43,10 +42,5 @@ def embedder() -> HashingEmbedder:
 
 
 @pytest.fixture
-def memory(embedder) -> InMemoryStore:
-    return InMemoryStore(embedder)
-
-
-@pytest.fixture
-def ctx(workspace, settings, memory) -> ToolContext:
-    return ToolContext(workspace=workspace, settings=settings, run_id="run_test", memory=memory)
+def ctx(workspace, settings) -> ToolContext:
+    return ToolContext(workspace=workspace, settings=settings, run_id="run_test", memory=None)

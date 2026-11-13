@@ -8,9 +8,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias, get_args
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from agent.memory.models import MemoryContract
 from agent.observability.tracing import redact
 
 MemoryEventType: TypeAlias = Literal[
@@ -66,6 +65,10 @@ _SENSITIVE_PATH = re.compile(
 _PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", re.I)
 _ENV_ASSIGNMENT_LINE = re.compile(r"(?m)^[A-Za-z_][A-Za-z0-9_]*\s*=")
 _WINDOWS_ABSOLUTE = re.compile(r"^[a-z]:/", re.I)
+
+
+class MemoryContract(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
 
 
 class MemoryEvent(MemoryContract):

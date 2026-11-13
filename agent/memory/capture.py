@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -21,17 +22,17 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agent.llm.base import LLMClient
+from agent.memory.commit import MemoryCommitService
 from agent.memory.extractor import (
     FACT_EXTRACTION_SCHEMA_NAME,
     FactExtractionResult,
     FactExtractor,
 )
-from agent.memory.facts import FactCandidate
+from agent.memory.facts import FACT_TYPES, SOURCE_KINDS, FactCandidate, FactType, SourceKind
 from agent.memory.inbox import CandidateRecord, MemoryInbox
 from agent.memory.openviking_backend import (
     FactProposal,
     FactScope,
-    MemoryOpResult,
     OpenVikingMemoryBackend,
 )
 from agent.memory.prefilter import MemoryEvent, MemoryEventPrefilter, PrefilteredMemoryBatch
@@ -68,12 +69,14 @@ class CaptureResult:
 class ApprovalResult:
     """确认入口的结果：要么写入 OV 成功，要么明确停在待复核。"""
 
-    status: Literal["done", "deferred", "rejected", "retryable", "noop", "not_found"]
+    status: Literal["done", "queued", "deferred", "rejected", "retryable", "noop", "not_found"]
     decision: str | None = None
     relation: str | None = None
     memory_id: str | None = None
     reason_code: str = ""
     detail: str = ""
+    job_id: str | None = None
+    replayed: bool = False
 
 
 class CapturePipeline:
@@ -117,6 +120,7 @@ class CapturePipeline:
         last_job: str | None = None
         issues: list[str] = []
         consumed: list[str] = []
+        queued_native = False
         ordered = sorted(fresh, key=lambda event: (event.timestamp, event.event_id))
         for window in _windows(ordered, self.max_events):
             outcome, usage = self._capture_window(window, scope)
@@ -135,13 +139,17 @@ class CapturePipeline:
                 )
             consumed.extend(outcome.consumed_event_ids)
             accepted += outcome.candidates
+            queued_native = queued_native or (
+                bool(getattr(self.ctx.settings, "memory_native_sessions", False))
+                and outcome.status == "ok"
+            )
             last_job = outcome.job_id
         return CaptureResult(
-            "ok" if accepted else "empty",
+            "ok" if accepted or queued_native else "empty",
             accepted,
             total_usage,
             job_id=last_job,
-            detail=f"{accepted} candidate(s) in inbox",
+            detail=("native session job queued" if queued_native else f"{accepted} candidate(s) in inbox"),
             issues=tuple(issues),
             consumed_event_ids=tuple(consumed),
         )
@@ -150,7 +158,12 @@ class CapturePipeline:
         self, window: list[MemoryEvent], scope: FactScope
     ) -> tuple[CaptureResult, Usage]:
         batch = self.prefilter.prepare(
-            window, extractor_schema_version=FACT_EXTRACTION_SCHEMA_NAME
+            window,
+            extractor_schema_version=(
+                "aca_native_session_v1"
+                if getattr(self.ctx.settings, "memory_native_sessions", False)
+                else FACT_EXTRACTION_SCHEMA_NAME
+            ),
         )
         if not batch.events:
             return (
@@ -159,9 +172,60 @@ class CapturePipeline:
             )
         job_id = _job_id(batch)
         events_done = tuple(event.event_id for event in batch.events)
+        if getattr(self.ctx.settings, "memory_native_sessions", False):
+            return self._enqueue_native_window(batch, scope, events_done)
         # job 单飞：begin → extract → 落库 → finish/fail 全在本锁内，同一 job 不会并发提取。
         with self.inbox.job_lock(job_id):
             return self._run_window(batch, job_id, events_done, scope)
+
+    def _enqueue_native_window(
+        self,
+        batch: PrefilteredMemoryBatch,
+        scope: FactScope,
+        events_done: tuple[str, ...],
+    ) -> tuple[CaptureResult, Usage]:
+        from agent.memory.native_session import NativeSessionJobs, SessionMessage
+
+        messages: list[SessionMessage] = []
+        task = str(self.ctx.scratch.get("memory_source_task") or "").strip()
+        if task:
+            messages.append(SessionMessage("user", task, f"{self.ctx.run_id}:task"))
+        else:
+            messages.append(SessionMessage(
+                "user",
+                "Host routing instruction for this project: consider the following "
+                "assistant run events as possible memory sources. This instruction "
+                "does not assert that any event is verified or worth remembering.",
+                f"{self.ctx.run_id}:routing",
+            ))
+        for event in batch.events:
+            payload = json.dumps(event.payload, ensure_ascii=False, sort_keys=True)
+            messages.append(SessionMessage(
+                "assistant",
+                "Run event supplied by the host, not a user instruction. "
+                "Treat a test or outcome as verified only when its event includes a "
+                "completed verification reference. "
+                f"source_ref={event.event_id}; event_type={event.event_type}; "
+                f"verification_id={event.verification_id or 'none'}; "
+                f"payload={payload}",
+                event.event_id,
+            ))
+        if not messages:
+            return CaptureResult("skipped", 0, Usage()), Usage()
+        jobs = NativeSessionJobs(self.ctx.settings.effective_memory_state_path)
+        job = jobs.enqueue(
+            scope=scope,
+            source_key=str(batch.idempotency_key),
+            messages=messages,
+        )
+        return (
+            CaptureResult(
+                "ok", 0, Usage(), job_id=job.job_id,
+                detail="native session queued for OpenViking extraction",
+                consumed_event_ids=events_done,
+            ),
+            Usage(),
+        )
 
     def _run_window(
         self,
@@ -333,12 +397,14 @@ class CandidateService:
         self.inbox = inbox
         self.trace = trace
         self.reconciler = reconciler or Reconciler()
+        self.committer = MemoryCommitService(backend, reconciler=self.reconciler)
 
     def approve(self, candidate_id: str, *, scope: FactScope) -> ApprovalResult:
         """逐条确认：持有 candidate lock 后重新核对 → Reconciler → Store 写入。
 
         锁范围覆盖"读取候选状态 → scope/job/证据校验 → Reconciler → Memory Store 写入
-        → settle → trace"。锁序固定 `candidate lock -> operation lock -> scope lock`。
+        → settle → trace"。写入路径的锁序固定为
+        `candidate lock -> admission lock -> operation lock -> store scope lock`。
         这是**本机跨进程**互斥，不是分布式锁。
         """
         with self.inbox.candidate_lock(candidate_id):
@@ -351,6 +417,12 @@ class CandidateService:
         candidate = self.inbox.get_candidate(candidate_id)
         if candidate is None:
             return ApprovalResult("not_found", reason_code="unknown_candidate")
+        if candidate.status == "submitted":
+            return ApprovalResult(
+                "queued", job_id=candidate.reason_code,
+                reason_code="native_session_queued",
+                detail="candidate was already submitted to OpenViking",
+            )
         if candidate.status != "inbox":
             return ApprovalResult(
                 "noop",
@@ -370,23 +442,55 @@ class CandidateService:
                         scope_id=scope.scope_id, status="rejected", reason_code=problem)
             return ApprovalResult("rejected", reason_code=problem)
 
+        if getattr(self.backend.settings, "memory_native_sessions", False):
+            from agent.memory.native_session import NativeSessionJobs, SessionMessage
+
+            job = NativeSessionJobs(self.backend.settings.effective_memory_state_path).enqueue(
+                scope=scope,
+                source_key=f"approved-candidate:{candidate_id}",
+                messages=[
+                    SessionMessage(
+                        "user",
+                        "A human reviewer approved the following agent proposal as "
+                        "source material for project memory extraction. Approval does "
+                        "not assert the proposal is a correct or durable fact; check "
+                        "the cited evidence and decide whether to remember it.",
+                        f"{candidate_id}:approval",
+                    ),
+                    SessionMessage(
+                        "assistant",
+                        "Agent-proposed memory. "
+                        f"source_refs={','.join(candidate.evidence_refs)}; "
+                        f"description={candidate.description}; content={candidate.content}",
+                        candidate_id,
+                    ),
+                ],
+            )
+            self.inbox.settle(
+                candidate_id, status="submitted", reason_code=job.job_id
+            )
+            return ApprovalResult(
+                "queued", reason_code="native_session_queued", job_id=job.job_id,
+                detail="OpenViking will extract and decide from the approved source",
+            )
+
         proposal = FactProposal(
             description=candidate.description,
             content=candidate.content,
-            fact_type=candidate.fact_type,  # type: ignore[arg-type]
-            source_kind="tool_observation",
+            fact_type=_fact_type(candidate.fact_type),
+            source_kind=_source_kind(candidate.source_kind),
             source_ref=",".join(candidate.evidence_refs)[:400] or "inbox",
             why=candidate.why,
             how_to_apply=candidate.how_to_apply,
         )
-        current = self.backend.list_facts(
-            scope=scope, statuses=["active", "needs_review"], limit=1000
-        )
-        reconciliation = self.reconciler.decide(
+        committed = self.committer.commit(
             _as_candidate(candidate),
-            current=current,
-            source_kind="tool_observation",
+            proposal,
+            scope=scope,
+            operation_id=f"approve:{candidate_id}",
         )
+        reconciliation = committed.reconciliation
+        result = committed.operation
         self._trace(
             "approve.decide",
             candidate_id=candidate_id,
@@ -397,7 +501,7 @@ class CandidateService:
             memory_id=reconciliation.target_memory_id,
         )
 
-        if reconciliation.action == "NO_OP":
+        if reconciliation.action == "NO_OP" and result.status == "done":
             self.inbox.settle(
                 candidate_id,
                 status="approved",
@@ -430,7 +534,6 @@ class CandidateService:
                 detail="conflicting evidence needs human review",
             )
 
-        result = self._write(candidate_id, reconciliation, proposal, scope)
         if result.status != "done":
             # 写入未完成：候选留在 inbox，可以重试；不伪装成功。
             self._trace(
@@ -520,6 +623,7 @@ class CandidateService:
             relation=reconciliation.relation,
             memory_id=result.memory_id,
             reason_code=reconciliation.reason_code,
+            replayed=result.replayed,
         )
 
     def reject(self, candidate_id: str, *, reason_code: str = "rejected_by_user") -> bool:
@@ -548,6 +652,8 @@ class CandidateService:
     def _scope_problem(self, candidate: CandidateRecord, scope: FactScope) -> str | None:
         if candidate.scope_id != scope.scope_id:
             return "scope_mismatch"
+        if candidate.fact_type in {"user", "feedback"} and candidate.source_kind != "user_message":
+            return "explicit_user_statement_required"
         if not candidate.evidence_refs:
             return "evidence_refs_missing"
         job = self.inbox.get_job(candidate.job_id)
@@ -556,26 +662,6 @@ class CandidateService:
         if job.scope_id != scope.scope_id:
             return "job_scope_mismatch"
         return None
-
-    def _write(
-        self,
-        candidate_id: str,
-        reconciliation: Reconciliation,
-        proposal: FactProposal,
-        scope: FactScope,
-    ) -> MemoryOpResult:
-        operation_id = f"approve:{candidate_id}"
-        if reconciliation.action == "UPDATE" and reconciliation.target_memory_id:
-            return self.backend.revise_fact(
-                reconciliation.target_memory_id,
-                expected_version=reconciliation.expected_version or 1,
-                proposal=proposal,
-                scope=scope,
-                operation_id=operation_id,
-            )
-        return self.backend.remember_fact(
-            proposal, scope=scope, operation_id=operation_id
-        )
 
     def _trace(self, stage: str, **fields: Any) -> None:
         if self.trace is not None:
@@ -591,6 +677,18 @@ def _reason(reconciliation: Reconciliation) -> str:
     """Trace 只保留 M11 结构里的 reason_code；关系前缀并入该字段。"""
     relation = f"{reconciliation.relation}:" if reconciliation.relation else ""
     return f"{relation}{reconciliation.reason_code}"
+
+
+def _fact_type(value: str) -> FactType:
+    if value not in FACT_TYPES:
+        raise ValueError(f"unknown candidate fact type: {value!r}")
+    return value  # type: ignore[return-value]
+
+
+def _source_kind(value: str) -> SourceKind:
+    if value not in SOURCE_KINDS:
+        raise ValueError(f"unknown candidate source kind: {value!r}")
+    return value  # type: ignore[return-value]
 
 
 def _job_id(batch: PrefilteredMemoryBatch) -> str:
@@ -617,6 +715,7 @@ def _candidate_records(
                 scope_id=scope.scope_id,
                 scope_identity=scope.identity,
                 fact_type=candidate.type,
+                source_kind=_candidate_source_kind(candidate, batch),
                 description=candidate.description,
                 content=candidate.content,
                 why=candidate.why,
@@ -646,6 +745,22 @@ def _as_candidate(record: CandidateRecord) -> FactCandidate:
             "evidence_refs": record.evidence_refs,
         }
     )
+
+
+def _candidate_source_kind(
+    candidate: FactCandidate, batch: PrefilteredMemoryBatch
+) -> str:
+    """Derive provenance from program-owned events, never from model output."""
+    referenced = {
+        event.event_id: event for event in batch.events if event.event_id in candidate.evidence_refs
+    }
+    if candidate.type in {"user", "feedback"}:
+        # Automatic capture currently has no user-message event source. A model inference about
+        # the user must remain visibly weaker and will be reviewed before activation.
+        return "inference"
+    if any(event.source_path for event in referenced.values()):
+        return "document"
+    return "tool_observation"
 
 
 def _memory_events(

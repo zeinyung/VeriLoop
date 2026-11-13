@@ -20,7 +20,7 @@ from agent.types import ToolCall, ToolResult
 
 if TYPE_CHECKING:  # pragma: no cover - 仅用于静态类型检查
     from agent.config import Settings
-    from agent.memory.backend import MemoryBackend
+    from agent.memory.openviking_backend import OpenVikingMemoryBackend
     from agent.observability.events import EventBus
     from agent.rag.retriever import Retriever
     from agent.tools.sandbox import Workspace
@@ -36,7 +36,7 @@ class ToolContext:
     workspace: Workspace
     settings: Settings
     run_id: str = ""
-    memory: MemoryBackend | None = None
+    memory: OpenVikingMemoryBackend | None = None
     memory_project: str = ""
     retriever: Retriever | None = None
     events: EventBus | None = None
