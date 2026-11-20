@@ -347,6 +347,41 @@ def test_recall_find_requests_only_l2_facts(store, fake) -> None:
     assert request.get("mode") is None
 
 
+def test_recall_resolved_uri_stays_in_current_scope(store, fake) -> None:
+    scope = _scope(store)
+    own = store.remember_fact(_proposal(), scope=scope, operation_id="op-resolved-own")
+    other_scope = store.scope_for({"project": "other-project"})
+    other = store.remember_fact(
+        _proposal(), scope=other_scope, operation_id="op-resolved-other"
+    )
+    original_find = fake._find
+
+    def resolved_find(request: httpx.Request) -> httpx.Response:
+        payload = original_find(request).json()
+        hits = payload["result"]["memories"]
+        for hit in hits:
+            hit["uri"] = hit["uri"].replace("viking://~/", "viking://user/probe-a/", 1)
+        hits.insert(
+            0,
+            {
+                "uri": other_scope.fact_uri(other.memory_id or "").replace(
+                    "viking://~/", "viking://user/probe-a/", 1
+                ),
+                "score": 2.0,
+                "context_type": "memory",
+                "level": 2,
+            },
+        )
+        return httpx.Response(200, json=payload)
+
+    fake._find = resolved_find  # type: ignore[method-assign]
+    outcome = store.recall_facts("pytest", scope=scope)
+
+    assert outcome.status == "ok"
+    assert [fact.id for fact in outcome.facts] == [own.memory_id]
+    assert outcome.dropped == 1
+
+
 def test_recall_can_use_openviking_search_list(tmp_path, fake) -> None:
     settings = make_settings(tmp_path)
     settings.memory_retrieval_mode = "search_list"

@@ -38,6 +38,7 @@ from agent.memory.facts import (
     parse_fact,
     scope_key,
     scope_root,
+    uri_matches_scope,
 )
 from agent.memory.facts import (
     scope_id as scope_id_of,
@@ -960,21 +961,33 @@ class OpenVikingMemoryBackend:
             if hit.level is not None and hit.level != 2:
                 dropped += 1
                 continue
-            legacy_hit = hit.uri.startswith(f"{scope.facts_root}/") and bool(re.search(
-                r"/mem_[0-9a-f]{32}\.md$", hit.uri
-            ))
+            lookup_uri = hit.uri
+            if lookup_uri.startswith("viking://user/"):
+                # Search returns an expanded user URI; read through this caller's
+                # own ~/ namespace after checking the exact project fact path.
+                user, separator, path = lookup_uri.removeprefix(
+                    "viking://user/"
+                ).partition("/")
+                lookup_uri = f"viking://~/{path}" if user and separator else ""
+            legacy_match = re.search(r"/(mem_[0-9a-f]{32})\.md$", lookup_uri)
+            legacy_hit = bool(
+                legacy_match
+                and uri_matches_scope(
+                    lookup_uri, memory_id=legacy_match.group(1), project_key=scope.key
+                )
+            )
             if not legacy_hit and not native_enabled:
                 dropped += 1
                 continue
             if threshold and hit.score < threshold:
                 dropped += 1
                 continue
-            if legacy_hit and self._memory_id_of(hit.uri) in tombstones:
+            if legacy_hit and self._memory_id_of(lookup_uri) in tombstones:
                 dropped += 1
                 continue
             try:
                 if legacy_hit:
-                    fact = parse_fact(self._client.read(hit.uri), expected_uri=hit.uri)
+                    fact = parse_fact(self._client.read(lookup_uri), expected_uri=lookup_uri)
                 else:
                     from agent.memory.native_reader import parse_native_fact
 
