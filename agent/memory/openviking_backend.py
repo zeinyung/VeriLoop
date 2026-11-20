@@ -20,7 +20,6 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
 from filelock import FileLock
@@ -166,10 +165,10 @@ class OpenVikingMemoryBackend:
             user=str(settings.openviking_user or ""),
             timeout=float(settings.memory_request_timeout_s),
         )
-        self._state = state or MemoryStateStore(Path(settings.memory_state_path))
+        self._state = state or MemoryStateStore(settings.effective_memory_state_path)
         self._thread_lock = threading.RLock()
         self._admission_thread_lock = threading.RLock()
-        self._lock_path = Path(settings.memory_state_path).with_suffix(".lock")
+        self._lock_path = settings.effective_memory_state_path.with_suffix(".lock")
         self.trace_writer = None
 
     # --- 基础设施 -----------------------------------------------------

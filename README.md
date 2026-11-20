@@ -314,8 +314,9 @@ Every run emits one stream of typed events. The trace writer, the metrics
 collector, and the dashboard websocket are all just subscribers, so the loop
 never knows who is watching.
 
-- **Traces** — one newline-delimited JSON file per run under `traces/`, flushed on
-  every write. If a run hangs, `tail -f` shows you the tool call it is stuck in.
+- **Traces** — one newline-delimited JSON file per run under `~/.aca/runtime/`
+  by default, flushed on every write. If a run hangs, `tail -f` shows you the
+  tool call it is stuck in.
   Replay one with `aca trace <run_id>`.
 - **Metrics** — tool failure rate, retrieval hit rate, prompt-cache hit rate,
   replans, tokens, and cost per run.
@@ -413,7 +414,7 @@ passed down explicitly. Tests build one directly and never touch `os.environ`.
 | `ACA_MEMORY_REQUEST_TIMEOUT_S` | `5` | OpenViking request timeout; a timeout is read back before any retry |
 | `ACA_MEMORY_RECALL_K`, `ACA_MEMORY_RECALL_TOKENS` | `4`, `800` | recall width and injection budget (starting values, not tuned) |
 | `ACA_MEMORY_RETRIEVAL_MODE` | `find` | `find` for vector-only retrieval; `search_list` lets a configured OpenViking reranker reorder L2 candidates |
-| `ACA_MEMORY_STATE_PATH` | `./traces/memory-openviking.sqlite3` | idempotency/tombstone/scope store; never fact bodies |
+| `ACA_MEMORY_STATE_PATH` | `ACA_TRACE_DIR/memory-openviking.sqlite3` | idempotency/tombstone/scope store; never fact bodies |
 | `ACA_EMBEDDING_PROVIDER` | `tei` | embeddings for the project knowledge index; OpenViking owns memory embeddings |
 | `ACA_EMBEDDING_MODEL`, `ACA_EMBEDDING_DIM` | `bge-large-zh-v1.5`, `1024` | must match the index |
 | `ACA_MAX_ITERATIONS` | `24` | hard ceiling on act/observe turns |
@@ -431,6 +432,20 @@ passed down explicitly. Tests build one directly and never touch `os.environ`.
 | `ACA_API_TOKEN` | empty | bearer token for the HTTP API and dashboard |
 | `ACA_WORKSPACE_ROOT` | `./workspaces` | sandbox root |
 | `ACA_ALLOWED_WORKSPACE_ROOTS` | follows `workspace_root` | allow-list for `--workspace` |
+| `ACA_TRACE_DIR` | `~/.aca/runtime` | trusted checkpoint, trace and evidence files; must not overlap the workspace |
+
+The runtime directory and memory state file's parent directory must be outside the
+workspace, with neither directory containing the other. CLI and API runs reject
+overlap before creating runtime state. The API also checks its allowed workspace
+roots before opening the memory backend. `ACA_TRACE_DIR` and
+`ACA_MEMORY_STATE_PATH` overrides are resolved to absolute paths at startup;
+use absolute overrides when restarting a paused run from another directory.
+Existing `./traces` files are not moved or deleted. A separated legacy directory
+can be selected with an absolute `ACA_TRACE_DIR`; a paused run still needs its
+trusted initial checkpoint snapshot to resume. Do not resume records from a
+legacy directory that overlapped the workspace. For an offline move, stop the
+service and all runs, then move the whole directory, including SQLite and JSONL
+files, together. Local execution remains a host process, not Docker isolation.
 
 ---
 

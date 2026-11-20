@@ -16,8 +16,9 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ACA_WORKSPACE_ROOT", str(tmp_path / "workspaces"))
     monkeypatch.setenv("ACA_ALLOWED_WORKSPACE_ROOTS", f'["{tmp_path.as_posix()}"]')
     monkeypatch.setenv("ACA_API_TOKEN", "test-api-token")
-    monkeypatch.setenv("ACA_TRACE_DIR", str(tmp_path / "traces"))
-    monkeypatch.setenv("ACA_MEMORY_STATE_PATH", str(tmp_path / "memory.sqlite3"))
+    runtime = tmp_path.parent / f"{tmp_path.name}-runtime"
+    monkeypatch.setenv("ACA_TRACE_DIR", str(runtime))
+    monkeypatch.setenv("ACA_MEMORY_STATE_PATH", str(runtime / "memory.sqlite3"))
     monkeypatch.setenv("ACA_DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "")
     monkeypatch.setenv("ACA_EMBEDDING_PROVIDER", "hashing")

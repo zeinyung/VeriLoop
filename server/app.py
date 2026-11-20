@@ -208,6 +208,7 @@ def resolve_approval(settings: Settings, approval_id: str,
         raise ValueError("checklist edits are valid only for checklist confirmation")
     workspace = (_allowed_path(item["workspace"], settings)
                  if enforce_allowed_roots else Path(item["workspace"]).expanduser().resolve())
+    settings.assert_trusted_paths_outside_workspace(workspace)
     agent = Agent(
         settings=settings, memory=memory, retriever=retriever,
         allowed_roots=(settings.effective_allowed_workspace_roots
@@ -241,6 +242,8 @@ _approval_locks: dict[str, threading.Lock] = {}
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    for root in settings.effective_allowed_workspace_roots:
+        settings.assert_trusted_paths_outside_workspace(root)
     from agent.memory.embeddings import build_embedder
     from agent.memory.store import build_memory_store
     from agent.rag.indexer import Indexer
@@ -315,6 +318,10 @@ async def start_run(payload: StartRunRequest) -> dict[str, Any]:
     workspace = (payload.workspace or
                  str(app.state.settings.workspace_root / "pending"))
     validated = _allowed_path(workspace, app.state.settings)
+    try:
+        app.state.settings.assert_trusted_paths_outside_workspace(validated)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     record = app.state.runs.start(
         payload.task, str(validated) if payload.workspace else None,
         project=payload.project,

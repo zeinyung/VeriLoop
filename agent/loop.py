@@ -80,8 +80,10 @@ class Agent:
         run_id = run_id or new_id("run")
         started = time.time()
 
+        workspace_path = workspace or (self.settings.workspace_root / run_id)
+        self.settings.assert_trusted_paths_outside_workspace(workspace_path)
         ws = Workspace(
-            workspace or (self.settings.workspace_root / run_id),
+            workspace_path,
             max_file_bytes=self.settings.max_file_bytes,
             allowed_roots=self.allowed_roots,
         )

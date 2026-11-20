@@ -19,10 +19,11 @@ from server.app import app
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ACA_WORKSPACE_ROOT", str(tmp_path / "workspaces"))
     monkeypatch.setenv("ACA_ALLOWED_WORKSPACE_ROOTS", f'["{tmp_path.as_posix()}"]')
-    monkeypatch.setenv("ACA_TRACE_DIR", str(tmp_path / "traces"))
+    runtime = tmp_path.parent / f"{tmp_path.name}-runtime"
+    monkeypatch.setenv("ACA_TRACE_DIR", str(runtime))
     monkeypatch.setenv("ACA_DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none")
     monkeypatch.setenv("ACA_EMBEDDING_PROVIDER", "hashing")
-    monkeypatch.setenv("ACA_MEMORY_STATE_PATH", str(tmp_path / "memory.sqlite3"))
+    monkeypatch.setenv("ACA_MEMORY_STATE_PATH", str(runtime / "memory.sqlite3"))
     monkeypatch.setenv("ACA_API_TOKEN", "test-secret")
     fake = FakeOpenViking()
     monkeypatch.setattr(
@@ -37,6 +38,65 @@ def client(tmp_path, monkeypatch):
 
 def _auth() -> dict[str, str]:
     return {"Authorization": "Bearer test-secret"}
+
+
+def test_service_rejects_overlap_before_memory_backend(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("ACA_WORKSPACE_ROOT", str(tmp_path / "workspaces"))
+    monkeypatch.setenv("ACA_ALLOWED_WORKSPACE_ROOTS", f'["{tmp_path.as_posix()}"]')
+    monkeypatch.setenv("ACA_TRACE_DIR", str(tmp_path / "traces"))
+    monkeypatch.setenv("ACA_MEMORY_STATE_PATH", str(tmp_path / "memory.sqlite3"))
+    get_settings.cache_clear()
+
+    def unexpected_memory(_settings):
+        pytest.fail("memory backend was created before the path check")
+
+    monkeypatch.setattr("agent.memory.store.build_memory_store", unexpected_memory)
+    with pytest.raises(ValueError, match="ACA_TRACE_DIR"), TestClient(app):
+        pass
+    get_settings.cache_clear()
+
+
+def test_api_new_run_rejects_overlap_with_400(client, tmp_path, monkeypatch):
+    workspace = tmp_path / "workspaces" / "project"
+    app.state.settings.trace_dir = workspace / "traces"
+    monkeypatch.setattr(
+        app.state.runs, "start", lambda *_args, **_kwargs: pytest.fail("run was queued")
+    )
+
+    response = client.post(
+        "/api/runs", json={"task": "inspect", "workspace": str(workspace)}, headers=_auth(),
+    )
+    assert response.status_code == 400
+    assert "ACA_TRACE_DIR" in response.json()["detail"]
+    assert not workspace.exists()
+
+
+def test_approval_resume_rejects_overlap_before_creating_agent(
+    client, tmp_path, monkeypatch,
+):
+    from server import app as module
+
+    workspace = tmp_path / "workspaces" / "project"
+    app.state.settings.trace_dir = workspace / "traces"
+    monkeypatch.setattr(module, "get_approval", lambda *_args: {
+        "id": "run_test:call_test", "run_id": "run_test", "call_id": "call_test",
+        "task": "inspect", "workspace": str(workspace), "kind": "tool_approval",
+    })
+    monkeypatch.setattr(module, "Agent", lambda **_kwargs: pytest.fail("agent was created"))
+
+    with pytest.raises(ValueError, match="ACA_TRACE_DIR"):
+        module.resolve_approval(
+            app.state.settings, "run_test:call_test",
+            module.ApprovalDecision(approved=True),
+        )
+    response = client.post(
+        "/api/approvals/run_test:call_test",
+        json={"approved": True}, headers=_auth(),
+    )
+    assert response.status_code == 409
+    assert "ACA_TRACE_DIR" in response.json()["detail"]
 
 
 def test_explicit_memory_write_requires_bearer_token(client):

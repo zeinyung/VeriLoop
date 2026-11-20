@@ -124,6 +124,12 @@ def run(
     """端到端运行一个任务。"""
     _setup_logging(verbose)
     settings = get_settings()
+    try:
+        settings.assert_trusted_paths_outside_workspace(
+            workspace or settings.workspace_root
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--workspace") from exc
 
     from agent.loop import Agent
     from agent.memory import db
@@ -663,9 +669,18 @@ def _decide_approval(
 ) -> None:
     from agent.memory.store import build_memory_store
     from agent.rag.retriever import build_retriever
-    from server.app import ApprovalDecision, resolve_approval
+    from server.app import ApprovalDecision, get_approval, resolve_approval
 
     settings = get_settings()
+    item = get_approval(settings, approval_id)
+    if item is None or not item.get("workspace"):
+        console.print("[red]no such pending approval or recorded workspace[/]")
+        raise typer.Exit(1)
+    try:
+        settings.assert_trusted_paths_outside_workspace(item["workspace"])
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(1) from exc
     memory = build_memory_store(settings)
     retriever = build_retriever(settings)
     checks = None

@@ -14,6 +14,10 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _default_trace_dir() -> Path:
+    return Path.home() / ".aca" / "runtime"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_prefix="ACA_", extra="ignore", case_sensitive=False
@@ -70,7 +74,9 @@ class Settings(BaseSettings):
     memory_max_events: int = Field(default=20, gt=0)
     memory_trace_retention_days: int = Field(default=30, gt=0)
     #: 只放幂等操作结果、墓碑与 scope 映射；绝不放事实正文。
-    memory_state_path: Path = Path("./traces/memory-openviking.sqlite3")
+    memory_state_path: Path = Field(
+        default_factory=lambda: _default_trace_dir() / "memory-openviking.sqlite3"
+    )
 
     # --- 预算 --------------------------------------------------------------
     max_iterations: int = Field(default=24, gt=0)
@@ -87,7 +93,7 @@ class Settings(BaseSettings):
     max_call_attempt_scopes: int = Field(default=100, gt=0)
     usd_budget: float = Field(default=1.50, ge=0)
 
-    # --- 消融开关（P8-1 的 2×2 因子；默认全开，不影响正常运行） ----------
+    # --- 消融开关（evidence_gate 仅由评测入口读取；普通 Agent.run 始终开启） ---
     evidence_gate: bool = True
     event_replanning: bool = True
 
@@ -113,7 +119,7 @@ class Settings(BaseSettings):
     chunk_overlap: int = 60
 
     # --- 可观测性 ----------------------------------------------------------
-    trace_dir: Path = Path("./traces")
+    trace_dir: Path = Field(default_factory=_default_trace_dir)
     log_level: str = "INFO"
 
     @field_validator("temperature")
@@ -134,6 +140,20 @@ class Settings(BaseSettings):
             return Path(self.memory_state_path)
         return Path(self.trace_dir) / "memory-openviking.sqlite3"
 
+    def assert_trusted_paths_outside_workspace(self, workspace: str | Path) -> None:
+        """Reject configurations that let workspace tools reach trusted run state."""
+        root = Path(workspace).expanduser().resolve()
+        for name, directory in (
+            ("ACA_TRACE_DIR", self.trace_dir),
+            ("ACA_MEMORY_STATE_PATH", self.effective_memory_state_path.parent),
+        ):
+            trusted = directory.expanduser().resolve()
+            if trusted.is_relative_to(root) or root.is_relative_to(trusted):
+                raise ValueError(
+                    f"{name} directory {trusted} overlaps workspace {root}; "
+                    "configure trusted runtime data outside the workspace"
+                )
+
     @property
     def effective_allowed_workspace_roots(self) -> list[Path]:
         """The default follows workspace_root, including when that root is overridden."""
@@ -141,6 +161,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _complete_prices(self) -> Settings:
+        self.trace_dir = self.trace_dir.expanduser().resolve()
+        if "memory_state_path" in self.model_fields_set:
+            self.memory_state_path = self.memory_state_path.expanduser().resolve()
         prices = (self.input_price, self.output_price, self.cache_price)
         if any(p is not None for p in prices) and not all(p is not None for p in prices):
             raise ValueError(
