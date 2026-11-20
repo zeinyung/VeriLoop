@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import re
 import shlex
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
+
+from agent.errors import ToolError
+from agent.tools.shell import ALLOWED_EXECUTABLES, BLOCKED_GIT, git_subcommand
 
 Level = Literal["auto", "approve", "deny"]
 
@@ -34,7 +38,9 @@ class RiskPolicy:
 _FILE_TOOLS = {"read_file", "list_dir", "write_file", "edit_file", "append_file"}
 _WRITE_TOOLS = {"write_file", "edit_file", "append_file"}
 _SHELL_TOOLS = {"run_command", "run_python", "run_tests"}
-_AUTO_TOOLS = {"search_knowledge", "recall", "submit_result", "remember"}
+_AUTO_TOOLS = {
+    "search_knowledge", "recall", "submit_result", "remember", "propose_goal_checks",
+}
 _MANIFESTS = {
     "requirements.txt", "pyproject.toml", "poetry.lock", "pdm.lock", "uv.lock",
     "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
@@ -124,9 +130,16 @@ def classify(tool: str, args: Mapping[str, object], workspace: Path, policy: Ris
         for pattern in policy.denied_command_patterns:
             if re.search(pattern, command, re.I):
                 deny.append(f"command matches deny pattern: {pattern}")
-        if (argv and Path(argv[0]).name.casefold() == "git" and len(argv) > 1
-                and argv[1].casefold() not in _GIT_READS):
-            approve.append("git write operation")
+        if argv and Path(argv[0]).name.casefold() == "git":
+            try:
+                operation = git_subcommand(argv, workspace)
+            except ToolError as exc:
+                deny.append(str(exc))
+            else:
+                if operation in BLOCKED_GIT:
+                    deny.append("blocked git operation")
+                elif operation not in _GIT_READS:
+                    approve.append("git write operation")
         timeout = args.get("timeout")
         if timeout is not None and (
             not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0
@@ -150,3 +163,50 @@ def classify(tool: str, args: Mapping[str, object], workspace: Path, policy: Ris
     if approve:
         return Risk("approve", tuple(approve))
     return Risk("auto", ("within workspace and policy limits",))
+
+
+def classify_argv(
+    argv: list[str], workspace: Path, policy: RiskPolicy, *,
+    sandbox: Literal["docker", "local"] = "local",
+) -> Risk:
+    """Conservatively classify a confirmed check without converting argv to shell text."""
+    if not argv or any(not isinstance(arg, str) or not arg or "\x00" in arg for arg in argv):
+        return Risk("deny", ("invalid command argv",))
+    program = Path(argv[0]).name.casefold()
+    if program.endswith(".exe"):
+        program = program[:-4]
+    if program not in ALLOWED_EXECUTABLES:
+        return Risk("deny", ("executable is not on the allowlist",))
+    if Path(argv[0]).is_absolute() and Path(argv[0]).resolve() != Path(sys.executable).resolve():
+        return Risk("deny", ("absolute executable is outside the approved Python runtime",))
+    if not policy.sensitive_files_masked:
+        return Risk("deny", ("workspace contains unmasked sensitive files",))
+    if program == "git":
+        try:
+            operation = git_subcommand(argv, workspace)
+        except ToolError as exc:
+            return Risk("deny", (str(exc),))
+        if operation in BLOCKED_GIT:
+            return Risk("deny", ("blocked git operation",))
+    for arg in argv[1:]:
+        if _NETWORK.search(arg) or _SECRET.search(arg):
+            return Risk("deny", ("network or secret access is forbidden",))
+        if "--privileged" in arg or "/var/run/docker.sock" in arg:
+            return Risk("deny", ("privileged execution is forbidden",))
+        if any(re.search(pattern, arg, re.I) for pattern in policy.denied_command_patterns):
+            return Risk("deny", ("command matches a deny pattern",))
+        if arg.startswith(("/", "~/", "..", "\\\\")) or PureWindowsPath(arg).drive:
+            return Risk("deny", ("command argument references an outside path",))
+    if sandbox == "docker" and program in {"pytest", "python", "python3"} and (
+        program == "pytest" or argv[1:3] == ["-m", "pytest"]
+    ):
+        options = argv[1:] if program == "pytest" else argv[3:]
+        if all(
+            option in {"-q", "--no-header", "-x"}
+            or (not option.startswith("-") and _workspace_path(
+                option.split("::", 1)[0], workspace,
+            )[1] is None)
+            for option in options
+        ):
+            return Risk("auto", ("targeted pytest command in sandbox",))
+    return Risk("approve", ("check command may have side effects",))

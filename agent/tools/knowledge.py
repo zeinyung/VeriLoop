@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from agent.checks import ProposedCheck
 from agent.errors import ToolError
 from agent.memory.manual import submit_agent_candidate
 from agent.memory.openviking_backend import RecallSignal
@@ -146,6 +147,19 @@ def remember(ctx: ToolContext, args: RememberArgs) -> str:
             run_id=ctx.run_id,
         )
     return f"memory candidate {candidate.candidate_id} pending explicit approval"
+
+
+class ProposeGoalChecksArgs(BaseModel):
+    checks: list[ProposedCheck] = Field(min_length=1)
+
+
+@registry.register(ProposeGoalChecksArgs)
+def propose_goal_checks(ctx: ToolContext, args: ProposeGoalChecksArgs) -> str:
+    """提议原始任务的验收要求和可选 argv；仅保存提议，不执行或确认。"""
+    ctx.scratch["proposed_checks"] = [
+        check.model_dump(mode="json", exclude_defaults=True) for check in args.checks
+    ]
+    return "acceptance checks proposed; waiting for user confirmation before execution"
 
 
 class SubmitArgs(BaseModel):

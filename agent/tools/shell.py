@@ -12,7 +12,7 @@ import shlex
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from pydantic import BaseModel, Field
 
@@ -37,6 +37,31 @@ BLOCKED_GIT = {"push", "remote", "clone", "fetch", "pull", "config", "clean"}
 MAX_OUTPUT = 12_000
 
 
+def git_subcommand(argv: list[str], workspace: Path | None = None) -> str:
+    """Accept only the known safe global -C form before inspecting the operation."""
+    index = 1
+    root = workspace.resolve() if workspace is not None else None
+    directory = root
+    while index < len(argv) and argv[index] == "-C":
+        if index + 1 >= len(argv):
+            raise ToolError("incomplete git -C option")
+        operand = argv[index + 1]
+        path = Path(operand)
+        if (
+            not operand or operand.startswith("-") or path.is_absolute()
+            or PureWindowsPath(operand).drive or ".." in path.parts
+        ):
+            raise ToolError("git -C directory must stay within the workspace")
+        if directory is not None:
+            directory = (directory / path).resolve()
+            if root is not None and not directory.is_relative_to(root):
+                raise ToolError("git -C directory must stay within the workspace")
+        index += 2
+    if index >= len(argv) or argv[index].startswith("-"):
+        raise ToolError("unknown or incomplete git global option")
+    return argv[index].casefold()
+
+
 class RunCommandArgs(BaseModel):
     command: str = Field(description="Command line to run, e.g. 'pytest -q tests/test_x.py'")
     timeout: int | None = Field(default=None, description="Seconds before the command is killed")
@@ -49,7 +74,7 @@ def run_command(ctx: ToolContext, args: RunCommandArgs) -> str:
     不使用 Shell，因此管道、重定向和 `&&` 均不可用；每次调用只运行一条命令。
     仅允许执行固定白名单中的程序。
     """
-    argv = _parse(args.command)
+    argv = _parse(args.command, workspace=ctx.workspace.root)
     timeout = args.timeout or ctx.settings.shell_timeout
     return _execute(argv, ctx, timeout, label=args.command)
 
@@ -79,7 +104,7 @@ class RunTestsArgs(BaseModel):
 def run_tests(ctx: ToolContext, args: RunTestsArgs) -> str:
     """在工作区中运行 pytest 并返回摘要。
 
-    只有此工具返回测试通过，任务才算完成；如果没有测试，应先编写测试。
+    此调用用于探索验证；完成门只接受可信或已确认检查的独立执行证据。
     """
     argv = [sys.executable, "-m", "pytest", "-q", "--no-header"]
     if args.target:
@@ -91,7 +116,7 @@ def run_tests(ctx: ToolContext, args: RunTestsArgs) -> str:
 # --------------------------------------------------------------------------
 
 
-def _parse(command: str) -> list[str]:
+def _parse(command: str, *, workspace: Path | None = None) -> list[str]:
     try:
         argv = shlex.split(command)
     except ValueError as exc:
@@ -120,14 +145,16 @@ def _parse(command: str) -> list[str]:
             execution_attempted=False,
             stable_fields={"condition": "executable_not_allowed", "executable": exe},
         )
-    if exe == "git" and len(argv) > 1 and argv[1] in BLOCKED_GIT:
-        raise ToolError(
-            f"`git {argv[1]}` is blocked inside the sandbox",
-            error_type="policy_denied",
-            recoverability="stop",
-            execution_attempted=False,
-            stable_fields={"condition": "git_operation_blocked", "operation": argv[1]},
-        )
+    if exe == "git":
+        operation = git_subcommand(argv, workspace)
+        if operation in BLOCKED_GIT:
+            raise ToolError(
+                f"`git {operation}` is blocked inside the sandbox",
+                error_type="policy_denied",
+                recoverability="stop",
+                execution_attempted=False,
+                stable_fields={"condition": "git_operation_blocked", "operation": operation},
+            )
     return argv
 
 

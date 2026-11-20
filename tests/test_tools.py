@@ -137,6 +137,12 @@ def test_shell_blocks_dangerous_git_subcommands(ctx):
     assert "blocked" in result.error
 
 
+def test_shell_blocks_git_push_after_global_directory(ctx):
+    result = registry.invoke(call("run_command", command="git -C . push origin main"), ctx)
+    assert result.ok is False
+    assert "blocked" in result.error
+
+
 def test_run_python_executes_against_the_workspace(ctx):
     ctx.workspace.write("solution.py", "def double(n):\n    return n * 2\n")
     result = registry.invoke(
@@ -156,6 +162,32 @@ def test_submit_rejects_artifacts_that_do_not_exist(ctx):
     )
     assert result.ok is False
     assert "do not exist" in result.error
+
+
+def test_propose_goal_checks_only_records_untrusted_suggestion(ctx):
+    command = ["python", "-m", "pytest", "tests/test_cart.py"]
+    result = registry.invoke(call(
+        "propose_goal_checks",
+        checks=[{"requirement": "Cart totals are correct", "command": command,
+                 "coverage": "The cart unit tests exercise totals"}],
+    ), ctx)
+    assert result.ok
+    assert ctx.scratch["proposed_checks"] == [
+        {"requirement": "Cart totals are correct", "command": command,
+         "coverage": "The cart unit tests exercise totals"}
+    ]
+    assert "check_outputs" not in ctx.scratch
+
+
+@pytest.mark.parametrize("command", [[], [""], ["python", "\x00"]])
+def test_proposal_rejects_invalid_argv(ctx, command):
+    result = registry.invoke(call(
+        "propose_goal_checks",
+        checks=[{"requirement": "Run tests", "command": command,
+                 "coverage": "Tests check behavior"}],
+    ), ctx)
+    assert not result.ok
+    assert "proposed_checks" not in ctx.scratch
 
 
 def test_submit_records_the_result(ctx):

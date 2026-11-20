@@ -311,3 +311,49 @@ def test_fake_cli_can_resume_its_explicit_workspace_outside_api_roots(
     assert result["status"] == "succeeded"
     assert seen == {"allowed_roots": None, "workspace": outside.resolve(),
                     "project": None}
+
+
+def test_checklist_edit_and_wait_time_reach_only_the_pending_confirmation(
+    client, tmp_path, monkeypatch,
+):
+    import importlib
+    from types import SimpleNamespace
+
+    from agent.types import RunStatus
+
+    module = importlib.import_module("server.app")
+    seen = {}
+    pending = {
+        "task": "Check behavior", "workspace": str(tmp_path), "run_id": "run_checks",
+        "kind": "checklist_confirmation", "wait_started_at": 123.0,
+    }
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, task, *, run_id, workspace, project, bus, resume):
+            seen.update(resume)
+            return SimpleNamespace(status=RunStatus.ACTING)
+
+    monkeypatch.setattr(module, "Agent", FakeAgent)
+    monkeypatch.setattr(module, "get_approval", lambda settings, approval_id: pending)
+    edited = [{"requirement": "Run focused test",
+               "command": ["python", "-m", "pytest", "tests/test_one.py"],
+               "coverage": "Checks the changed behavior"}]
+    module.resolve_approval(
+        get_settings(), "run_checks:checks-abc",
+        module.ApprovalDecision(approved=True, checks=edited),
+        enforce_allowed_roots=False,
+    )
+    assert seen["approval_id"] == "run_checks:checks-abc"
+    assert seen["wait_started_at"] == 123.0
+    assert seen["checks"] == edited
+
+    pending["kind"] = "check_execution_approval"
+    with pytest.raises(ValueError, match="only for checklist"):
+        module.resolve_approval(
+            get_settings(), "run_checks:confirmed_abc",
+            module.ApprovalDecision(approved=True, checks=edited),
+            enforce_allowed_roots=False,
+        )

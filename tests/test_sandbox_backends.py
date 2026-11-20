@@ -9,9 +9,13 @@ from pathlib import Path
 
 import pytest
 
+from agent.graph.protected_tests import ProtectedTests
+from agent.graph.verification import CheckSpec, run_check
 from agent.sandbox.base import ExecutionRequest, SandboxBackend
 from agent.sandbox.docker import DockerBackend
 from agent.sandbox.local import LocalBackend
+from agent.tools.registry import ToolContext
+from agent.tools.sandbox import Workspace
 
 
 def _docker_ready() -> bool:
@@ -48,6 +52,68 @@ DOCKER_AVAILABLE = _docker_ready() and _image_ready()
 requires_docker = pytest.mark.skipif(
     not DOCKER_AVAILABLE, reason="docker 或 aca-sandbox:latest 镜像不可用"
 )
+
+
+@requires_docker
+def test_harness_pytest_report_is_readable_from_docker(tmp_path, settings) -> None:
+    workspace = Workspace(tmp_path / "acceptance")
+    workspace.write("test_sample.py", "def test_ok():\n    assert 2 + 2 == 4\n")
+    ctx = ToolContext(
+        workspace=workspace,
+        settings=settings.model_copy(update={"sandbox": "docker"}),
+        run_id="docker-check-report",
+        memory=None,
+    )
+    check = CheckSpec(
+        check_id="required_tests",
+        name="Required tests",
+        tool="run_tests",
+        command_template=["python", "-m", "pytest", "-q", "test_sample.py"],
+        source="task_meta",
+    )
+    try:
+        result = run_check(check, ctx, workspace_version=0, files_digest="a" * 64)
+    finally:
+        backend = ctx.scratch.get("sandbox_backend")
+        if backend is not None:
+            backend.stop()
+    assert result.sandbox == "docker"
+    assert result.status == "passed"
+    assert result.executed_count == 1
+    assert result.passed_count == 1
+
+
+@requires_docker
+def test_protected_pytest_snapshot_runs_readonly_in_docker(tmp_path, settings) -> None:
+    workspace = Workspace(tmp_path / "protected-acceptance")
+    workspace.write("solution.py", "VALUE = 42\n")
+    workspace.write(
+        "test_sample.py",
+        "def test_ok():\n    from solution import VALUE\n    assert VALUE == 42\n",
+    )
+    ctx = ToolContext(
+        workspace=workspace,
+        settings=settings.model_copy(update={"sandbox": "docker"}),
+        run_id="docker-protected-check",
+        memory=None,
+    )
+    check = CheckSpec(
+        check_id="required_tests",
+        name="Required tests",
+        tool="run_tests",
+        command_template=["python", "-m", "pytest", "-q", "test_sample.py"],
+        source="task_meta",
+        protected_inputs=["test_sample.py"],
+    )
+    protected = ProtectedTests(workspace.root, ["test_sample.py"])
+    result = run_check(
+        check, ctx, workspace_version=0, files_digest="a" * 64,
+        protected_tests=protected,
+    )
+    assert result.sandbox == "docker"
+    assert result.isolation == "readonly"
+    assert result.status == "passed"
+    assert result.passed_count == 1
 
 
 def test_local_backend_satisfies_sandbox_protocol() -> None:

@@ -658,7 +658,9 @@ def approvals_show(approval_id: str) -> None:
     console.print_json(data=item)
 
 
-def _decide_approval(approval_id: str, approved: bool, reason: str) -> None:
+def _decide_approval(
+    approval_id: str, approved: bool, reason: str, checks_file: Path | None = None,
+) -> None:
     from agent.memory.store import build_memory_store
     from agent.rag.retriever import build_retriever
     from server.app import ApprovalDecision, resolve_approval
@@ -666,9 +668,18 @@ def _decide_approval(approval_id: str, approved: bool, reason: str) -> None:
     settings = get_settings()
     memory = build_memory_store(settings)
     retriever = build_retriever(settings)
+    checks = None
+    if checks_file is not None:
+        try:
+            checks = json.loads(checks_file.read_text(encoding="utf-8"))
+            if not isinstance(checks, list):
+                raise ValueError("checklist JSON must be an array")
+        except (OSError, ValueError) as exc:
+            raise typer.BadParameter(f"invalid checklist file: {exc}") from exc
     try:
         outcome = resolve_approval(
-            settings, approval_id, ApprovalDecision(approved=approved, reason=reason),
+            settings, approval_id,
+            ApprovalDecision(approved=approved, reason=reason, checks=checks),
             memory=memory, retriever=retriever, enforce_allowed_roots=False,
         )
     except ValueError as exc:
@@ -680,9 +691,10 @@ def _decide_approval(approval_id: str, approved: bool, reason: str) -> None:
 
 @approvals_app.command("approve")
 def approvals_approve(approval_id: str,
-                      reason: str = typer.Option("approved by reviewer", "--reason")) -> None:
+                      reason: str = typer.Option("approved by reviewer", "--reason"),
+                      checks_file: Path | None = typer.Option(None, "--checks-file")) -> None:
     """Approve and resume the selected tool call."""
-    _decide_approval(approval_id, True, reason)
+    _decide_approval(approval_id, True, reason, checks_file)
 
 
 @approvals_app.command("deny")

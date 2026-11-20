@@ -22,19 +22,22 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
-from agent.errors import SandboxViolation, ToolError
+from agent.checks import CheckOutcome, ProposedCheck, ReviewRecord, ReviewVerdict, checks_digest
+from agent.errors import LLMError, SandboxViolation, StructuredOutputError, ToolError
 from agent.graph.protected_tests import ProtectedTests, discover_test_inputs, is_pytest_command
 from agent.observability.events import EventType
+from agent.policy.risk import RiskPolicy, classify_argv
 from agent.tools.registry import ToolContext
 from agent.tools.shell import _execute_result
-from agent.types import Observation, RunStatus, StepStatus, ToolResult, new_id
+from agent.types import Observation, RunStatus, StepStatus, ToolResult, Usage, new_id
 from agent.workspace.protected import ProtectedPaths
 from agent.workspace.watcher import WorkspaceChange, WorkspaceWatcher
 
@@ -43,6 +46,10 @@ if TYPE_CHECKING:
     from agent.memory.runtime import MemoryRuntime
 
 log = logging.getLogger(__name__)
+
+READ_EVIDENCE_TOOLS = frozenset({
+    "list_dir", "read_file", "find_files", "grep", "search_knowledge", "recall",
+})
 
 
 def _set_descriptor_lock(descriptor: int, *, acquire: bool) -> None:
@@ -183,7 +190,7 @@ class CheckSpec(BaseModel):
     name: str
     tool: str
     command_template: list[str] = Field(min_length=1)
-    source: Literal["repo_config", "task_meta", "planner"]
+    source: Literal["repo_config", "task_meta", "planner", "user_confirmed"]
     required: bool = True
     protected_inputs: list[str] = Field(default_factory=list)
     coverage: list[str] = Field(default_factory=list)
@@ -470,13 +477,16 @@ def run_check(
     workspace_version: int,
     files_digest: str,
     protected_tests: ProtectedTests | None = None,
+    timeout: float | None = None,
 ) -> VerificationResult:
     """执行可信模板，并记录 G9 隔离事实；启动基线只能由调用方提前冻结。"""
     if protected_tests is not None and protected_tests.applicable:
         with protected_tests.execution(spec.command_template, ctx) as protected:
             actual = spec.model_copy(update={"command_template": protected.command})
-            result = _run_check(actual, ctx, workspace_version=workspace_version,
-                                files_digest=files_digest)
+            result = _run_check(
+                actual, protected.context or ctx, workspace_version=workspace_version,
+                files_digest=files_digest, timeout=timeout,
+            )
         result.isolation = protected.isolation
         result.protection_issues = protected.issues
         result.protection_notes = protected.notes
@@ -487,7 +497,7 @@ def run_check(
             )
     else:
         result = _run_check(spec, ctx, workspace_version=workspace_version,
-                            files_digest=files_digest)
+                            files_digest=files_digest, timeout=timeout)
     if ctx.events is not None:
         # 原有 Windows trace 调用方可能按系统编码读取；诊断标签用 ASCII，
         # 证据及验收报告仍保留中文原文，不改事件总线/TraceWriter 的编码契约。
@@ -512,11 +522,12 @@ def run_check(
 
 def _run_check(
     spec: CheckSpec, ctx: ToolContext, *, workspace_version: int, files_digest: str,
+    timeout: float | None = None,
 ) -> VerificationResult:
     """执行程序提供的检查模板；不注册为 Agent 工具，也不接收自拼命令结果。
 
     版本及摘要由调用方提供，本入口不判定完成或证据新鲜度。pytest 报告在工作区外
-    创建并读取后清理；其它命令只按实际进程退出码记录 command 类检查。
+    创建；Docker 从容器临时目录读取，其它后端从主机临时目录读取。
     """
     command = list(spec.command_template)
     is_pytest = is_pytest_command(command)
@@ -526,6 +537,10 @@ def _run_check(
     skipped: set[str] = set()
     with tempfile.TemporaryDirectory(prefix="aca-check-") as directory:
         report = Path(directory).resolve() / "pytest.xml"
+        report_path = (
+            f"/tmp/{Path(directory).name}.xml"
+            if ctx.settings.sandbox == "docker" else str(report)
+        )
         if report.is_relative_to(ctx.workspace.root.resolve()):
             raise ToolError("harness reports must be stored outside the workspace")
         if is_pytest:
@@ -536,16 +551,26 @@ def _run_check(
             command[position:position] = [
                 "-p",
                 "no:cacheprovider",
-                "--junitxml=" + str(report),
+                "--junitxml=" + report_path,
                 "-o",
                 "junit_family=xunit1",
             ]
-        execution = _execute_result(command, ctx, max(ctx.settings.shell_timeout, 120))
+        execution = _execute_result(
+            command, ctx, timeout if timeout is not None else max(ctx.settings.shell_timeout, 120)
+        )
         if execution.exit_code is None:
             raise ToolError(execution.blocked_reason or "check process has no exit code")
         if is_pytest:
             try:
-                report_text = report.read_text(encoding="utf-8")
+                if execution.backend == "docker":
+                    if execution.timed_out:
+                        raise ValueError("pytest timed out before its report could be read")
+                    fetched = _execute_result(["cat", report_path], ctx, 10)
+                    if fetched.exit_code != 0:
+                        raise ValueError("container pytest report is unavailable")
+                    report_text = fetched.stdout
+                else:
+                    report_text = report.read_text(encoding="utf-8")
                 passed, failed, skipped = _parse_pytest_report(report_text)
             except (OSError, ET.ParseError, ValueError) as exc:
                 log.warning("check %s has no usable pytest report: %s", spec.check_id, exc)
@@ -634,24 +659,28 @@ def _parse_pytest_report(report_text: str) -> tuple[set[str], set[str], set[str]
 def build_required_checks(
     root: Path,
     task_checks: list[CheckSpec] | None = None,
+    *,
+    include_repo_pytest: bool = False,
+    python_executable: str = sys.executable,
 ) -> list[CheckSpec]:
-    """从仓库 pytest 入口和调用方任务元数据生成集合；不读取模型计划。
+    """从可信调用方输入生成集合；固定评测可显式要求仓库 pytest。
 
-    仓库存在 tests/、根目录测试文件或 pyproject 的 pytest 配置时，使用固定 pytest
-    argv；任务检查是显式传入的可信输入，不能覆盖或放宽同 ID 的仓库检查。
+    普通运行不自动要求全量 pytest；任务检查不能覆盖同 ID 的固定评测检查。
     """
+    checks: dict[str, CheckSpec] = {}
     pytest_config = False
     project = root / "pyproject.toml"
-    if project.is_file():
+    if include_repo_pytest and project.is_file():
         with project.open("rb") as stream:
             pytest_config = "pytest" in tomllib.load(stream).get("tool", {})
-    checks: dict[str, CheckSpec] = {}
-    if (root / "tests").is_dir() or any(root.glob("test_*.py")) or pytest_config:
+    if include_repo_pytest and (
+        (root / "tests").is_dir() or any(root.glob("test_*.py")) or pytest_config
+    ):
         checks["required_unit_tests"] = CheckSpec(
             check_id="required_unit_tests",
             name="Repository pytest",
             tool="run_tests",
-            command_template=[sys.executable, "-m", "pytest", "-q"],
+            command_template=[python_executable, "-m", "pytest", "-q"],
             source="repo_config",
             protected_inputs=discover_test_inputs(root),
         )
@@ -667,6 +696,39 @@ def build_required_checks(
     return list(checks.values())
 
 
+def capture_protected_tests(
+    root: Path, checks: list[CheckSpec], task_meta: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Freeze all task-start test inputs before the first graph invocation."""
+    metadata = dict(task_meta or {})
+    baseline = metadata.get("baseline_dir")
+    if baseline is not None and not isinstance(baseline, (str, Path)):
+        raise ToolError("task baseline_dir must be a path")
+    allow_edits = metadata.get("allow_test_edits", False)
+    if not isinstance(allow_edits, bool):
+        raise ToolError("task allow_test_edits must be boolean")
+    initial_inputs = discover_test_inputs(root)
+    protected = {
+        check.check_id: ProtectedTests(
+            root,
+            check.protected_inputs or (
+                initial_inputs if is_pytest_command(check.command_template) else []
+            ),
+            baseline_dir=Path(baseline) if baseline is not None else None,
+            allow_test_edits=allow_edits,
+        ).snapshot()
+        for check in checks if check.source in {"repo_config", "task_meta"}
+    }
+    return {
+        "base": protected,
+        "dynamic": ProtectedTests(
+            root, initial_inputs,
+            baseline_dir=Path(baseline) if baseline is not None else None,
+            allow_test_edits=allow_edits,
+        ).snapshot(),
+    }
+
+
 class CompletionGate:
     """持有独立可信集合；只有此模块能把运行置为完成及成功。
 
@@ -678,38 +740,171 @@ class CompletionGate:
         self, ctx: ToolContext, checks: list[CheckSpec], *,
         task_meta: dict[str, object] | None = None,
         memory_runtime: MemoryRuntime | None = None,
+        reviewer: Callable[
+            [AgentState, list[ProposedCheck]], tuple[ReviewVerdict, Usage]
+        ] | None = None,
+        protected_snapshot: dict[str, object] | None = None,
     ) -> None:
         self.ctx = ctx
         self.memory_runtime = memory_runtime
-        self._checks = tuple(
+        self.reviewer = reviewer
+        self._confirmed_checks: list[ProposedCheck] = []
+        self._confirmed_digest: str | None = None
+        self._base_checks = tuple(
             check.model_copy(deep=True)
             for check in checks
             if check.source in {"repo_config", "task_meta"}
         )
+        self._checks = self._base_checks
         if len({check.check_id for check in self._checks}) != len(self._checks):
             raise ToolError("duplicate required check ID")
         self.paths = ProtectedPaths(ctx.workspace.root)
-        # graph 在 invoke 前构造，早于任何模型/工具；无需在 loop 增加第二个快照时点。
-        metadata = dict(task_meta or {})
-        baseline = metadata.get("baseline_dir")
-        if baseline is not None and not isinstance(baseline, (str, Path)):
-            raise ToolError("task baseline_dir must be a path")
-        allow_edits = metadata.get("allow_test_edits", False)
-        if not isinstance(allow_edits, bool):
-            raise ToolError("task allow_test_edits must be boolean")
+        frozen = (
+            protected_snapshot if protected_snapshot is not None
+            else capture_protected_tests(ctx.workspace.root, list(self._base_checks), task_meta)
+        )
+        base = frozen.get("base")
+        if (
+            not isinstance(base, dict)
+            or set(base) != {check.check_id for check in self._base_checks}
+        ):
+            raise ToolError("trusted protected test snapshot does not match required checks")
         self._protected = {
-            check.check_id: ProtectedTests(
-                ctx.workspace.root,
-                check.protected_inputs or (
-                    discover_test_inputs(ctx.workspace.root)
-                    if is_pytest_command(check.command_template) else []
-                ),
-                baseline_dir=Path(baseline) if baseline is not None else None,
-                allow_test_edits=allow_edits,
-            )
-            for check in self._checks
+            check_id: ProtectedTests.from_snapshot(ctx.workspace.root, value)
+            for check_id, value in base.items()
         }
+        self._dynamic_protected_snapshot = frozen.get("dynamic")
+        ProtectedTests.from_snapshot(ctx.workspace.root, self._dynamic_protected_snapshot)
         self._issued_commands: dict[str, tuple[str, tuple[str, ...]]] = {}
+
+    def use_confirmed_checks(
+        self, checks: list[ProposedCheck], digest: str | None,
+    ) -> None:
+        """Rebuild executable checks from checkpointed user confirmation."""
+        if checks and digest != checks_digest(self.ctx.run_id, checks):
+            raise ToolError("confirmed checklist digest differs from its content or run")
+        self._confirmed_checks = list(checks)
+        self._confirmed_digest = digest
+        dynamic = [
+            CheckSpec(
+                check_id=f"confirmed_{digest[:16]}_{index}",
+                name=check.requirement,
+                tool="run_check",
+                command_template=list(check.command),
+                source="user_confirmed",
+                coverage=[check.requirement, check.coverage],
+            )
+            for index, check in enumerate(checks)
+            if check.command is not None and digest is not None
+        ]
+        self._checks = (*self._base_checks, *dynamic)
+        self._protected = {
+            key: value for key, value in self._protected.items()
+            if key in {check.check_id for check in self._base_checks}
+        }
+        for check in dynamic:
+            self._protected[check.check_id] = ProtectedTests.from_snapshot(
+                self.ctx.workspace.root,
+                self._dynamic_protected_snapshot if is_pytest_command(check.command_template)
+                else ProtectedTests(self.ctx.workspace.root, []).snapshot(),
+            )
+
+    def _authorize_confirmed_check(self, check: CheckSpec) -> None:
+        policy = RiskPolicy(
+            timeout_threshold_s=self.ctx.settings.shell_timeout,
+            disk_quota_bytes=self.ctx.settings.max_file_bytes,
+            sensitive_files_masked=not bool(self.ctx.workspace.sensitive_files()),
+        )
+        risk = classify_argv(
+            check.command_template, self.ctx.workspace.root, policy,
+            sandbox=self.ctx.settings.sandbox,
+        )
+        if risk.level == "deny":
+            raise ToolError("check execution denied: " + "; ".join(risk.reasons))
+        if risk.level != "approve":
+            return
+        call_id = check.check_id
+        approval_id = f"{self.ctx.run_id}:{call_id}"
+        response = interrupt({
+            "kind": "check_execution_approval", "call_id": call_id,
+            "tool": "run_check", "args": {"argv": check.command_template},
+            "risk": {"level": risk.level, "reasons": list(risk.reasons)},
+            "expires_at": time.time() + self.ctx.settings.approval_timeout_s,
+        })
+        if (
+            not isinstance(response, dict)
+            or response.get("approved") is not True
+            or response.get("approval_id") != approval_id
+            or not isinstance(response.get("expires_at"), (int, float))
+            or time.time() >= response["expires_at"]
+        ):
+            raise ToolError("check execution approval denied, expired, or mismatched")
+
+    def _check_intent_path(self) -> Path:
+        suffix = hashlib.sha256(self.ctx.run_id.encode("utf-8")).hexdigest()
+        return self.ctx.settings.trace_dir / f"check-intents-{suffix}.jsonl"
+
+    def _check_intent(self, key: str) -> tuple[bool, VerificationResult | None]:
+        path = self._check_intent_path()
+        if not path.exists():
+            return False, None
+        started = False
+        completed = None
+        try:
+            with path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    record = json.loads(line)
+                    if record.get("key") != key:
+                        continue
+                    if record.get("phase") == "pre":
+                        started, completed = True, None
+                    elif record.get("phase") == "post":
+                        completed = VerificationResult.model_validate(record["evidence"])
+        except (OSError, ValueError, KeyError) as exc:
+            raise ToolError(f"cannot recover check execution intent: {exc}") from exc
+        return started, completed
+
+    def _append_check_intent(self, record: dict[str, object]) -> None:
+        path = self._check_intent_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError as exc:
+            raise ToolError(f"cannot persist check execution intent: {exc}") from exc
+
+    def _run_confirmed_check(
+        self, check: CheckSpec, state: AgentState, timeout: float,
+    ) -> tuple[VerificationResult, bool]:
+        candidate = state.get("submission")
+        if candidate is None:
+            raise ToolError("confirmed check requires a submitted candidate")
+        key = hashlib.sha256(json.dumps([
+            self.ctx.run_id, check.check_id, check.command_template,
+            candidate.get("snapshot_digest"), candidate.get("snapshot_version"),
+        ], ensure_ascii=False).encode("utf-8")).hexdigest()
+        started, completed = self._check_intent(key)
+        if completed is not None:
+            if completed.check_id != check.check_id or not self._matches(check, completed):
+                raise ToolError("recorded check does not match the confirmed command")
+            return completed, True
+        if started:
+            raise ToolError("check execution has an uncertain prior outcome; no automatic retry")
+        self._authorize_confirmed_check(check)
+        self._append_check_intent({"key": key, "phase": "pre"})
+        item = run_check(
+            check, self.ctx,
+            workspace_version=state["workspace_version"],
+            files_digest=state["workspace_digest"],
+            protected_tests=self._protected[check.check_id],
+            timeout=timeout,
+        )
+        self._append_check_intent({
+            "key": key, "phase": "post", "evidence": item.model_dump(mode="json"),
+        })
+        return item, False
 
     @property
     def required_checks(self) -> list[CheckSpec]:
@@ -723,9 +918,18 @@ class CompletionGate:
         report_options = [arg for arg in command if arg.startswith("--junitxml=")]
         if result.kind is VerificationKind.TESTS and len(report_options) == 1:
             report_option = report_options[0]
-            report = Path(report_option.split("=", 1)[1])
-            if not report.is_absolute() or report.is_relative_to(self.paths.root):
-                return False
+            report_value = report_option.split("=", 1)[1]
+            if result.sandbox == "docker":
+                posix_report = PurePosixPath(report_value)
+                if (
+                    posix_report.parent != PurePosixPath("/tmp")
+                    or not posix_report.name.startswith("aca-check-")
+                ):
+                    return False
+            else:
+                host_report = Path(report_value)
+                if not host_report.is_absolute() or host_report.is_relative_to(self.paths.root):
+                    return False
             extra = ["-p", "no:cacheprovider", report_option, "-o", "junit_family=xunit1"]
             for position in range(len(command) - len(extra) + 1):
                 if command[position : position + len(extra)] == extra:
@@ -775,6 +979,102 @@ class CompletionGate:
                 issues.append("protected tests need harness isolation evidence")
         return list(dict.fromkeys(issues))
 
+    @staticmethod
+    def _read_only_delivery(state: AgentState) -> bool:
+        """A completed read with an unchanged start snapshot needs no code command."""
+        plan = state.get("plan")
+        return bool(
+            state.get("initial_workspace_files") is not None
+            and state.get("initial_workspace_files") == state.get("workspace_files")
+            and state.get("successful_reads", 0) > 0
+            and not state.get("successful_write_tool", False)
+            and not state.get("code_tool_used", False)
+            and not state.get("artifacts")
+            and plan is not None
+            and plan.verification_intent == "read_only"
+            and plan.steps
+            and all(step.expected_tool in READ_EVIDENCE_TOOLS | {"submit_result"}
+                    for step in plan.steps)
+        )
+
+    def _review_needed(self) -> bool:
+        return any(check.command is None or check.review_required
+                   for check in self._confirmed_checks)
+
+    def _review_passed(self, state: AgentState) -> bool:
+        record = state.get("review")
+        submission = state.get("submission")
+        if not isinstance(record, ReviewRecord) or submission is None:
+            return False
+        verdict = record.verdict
+        return bool(
+            record.checklist_digest == self._confirmed_digest
+            and record.workspace_digest == state.get("workspace_digest")
+            and record.submission_digest == submission.get("snapshot_digest")
+            and verdict.task_covered
+            and len(verdict.items) == len(self._confirmed_checks)
+            and all(
+                item.requirement == check.requirement
+                and item.passed and item.evidence.strip()
+                for item, check in zip(verdict.items, self._confirmed_checks, strict=True)
+            )
+        )
+
+    def _checklist_outcomes(self, state: AgentState) -> list[CheckOutcome]:
+        """Report each confirmed requirement from the gate's current evidence."""
+        record = state.get("review")
+        submission = state.get("submission")
+        review_valid = (
+            isinstance(record, ReviewRecord)
+            and record.checklist_digest == self._confirmed_digest
+            and record.workspace_digest == state.get("workspace_digest")
+            and submission is not None
+            and record.submission_digest == submission["snapshot_digest"]
+            and len(record.verdict.items) == len(self._confirmed_checks)
+        )
+        outcomes: list[CheckOutcome] = []
+        for index, proposal in enumerate(self._confirmed_checks):
+            command_status: Literal["passed", "failed", "not_run"] | None = None
+            exit_code = None
+            evidence_id = None
+            if proposal.command is not None and self._confirmed_digest is not None:
+                check_id = f"confirmed_{self._confirmed_digest[:16]}_{index}"
+                check = next(item for item in self._checks if item.check_id == check_id)
+                evidence = self._latest(state, check)
+                command_status = (
+                    "passed" if self._passed(state, check)
+                    else "failed" if evidence is not None else "not_run"
+                )
+                if evidence is not None:
+                    exit_code = evidence.exit_code
+                    evidence_id = evidence.id
+            review_status: Literal["passed", "failed", "not_run"] | None = None
+            review_evidence = None
+            if proposal.command is None or proposal.review_required:
+                review_status = "not_run"
+                if review_valid and isinstance(record, ReviewRecord):
+                    item = record.verdict.items[index]
+                    review_evidence = item.evidence
+                    review_status = (
+                        "passed" if record.verdict.task_covered
+                        and item.requirement == proposal.requirement
+                        and item.passed and item.evidence.strip()
+                        else "failed"
+                    )
+            outcomes.append(CheckOutcome(
+                requirement=proposal.requirement,
+                command=proposal.command,
+                coverage=proposal.coverage,
+                command_status=command_status,
+                exit_code=exit_code,
+                evidence_id=evidence_id,
+                review_status=review_status,
+                review_evidence=review_evidence,
+                unmet=(command_status not in (None, "passed")
+                       or review_status not in (None, "passed")),
+            ))
+        return outcomes
+
     def decide(self, state: AgentState) -> CompletionDecision:
         """忽略计划声明和 state 中被改写的检查集合，逐条判定当前证据。"""
         required = [check for check in self._checks if check.required]
@@ -799,26 +1099,22 @@ class CompletionGate:
             or any(not result.ok for result in state.get("last_results", []))
         ):
             reasons.append("G1: the plan is incomplete or the run was aborted")
-        if not required:
+        read_only = not required and self._read_only_delivery(state)
+        if not required and not read_only:
             reasons.append("G2: no trusted required checks declared")
         if missing:
             reasons.append(
                 "G2/G4/G5: missing, failed, invalid or stale checks: " + ", ".join(missing)
             )
+        review_missing = self._review_needed() and not self._review_passed(state)
+        if review_missing:
+            reasons.append("G2: known checklist evidence gap needs a passing independent review")
         for check in required:
             issues = self._g9_issues(check, self._latest(state, check))
             if issues:
                 reasons.append(f"G9: {check.check_id}: " + "; ".join(issues))
-        needs_submission = bool(
-            plan
-            and any(
-                step.expected_tool == "submit_result" or "submit_result" in step.description.lower()
-                for step in plan.steps
-            )
-        )
-        submitted = bool(state.get("submission") or self.ctx.scratch.get("submitted"))
-        if needs_submission and not submitted:
-            reasons.append("G6: the plan requires an actual successful submit_result call")
+        if state.get("submission") is None:
+            reasons.append("G6: a successful submit_result candidate is required")
         for artifact in state.get("artifacts", []):
             try:
                 path = self.paths.require_protected(artifact)
@@ -826,10 +1122,11 @@ class CompletionGate:
                     raise ToolError(f"artifact is not a regular file: {artifact}")
             except (SandboxViolation, ToolError, OSError) as exc:
                 reasons.append(f"G8: {exc}")
-        allowed, partial = not reasons, bool(passed and missing)
+        allowed, partial = not reasons, bool(passed and (missing or review_missing))
         return CompletionDecision(
             allowed=allowed,
-            status="verified" if allowed else "executed_only" if partial else "unverified",
+            status=("unverified" if read_only else "verified") if allowed
+            else "executed_only" if partial else "unverified",
             reasons=reasons,
             evidence_ids=[
                 item.id
@@ -876,6 +1173,7 @@ class CompletionGate:
             latest = scan_submission_workspace(self.ctx)
             current["workspace_version"] = latest.workspace_version
             current["workspace_digest"] = latest.snapshot.workspace_digest
+            current["workspace_files"] = dict(latest.snapshot.digests)
             progress = progress_from_gate(
                 state,
                 evidence=current.get("evidence", []),
@@ -957,6 +1255,8 @@ class CompletionGate:
             updates.update(AgentState(
                 workspace_version=latest.workspace_version,
                 workspace_digest=latest.snapshot.workspace_digest,
+                workspace_files=dict(latest.snapshot.digests),
+                checklist_results=self._checklist_outcomes(current),
                 completion=decision, finished=False, submission_accepted=False,
             ))
             if decision.allowed:
@@ -1004,6 +1304,7 @@ class CompletionGate:
             return AgentState(
                 workspace_version=change.workspace_version,
                 workspace_digest=change.snapshot.workspace_digest,
+                workspace_files=dict(change.snapshot.digests),
             )
 
         current = AgentState(**{**state, **refresh()})
@@ -1015,13 +1316,25 @@ class CompletionGate:
                 if not check.required or self._passed(current, check):
                     continue
                 try:
-                    item = run_check(
-                        check,
-                        self.ctx,
-                        workspace_version=current["workspace_version"],
-                        files_digest=current["workspace_digest"],
-                        protected_tests=self._protected[check.check_id],
-                    )
+                    timeout = float(max(self.ctx.settings.shell_timeout, 120))
+                    deadline = current.get("deadline_at")
+                    if deadline is not None:
+                        remaining = deadline - time.time()
+                        if remaining < 1:
+                            raise ToolError("check list exceeded the remaining task time")
+                        timeout = min(timeout, remaining)
+                    if check.source == "user_confirmed":
+                        item, recovered = self._run_confirmed_check(check, current, timeout)
+                    else:
+                        item = run_check(
+                            check,
+                            self.ctx,
+                            workspace_version=current["workspace_version"],
+                            files_digest=current["workspace_digest"],
+                            protected_tests=self._protected[check.check_id],
+                            timeout=timeout,
+                        )
+                        recovered = False
                 except ToolError as exc:
                     feedback.append(f"{check.check_id}: invalid execution: {exc}")
                     log.warning("required check %s could not run: %s", check.check_id, exc)
@@ -1029,19 +1342,56 @@ class CompletionGate:
                     self._issued_commands[item.id] = (check.check_id, tuple(item.command))
                     current["evidence"].append(item)
                     current["evidence_version"] = item.workspace_version
-                    output = self.ctx.scratch["check_outputs"][item.id]
-                    feedback.append(
-                        f"{check.check_id}: {item.status}, exit {item.exit_code}\n"
-                        + (output.stdout + "\n" + output.stderr)[-3000:]
-                    )
+                    if recovered:
+                        feedback.append(
+                            f"{check.check_id}: recovered {item.status}, exit {item.exit_code}"
+                        )
+                    else:
+                        output = self.ctx.scratch["check_outputs"][item.id]
+                        feedback.append(
+                            f"{check.check_id}: {item.status}, exit {item.exit_code}\n"
+                            + (output.stdout + "\n" + output.stderr)[-3000:]
+                        )
                 current.update(refresh())
+            if self._review_needed() and all(
+                self._passed(current, check) for check in self._checks if check.required
+            ):
+                candidate = current.get("submission")
+                if candidate is not None and self.reviewer is not None:
+                    try:
+                        deadline = current.get("deadline_at")
+                        if deadline is not None and time.time() >= deadline:
+                            raise ToolError("review exceeded the remaining task time")
+                        verdict, usage = self.reviewer(current, self._confirmed_checks)
+                        if deadline is not None and time.time() >= deadline:
+                            raise ToolError("review exceeded the remaining task time")
+                        from agent.graph.state import merge_usage
+
+                        current["usage"] = merge_usage(current, usage)
+                        current["review"] = ReviewRecord(
+                            checklist_digest=self._confirmed_digest or "",
+                            workspace_digest=current["workspace_digest"],
+                            submission_digest=candidate["snapshot_digest"],
+                            verdict=verdict,
+                        )
+                        feedback.append(
+                            "Independent review: " + (
+                                "passed" if self._review_passed(current)
+                                else "inconclusive or failed"
+                            ) + f"; {verdict.reason}"
+                        )
+                    except (LLMError, StructuredOutputError, ToolError) as exc:
+                        feedback.append(f"Independent review unavailable: {exc}")
         decision = self.decide(current)
         updates = AgentState(
             workspace_version=current["workspace_version"],
             workspace_digest=current["workspace_digest"],
+            workspace_files=current["workspace_files"],
             required_checks=self.required_checks,
             evidence=current["evidence"],
             evidence_version=current.get("evidence_version", 0),
+            review=current.get("review"),
+            usage=current.get("usage", Usage()),
             completion=decision,
             last_results=[],
             finished=False,

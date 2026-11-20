@@ -23,7 +23,7 @@ from agent.errors import StructuredOutputError
 from agent.graph.builder import build_graph
 from agent.graph.nodes import Deps
 from agent.graph.state import AgentState, initial_state
-from agent.graph.verification import CheckSpec, build_required_checks
+from agent.graph.verification import CheckSpec, build_required_checks, capture_protected_tests
 from agent.llm.base import LLMClient, build_client
 from agent.memory.openviking_backend import OpenVikingMemoryBackend
 from agent.memory.scope import memory_project
@@ -54,6 +54,7 @@ class Agent:
         tools: list[str] | None = None,
         trace: bool = True,
         allowed_roots: list[Path] | None = None,
+        _evaluation_gate_override: bool | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.llm = llm or build_client(self.settings)
@@ -63,6 +64,7 @@ class Agent:
         self.tools = tools
         self.trace = trace
         self.allowed_roots = allowed_roots
+        self._evaluation_gate_override = _evaluation_gate_override
 
     def run(
         self,
@@ -157,21 +159,68 @@ class Agent:
             checkpoint_conn = sqlite3.connect(
                 self.settings.trace_dir / "checkpoints.sqlite", check_same_thread=False,
             )
+            checkpointer = SqliteSaver(checkpoint_conn)
+            trusted_run: dict[str, Any]
+            if resume is None:
+                if checkpointer.get_tuple({"configurable": {"thread_id": run_id}}) is not None:
+                    raise ValueError("run_id already has a checkpoint; resume the existing run")
+                required_checks = build_required_checks(ws.root, task_checks)
+                trusted_run = {
+                    "version": 1,
+                    "run_id": run_id,
+                    "workspace": str(ws.root),
+                    "checks": [check.model_dump(mode="json") for check in required_checks],
+                    "protected_tests": capture_protected_tests(ws.root, required_checks),
+                }
+            else:
+                saved = checkpointer.get_tuple({"configurable": {"thread_id": run_id}})
+                snapshot = (
+                    saved.checkpoint.get("channel_values", {}).get("trusted_run")
+                    if saved is not None else None
+                )
+                if (
+                    not isinstance(snapshot, dict)
+                    or snapshot.get("version") != 1
+                    or snapshot.get("run_id") != run_id
+                    or snapshot.get("workspace") != str(ws.root)
+                    or not isinstance(snapshot.get("checks"), list)
+                    or not isinstance(snapshot.get("protected_tests"), dict)
+                ):
+                    raise ValueError("trusted initial run snapshot is missing or invalid")
+                trusted_run = snapshot
+                if task_checks is not None:
+                    raise ValueError("task checks cannot be replaced while resuming a run")
+                required_checks = [
+                    CheckSpec.model_validate(value) for value in trusted_run["checks"]
+                ]
             graph = build_graph(
-                deps, required_checks=build_required_checks(ws.root, task_checks),
-                checkpointer=SqliteSaver(checkpoint_conn),
+                deps, required_checks=required_checks,
+                evidence_gate=(
+                    True if self._evaluation_gate_override is None
+                    else self._evaluation_gate_override
+                ),
+                checkpointer=checkpointer,
+                protected_snapshot=trusted_run["protected_tests"],
             )
             final = graph.invoke(
-                initial_state(run_id, task) if resume is None else Command(resume=resume),
+                initial_state(run_id, task, trusted_run=trusted_run)
+                if resume is None else Command(resume=resume),
                 config={
                     "recursion_limit": self.settings.max_iterations * 6 + 20,
                     "configurable": {"thread_id": run_id},
                 },
             )
             if "__interrupt__" in final:
+                pending = final["__interrupt__"]
+                payload = getattr(pending[0], "value", {}) if pending else {}
+                kind = payload.get("kind") if isinstance(payload, dict) else None
+                summary = {
+                    "checklist_confirmation": "Awaiting acceptance checklist confirmation",
+                    "check_execution_approval": "Awaiting check execution approval",
+                }.get(kind if isinstance(kind, str) else "", "Awaiting tool approval")
                 result = RunResult(
                     run_id=run_id, task=task, status=RunStatus.ACTING,
-                    summary="Awaiting tool approval", started_at=started,
+                    summary=summary, started_at=started,
                 )
             else:
                 result = self._to_result(run_id, task, final, started)
@@ -245,4 +294,5 @@ class Agent:
             finished_at=time.time(),
             error=state.get("error"),
             artifacts=state.get("artifacts", []),
+            checklist=state.get("checklist_results", []),
         )

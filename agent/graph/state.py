@@ -12,6 +12,7 @@ from typing import Annotated, Any, TypedDict
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
+from agent.checks import CheckOutcome, ProposedCheck, ReviewRecord
 from agent.graph.replan_policy import ReplanTrigger
 from agent.graph.verification import (
     CheckSpec,
@@ -75,10 +76,21 @@ class AgentState(TypedDict, total=False):
 
     workspace_version: int
     workspace_digest: str
+    initial_workspace_files: dict[str, str] | None
+    workspace_files: dict[str, str]
+    successful_reads: int
+    successful_write_tool: bool
+    code_tool_used: bool
     evidence: list[VerificationResult]
     evidence_version: int
     submission: dict[str, Any] | None
     required_checks: list[CheckSpec]
+    trusted_run: dict[str, Any]
+    proposed_checks: list[ProposedCheck]
+    confirmed_checks: list[ProposedCheck]
+    confirmed_checks_digest: str | None
+    review: ReviewRecord | None
+    checklist_results: list[CheckOutcome]
     deadline_at: float | None
 
     replan_reasons: list[str]
@@ -131,7 +143,9 @@ class AgentState(TypedDict, total=False):
     finished: bool
 
 
-def initial_state(run_id: str, task: str) -> AgentState:
+def initial_state(
+    run_id: str, task: str, *, trusted_run: dict[str, Any] | None = None,
+) -> AgentState:
     return AgentState(
         run_id=run_id,
         task=task,
@@ -149,10 +163,21 @@ def initial_state(run_id: str, task: str) -> AgentState:
         history=[],
         workspace_version=0,
         workspace_digest="",
+        initial_workspace_files=None,
+        workspace_files={},
+        successful_reads=0,
+        successful_write_tool=False,
+        code_tool_used=False,
         evidence=[],
         evidence_version=0,
         submission=None,
         required_checks=[],
+        trusted_run=trusted_run or {},
+        proposed_checks=[],
+        confirmed_checks=[],
+        confirmed_checks_digest=None,
+        review=None,
+        checklist_results=[],
         deadline_at=None,
         replan_reasons=[],
         recovery_decision=None,
@@ -230,6 +255,7 @@ def plan_requires_submission(plan: Plan | None) -> bool:
 def as_dict(state: AgentState) -> dict[str, Any]:
     plan = state.get("plan")
     completion = state.get("completion")
+    review = state.get("review")
     replan_snapshot = state.get("replan_snapshot")
     return {
         "run_id": state.get("run_id"),
@@ -247,11 +273,24 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "memory_event_ids": state.get("memory_event_ids", []),
         "workspace_version": state.get("workspace_version", 0),
         "workspace_digest": state.get("workspace_digest", ""),
+        "initial_workspace_files": state.get("initial_workspace_files"),
+        "workspace_files": state.get("workspace_files", {}),
+        "successful_reads": state.get("successful_reads", 0),
+        "successful_write_tool": state.get("successful_write_tool", False),
+        "code_tool_used": state.get("code_tool_used", False),
         "evidence": [item.model_dump(mode="json") for item in state.get("evidence", [])],
         "evidence_version": state.get("evidence_version", 0),
         "submission": state.get("submission"),
         "required_checks": [item.model_dump(mode="json")
                             for item in state.get("required_checks", [])],
+        "proposed_checks": [item.model_dump(mode="json", exclude_defaults=True)
+                            for item in state.get("proposed_checks", [])],
+        "confirmed_checks": [item.model_dump(mode="json", exclude_defaults=True)
+                             for item in state.get("confirmed_checks", [])],
+        "confirmed_checks_digest": state.get("confirmed_checks_digest"),
+        "review": review.model_dump(mode="json") if review is not None else None,
+        "checklist_results": [item.model_dump(mode="json")
+                              for item in state.get("checklist_results", [])],
         "deadline_at": state.get("deadline_at"),
         "replan_reasons": state.get("replan_reasons", []),
         "recovery_decision": getattr(state.get("recovery_decision"), "value", None),

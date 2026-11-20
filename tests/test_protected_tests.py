@@ -9,10 +9,17 @@ from pathlib import Path
 
 import pytest
 
+from agent.errors import ToolError
 from agent.graph import protected_tests, verification
 from agent.graph.protected_tests import ProtectedTests
 from agent.graph.state import AgentState, initial_state
-from agent.graph.verification import CheckSpec, CompletionGate, VerificationResult
+from agent.graph.verification import (
+    CheckSpec,
+    CompletionGate,
+    VerificationResult,
+    collect_submission_candidate,
+    record_submission_candidate,
+)
 from agent.llm.scripted import ScriptedClient
 from agent.loop import Agent
 from agent.observability.events import EventBus
@@ -22,6 +29,23 @@ from agent.types import ExecutionResult, Plan, RunStatus, Step, StepStatus
 from agent.workspace.watcher import WorkspaceWatcher
 
 SOURCE = "def test_value():\n    from solution import VALUE\n    assert VALUE == 42\n"
+
+
+def test_restored_snapshot_keeps_initial_inputs_and_rejects_corruption(tmp_path):
+    root = tmp_path / "ws"
+    root.mkdir()
+    initial = root / "test_initial.py"
+    initial.write_text(
+        "def test_value():\n    assert True\n    assert 1 == 1\n", encoding="utf-8"
+    )
+    frozen = ProtectedTests(root, ["test_initial.py"]).snapshot()
+    (root / "test_added.py").write_text("def test_added():\n    assert True\n", encoding="utf-8")
+    initial.write_text("def test_value():\n    assert True\n", encoding="utf-8")
+    restored = ProtectedTests.from_snapshot(root, frozen)
+    assert any("assert count decreased" in issue for issue in restored.issues())
+    assert "test_added.py" not in frozen["initial"]
+    with pytest.raises(ToolError, match="invalid protected test snapshot"):
+        ProtectedTests.from_snapshot(root, {"initial": {"test_initial.py": "broken"}})
 
 
 def prepare(
@@ -59,6 +83,11 @@ def prepare(
 
 
 def execute(gate: CompletionGate, state: AgentState) -> tuple[AgentState, VerificationResult]:
+    record_submission_candidate(
+        gate.ctx, summary="protected test input checked", artifacts=["solution.py"],
+        confidence=1.0,
+    )
+    state.update(collect_submission_candidate(gate.ctx, state))
     result = gate.evaluate(state, execute=True, final=True)
     assert result["evidence"]
     return result, result["evidence"][-1]
@@ -257,7 +286,9 @@ def test_input_discovery_freezes_helpers_and_cannot_be_replaced_by_state(ctx: To
     ctx.workspace.write("tests/test_value.py", SOURCE)
     ctx.workspace.write("tests/helper.py", "VALUE = 1\n")
     ctx.workspace.write("conftest.py", "# fixture baseline\n")
-    checks = verification.build_required_checks(ctx.workspace.root)
+    checks = verification.build_required_checks(
+        ctx.workspace.root, include_repo_pytest=True,
+    )
     assert set(checks[0].protected_inputs) == {
         "tests/test_value.py",
         "tests/helper.py",
@@ -311,7 +342,12 @@ def test_run_fixture_existing_before_start_is_applicable_without_loop_changes(
         encoding="utf-8",
     )
     result = Agent(settings=settings, llm=ScriptedClient.demo()).run(
-        "write fizzbuzz", workspace=root
+        "write fizzbuzz", workspace=root,
+        task_checks=[CheckSpec(
+            check_id="required_unit_tests", name="Repository pytest", tool="run_tests",
+            command_template=[sys.executable, "-m", "pytest", "-q"],
+            source="task_meta",
+        )],
     )
     assert result.status is RunStatus.SUCCEEDED
     assert result.completion_status == "verified"

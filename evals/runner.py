@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import statistics
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from typing import Any
 import yaml
 
 from agent.config import get_settings
+from agent.graph.verification import build_required_checks
 from agent.llm.base import LLMResponse
 from agent.loop import Agent
 from agent.observability.events import Event, EventBus, EventType
@@ -427,13 +429,22 @@ def run_suite(
                 memory=None,
                 retriever=None,
                 trace=True,
+                _evaluation_gate_override=settings.evidence_gate,
             )
             facts = RunFacts()
             bus = EventBus()
             bus.subscribe(lambda event, sink=facts: _collect_facts(sink, event))
 
             print(f"→ {task_id}", flush=True)
-            result = agent.run(task["prompt"], workspace=workspace.root, bus=bus)
+            result = agent.run(
+                task["prompt"], workspace=workspace.root, bus=bus,
+                task_checks=build_required_checks(
+                    workspace.root, include_repo_pytest=True,
+                    python_executable=(
+                        "python" if settings.sandbox == "docker" else sys.executable
+                    ),
+                ),
+            )
             checks = [
                 run_check(spec, workspace, result) for spec in task.get("checks", [])
             ]

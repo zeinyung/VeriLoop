@@ -54,6 +54,8 @@ class PlanningNodes(ModelNode):
             schema_name="plan",
         )
         revised = self._plan_from(state["task"], output)
+        if current.verification_intent == "execute":
+            revised.verification_intent = "execute"
         revised.revision = current.revision + 1
         revised.steps = [
             s.model_copy(deep=True) for s in current.steps if s.status is StepStatus.DONE
@@ -82,6 +84,7 @@ class PlanningNodes(ModelNode):
     def _plan_from(task: str, output: PlanOutput) -> Plan:
         return Plan(
             goal=task,
+            verification_intent=output.verification_intent,
             steps=[Step(**step.model_dump()) for step in output.steps],
             assumptions=output.assumptions,
         )

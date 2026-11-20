@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import hashlib
 import json
 import logging
@@ -15,11 +16,12 @@ import tempfile
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from agent.errors import ToolError
+from agent.sandbox.docker import DockerBackend
 from agent.tools.registry import ToolContext
 from agent.tools.shell import _execute_result
 from agent.workspace.protected import ProtectedPaths
@@ -118,9 +120,10 @@ def _permissions(directory: Path, *, readonly: bool) -> None:
         base.chmod(0o555 if readonly else 0o700)
 
 
-def probe_readonly(directory: Path, ctx: ToolContext) -> bool:
+def probe_readonly(directory: Path | PurePosixPath, ctx: ToolContext) -> bool:
     """以实际检查子进程身份尝试新建、覆盖、删除及重命名探针文件。"""
     code = """
+import errno
 import json
 import pathlib
 import sys
@@ -138,13 +141,14 @@ for operation in operations:
         operation()
     except PermissionError:
         results.append(True)
-    except OSError:
-        results.append(False)
+    except OSError as exc:
+        results.append(exc.errno == errno.EROFS)
     else:
         results.append(False)
 print(json.dumps(results))
 """
-    result = _execute_result([sys.executable, "-c", code, str(directory)], ctx, 15)
+    executable = "python" if ctx.settings.sandbox == "docker" else sys.executable
+    result = _execute_result([executable, "-c", code, str(directory)], ctx, 15)
     try:
         outcomes = json.loads(result.stdout)
     except (ValueError, TypeError):
@@ -163,6 +167,7 @@ class ProtectedExecution:
     isolation: Literal["readonly", "degraded"]
     issues: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    context: ToolContext | None = None
 
 
 class ProtectedTests:
@@ -216,6 +221,60 @@ class ProtectedTests:
     @property
     def digest(self) -> str:
         return _digest(self._baseline)
+
+    def snapshot(self) -> dict[str, object]:
+        """Keep the task-start bytes in the checkpoint, including optional Git baseline."""
+        def encode(values: dict[str, bytes]) -> dict[str, str]:
+            return {name: base64.b64encode(data).decode("ascii") for name, data in values.items()}
+
+        return {
+            "initial": encode(self._initial),
+            "baseline": encode(self._baseline),
+            "secondary": encode(self._secondary),
+            "initial_issues": list(self._initial_issues),
+            "allow_test_edits": self.allow_test_edits,
+        }
+
+    @classmethod
+    def from_snapshot(cls, root: Path, snapshot: object) -> ProtectedTests:
+        """Restore frozen input without reading today's workspace as the old baseline."""
+        if not isinstance(snapshot, dict):
+            raise ToolError("invalid protected test snapshot")
+        obj = cls.__new__(cls)
+        obj.paths = ProtectedPaths(root)
+
+        def decode(key: str) -> dict[str, bytes]:
+            values = snapshot.get(key)
+            if not isinstance(values, dict):
+                raise ToolError(f"invalid protected test snapshot: {key}")
+            result: dict[str, bytes] = {}
+            for name, encoded in values.items():
+                if not isinstance(name, str) or not isinstance(encoded, str):
+                    raise ToolError(f"invalid protected test snapshot: {key}")
+                obj.paths.require_protected(name)
+                try:
+                    result[name] = base64.b64decode(encoded, validate=True)
+                except ValueError as exc:
+                    raise ToolError(f"invalid protected test snapshot: {key}") from exc
+            return result
+
+        obj._initial = decode("initial")
+        obj._baseline = decode("baseline")
+        obj._secondary = decode("secondary")
+        if (
+            set(obj._baseline) != set(obj._initial)
+            or not set(obj._secondary) <= set(obj._initial)
+        ):
+            raise ToolError("invalid protected test snapshot: inputs")
+        issues = snapshot.get("initial_issues")
+        allow_edits = snapshot.get("allow_test_edits")
+        if not isinstance(issues, list) or any(not isinstance(item, str) for item in issues):
+            raise ToolError("invalid protected test snapshot: issues")
+        if not isinstance(allow_edits, bool):
+            raise ToolError("invalid protected test snapshot: options")
+        obj._initial_issues = issues
+        obj.allow_test_edits = allow_edits
+        return obj
 
     def _read(self, names: list[str] | None = None) -> dict[str, bytes | None]:
         try:
@@ -290,9 +349,15 @@ class ProtectedTests:
             changes.append("protected input content changed from baseline (degraded)")
         return issues + ([] if self.allow_test_edits else changes)
 
-    def _command(self, command: list[str], directory: Path) -> tuple[list[str], bool]:
+    def _command(
+        self,
+        command: list[str],
+        directory: Path,
+        execution_directory: Path | PurePosixPath | None = None,
+    ) -> tuple[list[str], bool]:
         if not is_pytest_command(command):
             return list(command), False
+        target = execution_directory or directory
 
         def shadow(value: str) -> str | None:
             name, *selector = value.replace("\\", "/").split("::")
@@ -302,7 +367,7 @@ class ProtectedTests:
             if relative == "." or any(
                 item == relative or item.startswith(relative + "/") for item in self._baseline
             ):
-                return "::".join([str(directory / relative), *selector])
+                return "::".join([str(target / relative), *selector])
             return None
 
         updated = list(command)
@@ -358,7 +423,7 @@ class ProtectedTests:
                 updated[index] = rewritten
         if not positional:
             targets = [
-                str(directory / name)
+                str(target / name)
                 for name in self._baseline
                 if name.endswith(".py")
                 and (Path(name).name.startswith("test_") or name.endswith("_test.py"))
@@ -386,10 +451,25 @@ class ProtectedTests:
                     path.write_bytes(data)
             for name in (".aca-probe-existing", ".aca-probe-delete"):
                 (directory / name).write_bytes(b"probe")
+            backend = None
             try:
                 _permissions(directory, readonly=True)
-                actual_command, covered = self._command(command, directory)
-                readonly = probe_readonly(directory, ctx) and covered
+                check_ctx = ctx
+                execution_directory: Path | PurePosixPath = directory
+                if ctx.settings.sandbox == "docker":
+                    backend = DockerBackend(
+                        image=ctx.settings.sandbox_image, protected_tests=directory
+                    )
+                    backend.start(ctx.workspace.root)
+                    ctx.scratch.setdefault("check_outputs", {})
+                    check_ctx = replace(
+                        ctx, scratch={**ctx.scratch, "sandbox_backend": backend}
+                    )
+                    execution_directory = PurePosixPath("/aca-protected")
+                actual_command, covered = self._command(
+                    command, directory, execution_directory
+                )
+                readonly = probe_readonly(execution_directory, check_ctx) and covered
                 _permissions(directory, readonly=False)
                 # 探针可能成功写入；清掉全部探针产物再冻结真正的执行输入。
                 for name in (
@@ -409,6 +489,7 @@ class ProtectedTests:
                     isolation="readonly" if readonly else "degraded",
                     issues=self.issues(strict=not readonly),
                     notes=[] if readonly else ["degraded 无法阻止运行中删除后恢复"],
+                    context=check_ctx,
                 )
                 if self.allow_test_edits and any(
                     before.get(name) != data
@@ -437,4 +518,6 @@ class ProtectedTests:
                 execution.issues.extend(self.issues(strict=not readonly))
                 execution.issues[:] = list(dict.fromkeys(execution.issues))
             finally:
+                if backend is not None:
+                    backend.stop()
                 _permissions(directory, readonly=False)

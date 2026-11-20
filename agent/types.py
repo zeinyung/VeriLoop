@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from agent.checks import CheckOutcome
+
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
@@ -51,6 +53,7 @@ class Step(BaseModel):
 
 class Plan(BaseModel):
     goal: str
+    verification_intent: Literal["read_only", "execute"] = "execute"
     steps: list[Step] = Field(default_factory=list)
     revision: int = 0
     assumptions: list[str] = Field(default_factory=list)
@@ -229,6 +232,7 @@ class RunResult(BaseModel):
     finished_at: float = 0.0
     error: str | None = None
     artifacts: list[str] = Field(default_factory=list)
+    checklist: list[CheckOutcome] = Field(default_factory=list)
 
     @property
     def duration_s(self) -> float:

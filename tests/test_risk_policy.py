@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from agent.policy.risk import RiskPolicy, classify
+from agent.policy.risk import RiskPolicy, classify, classify_argv
 
 
 @pytest.fixture
@@ -17,6 +17,7 @@ def policy():
     ("read_file", {"path": "src/a.py"}), ("list_dir", {"path": "."}),
     ("search_knowledge", {"query": "x"}), ("recall", {"query": "x"}),
     ("submit_result", {"summary": "done"}),
+    ("propose_goal_checks", {"checks": []}),
     ("write_file", {"path": "src/a.py", "content": "ok"}),
     ("edit_file", {"path": "src/a.py", "find": "a", "replace": "b"}),
     ("append_file", {"path": "src/a.py", "content": "ok"}),
@@ -91,3 +92,29 @@ def test_risk_classification_does_not_change_workspace(tmp_path, policy):
     risk = classify("write_file", {"path": "new.txt", "content": "ok"}, tmp_path, policy)
     assert risk.level == "auto"
     assert list(Path(tmp_path).iterdir()) == before
+
+
+def test_confirmed_argv_requires_separate_execution_approval(tmp_path, policy):
+    assert classify_argv(["python", "-m", "pytest", "-q", "tests/test_x.py"],
+                         tmp_path, policy, sandbox="docker").level == "auto"
+    assert classify_argv(["python", "-c", "print(1)"], tmp_path, policy).level == "approve"
+    assert classify_argv(["git", "push", "origin", "main"], tmp_path, policy).level == "deny"
+    assert classify_argv(["python", "-c", "open('/etc/passwd').read()"],
+                         tmp_path, policy).level == "approve"
+    assert classify_argv(["python", "-m", "pytest", "--basetemp=../outside"],
+                         tmp_path, policy).level == "approve"
+
+
+def test_git_global_directory_option_cannot_hide_subcommand(tmp_path, policy):
+    assert classify_argv(["git", "-C", ".", "push"], tmp_path, policy).level == "deny"
+    assert classify_argv(["git", "-C", ".", "status"], tmp_path, policy).level != "deny"
+    assert classify_argv(["git", "-C"], tmp_path, policy).level == "deny"
+    assert classify_argv(["git", "-c", "x=y", "status"], tmp_path, policy).level == "deny"
+    assert classify_argv(["git", "-C", "..", "status"], tmp_path, policy).level == "deny"
+    assert classify("run_command", {"command": "git -C . push"}, tmp_path, policy).level == "deny"
+
+
+def test_local_pytest_needs_execution_approval(tmp_path, policy):
+    argv = ["python", "-m", "pytest", "-q", "tests/test_x.py"]
+    assert classify_argv(argv, tmp_path, policy, sandbox="docker").level == "auto"
+    assert classify_argv(argv, tmp_path, policy, sandbox="local").level == "approve"

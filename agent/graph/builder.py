@@ -12,6 +12,7 @@ from agent.graph.nodes.common import over_budget
 from agent.graph.nodes.completion import CompletionNodes
 from agent.graph.nodes.lifecycle import LifecycleNodes
 from agent.graph.nodes.recovery import RecoveryNode
+from agent.graph.nodes.reviewer import ChecklistReviewer
 from agent.graph.routing import GraphRoutes
 from agent.graph.state import AgentState
 from agent.graph.verification import CheckSpec, CompletionGate, build_required_checks
@@ -27,6 +28,7 @@ def build_graph(
     evidence_gate: bool | None = None,
     event_replanning: bool | None = None,
     checkpointer: Any | None = None,
+    protected_snapshot: dict[str, object] | None = None,
 ) -> Any:
     """构建状态图；两个消融因子只供 P8 评测使用，默认跟随配置。"""
     settings = deps.settings
@@ -41,6 +43,8 @@ def build_graph(
         if required_checks is not None
         else build_required_checks(deps.ctx.workspace.root),
         memory_runtime=memory_runtime,
+        reviewer=ChecklistReviewer(deps),
+        protected_snapshot=protected_snapshot,
     )
 
     core = Nodes(deps)

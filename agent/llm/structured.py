@@ -24,6 +24,7 @@ class PlanStepOutput(StructuredOutput):
 
 
 class PlanOutput(StructuredOutput):
+    verification_intent: Literal["read_only", "execute"] = "execute"
     assumptions: list[NonEmptyText] = Field(default_factory=list, max_length=8)
     steps: list[PlanStepOutput] = Field(min_length=1, max_length=8)
 

@@ -16,7 +16,6 @@ def test_run_suite_executes_offline_counterexample_and_writes_report(tmp_path: P
     trace_dir = tmp_path / "traces"
     memory_tools = {"recall", "remember"}
     assert memory_tools <= set(registry.names())
-
     report = run_suite(
         ROOT / "evals" / "tasks" / "verification.yaml",
         scripted=True,
@@ -53,3 +52,23 @@ def test_run_suite_executes_offline_counterexample_and_writes_report(tmp_path: P
     started = next(event for event in events if event["type"] == "run.started")
     assert memory_tools.isdisjoint(started["data"]["tools"])
     assert memory_tools <= set(registry.names())
+
+
+def test_eval_ablation_can_disable_gate_without_changing_normal_runs(tmp_path: Path) -> None:
+    report = run_suite(
+        ROOT / "evals" / "tasks" / "verification.yaml",
+        scripted=True,
+        only="submit-without-verification",
+        out_dir=tmp_path / "reports",
+        settings_override={
+            "sandbox": "local",
+            "trace_dir": tmp_path / "traces",
+            "evidence_gate": False,
+        },
+        ablation="A",
+        write=False,
+    )
+
+    assert report.evidence_gate is False
+    assert report.outcomes[0].status == "succeeded"
+    assert report.outcomes[0].completion_status == "unverified"

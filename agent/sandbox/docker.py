@@ -45,19 +45,24 @@ class DockerBackend:
         memory: str = "512m",
         cpus: str = "1",
         pids_limit: int = 128,
+        protected_tests: Path | None = None,
     ) -> None:
         self.image = image
         self.memory = memory
         self.cpus = cpus
         self.pids_limit = pids_limit
+        self.protected_tests = protected_tests
         self._root: Path | None = None
         self._container: str | None = None
 
     def start(self, workspace: Path) -> None:
         self._root = Path(workspace).resolve()
+        identity = str(self._root)
+        if self.protected_tests is not None:
+            identity += "|" + str(self.protected_tests.resolve())
         self._container = (
             "aca-sandbox-"
-            + hashlib.sha256(str(self._root).encode("utf-8")).hexdigest()[:12]
+            + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
         )
         self._remove_container()
         command = [
@@ -87,6 +92,11 @@ class DockerBackend:
             "-w",
             "/workspace",
         ]
+        if self.protected_tests is not None:
+            snapshot = self.protected_tests.resolve(strict=True)
+            if not snapshot.is_dir() or snapshot.is_relative_to(self._root):
+                raise ToolError("protected test snapshot must be a directory outside the workspace")
+            command += ["-v", f"{snapshot}:/aca-protected:ro"]
         # 第二层防御：工作区里仍存在的敏感文件在容器内用 /dev/null 空文件覆盖。
         # 延迟导入避免 tools 包初始化时的循环依赖。
         from agent.tools.sandbox import Workspace

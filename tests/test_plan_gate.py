@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 
 import pytest
 from langgraph.graph import StateGraph
 from pydantic import ValidationError
 
+from agent.checks import ProposedCheck, ReviewItem, ReviewRecord, ReviewVerdict, checks_digest
 from agent.errors import ToolError
+from agent.graph.nodes.completion import CompletionNodes
 from agent.graph.state import AgentState, as_dict, initial_state
 from agent.graph.verification import (
     CheckSpec,
@@ -21,13 +24,23 @@ from agent.graph.verification import (
     VerificationKind,
     VerificationResult,
     build_required_checks,
+    collect_submission_candidate,
 )
 from agent.llm.base import LLMResponse
 from agent.llm.scripted import ScriptedClient
 from agent.loop import Agent
 from agent.tools import registry
 from agent.tools.registry import ToolContext
-from agent.types import ExecutionResult, Plan, RunResult, RunStatus, Step, StepStatus, ToolCall
+from agent.types import (
+    ExecutionResult,
+    Plan,
+    RunResult,
+    RunStatus,
+    Step,
+    StepStatus,
+    ToolCall,
+    Usage,
+)
 from agent.workspace.watcher import WorkspaceWatcher
 
 
@@ -57,6 +70,292 @@ def evidence(**changes) -> VerificationResult:
             **changes,
         }
     )
+
+
+def test_confirmed_check_rejects_other_run_digest(ctx):
+    gate = CompletionGate(ctx, [])
+    proposed = [ProposedCheck(requirement="Run focused test", command=["pytest", "-q"],
+                              coverage="Exercises changed code")]
+    with pytest.raises(ToolError, match="digest differs"):
+        gate.use_confirmed_checks(proposed, checks_digest("another-run", proposed))
+
+
+def test_checklist_confirmation_resumes_once_and_preserves_execution_budget(
+    ctx, monkeypatch,
+):
+    state = initial_state(ctx.run_id, "Inspect source")
+    state["proposed_checks"] = [ProposedCheck(
+        requirement="Inspect source", coverage="Read source",
+    )]
+    state["deadline_at"] = 120.0
+    proposed_digest = checks_digest(ctx.run_id, state["proposed_checks"])
+    seen = []
+
+    def resume(payload):
+        seen.append(payload)
+        return {"approved": True,
+                "approval_id": f"{ctx.run_id}:checks-{proposed_digest[:16]}",
+                "wait_started_at": 100.0}
+
+    monkeypatch.setattr("agent.graph.nodes.completion.interrupt", resume)
+    monkeypatch.setattr("agent.graph.nodes.completion.time.time", lambda: 150.0)
+    confirmed = CompletionNodes._confirm_proposal(object(), state)
+    assert confirmed["deadline_at"] == 170.0
+    assert confirmed["confirmed_checks_digest"] == proposed_digest
+    assert len(seen) == 1
+    assert not CompletionNodes._confirm_proposal(object(), AgentState(**{
+        **state, **confirmed,
+    }))
+    assert len(seen) == 1
+
+    expired = AgentState(**{**state, "deadline_at": 90.0})
+    assert "deadline_at" not in CompletionNodes._confirm_proposal(object(), expired)
+
+
+def test_confirmed_requirement_without_command_cannot_pass_unreviewed(ctx):
+    gate = CompletionGate(ctx, [])
+    proposed = [ProposedCheck(
+        requirement="Explain the cause", command=None,
+        coverage="Needs evidence from the submitted explanation",
+    )]
+    gate.use_confirmed_checks(proposed, checks_digest(ctx.run_id, proposed))
+    state = initial_state(ctx.run_id, "explain the cause")
+    state["plan"] = Plan(goal="explain the cause", verification_intent="read_only", steps=[
+        Step(description="read source", expected_tool="read_file", status=StepStatus.DONE),
+    ])
+    state["submission"] = {"summary": "cause", "artifacts": []}
+    state["initial_workspace_files"] = {"source.py": "digest"}
+    state["workspace_files"] = {"source.py": "digest"}
+    state["successful_reads"] = 1
+    assert not gate.decide(state).allowed
+
+    digest = checks_digest(ctx.run_id, proposed)
+    state["workspace_digest"] = "workspace"
+    state["submission"]["snapshot_digest"] = "candidate"
+    state["review"] = ReviewRecord(
+        checklist_digest=digest,
+        workspace_digest="workspace",
+        submission_digest="candidate",
+        verdict=ReviewVerdict(
+            task_covered=True,
+            items=[ReviewItem(requirement="Explain the cause", passed=True,
+                              evidence="source.py:1 and submitted explanation")],
+            reason="source supports answer",
+        ),
+    )
+    assert gate.decide(state).allowed
+    assert gate._checklist_outcomes(state)[0].review_status == "passed"
+    assert not gate._checklist_outcomes(state)[0].unmet
+    state["review"].verdict.task_covered = False
+    assert not gate.decide(state).allowed
+    assert gate._checklist_outcomes(state)[0].unmet
+    state["review"].verdict.task_covered = True
+    state["workspace_digest"] = "changed"
+    assert not gate.decide(state).allowed
+
+
+def test_known_checklist_gap_runs_read_only_review_after_submission(ctx):
+    ctx.workspace.write("source.py", "VALUE = 42\n")
+    ctx.scratch["workspace_watcher"] = WorkspaceWatcher(
+        ctx.workspace.root,
+        record_path=ctx.settings.trace_dir / "review.workspace.jsonl",
+    )
+    baseline = dict(ctx.scratch["workspace_watcher"].snapshot.digests)
+    state = initial_state(ctx.run_id, "Explain the value in source.py")
+    state.update(
+        plan=Plan(goal="explain", verification_intent="read_only", steps=[
+            Step(description="read source", expected_tool="read_file", status=StepStatus.DONE),
+        ]),
+        initial_workspace_files=baseline,
+        workspace_files=baseline,
+        successful_reads=1,
+    )
+    submitted = registry.invoke(ToolCall(
+        name="submit_result", arguments={"summary": "VALUE is 42", "artifacts": []},
+    ), ctx)
+    assert submitted.ok
+    state.update(collect_submission_candidate(ctx, state))
+    checks = [ProposedCheck(
+        requirement="Explain the value", command=None,
+        coverage="Read source.py and compare the answer",
+    )]
+    reviewed = []
+
+    def review(current, confirmed):
+        reviewed.append((current["task"], confirmed))
+        return ReviewVerdict(
+            task_covered=True,
+            items=[ReviewItem(requirement="Explain the value", passed=True,
+                              evidence="source.py:1 says VALUE = 42")],
+            reason="supported",
+        ), Usage()
+
+    gate = CompletionGate(ctx, [], reviewer=review)
+    gate.use_confirmed_checks(checks, checks_digest(ctx.run_id, checks))
+    result = gate.evaluate(state, execute=True)
+    assert result["completion"].allowed
+    assert result["completion"].status == "unverified"
+    assert reviewed == [(state["task"], checks)]
+    assert result["checklist_results"][0].review_status == "passed"
+
+
+def test_failed_required_command_does_not_trigger_reviewer(ctx, monkeypatch):
+    ctx.workspace.write("source.py", "VALUE = 42\n")
+    ctx.scratch["workspace_watcher"] = WorkspaceWatcher(
+        ctx.workspace.root,
+        record_path=ctx.settings.trace_dir / "failed-review.workspace.jsonl",
+    )
+    state = initial_state(ctx.run_id, "Check and explain the value")
+    state["plan"] = Plan(goal="check and explain", steps=[
+        Step(description="check source", expected_tool="run_python", status=StepStatus.DONE),
+    ])
+    submitted = registry.invoke(ToolCall(
+        name="submit_result", arguments={"summary": "VALUE is 42", "artifacts": []},
+    ), ctx)
+    assert submitted.ok
+    state.update(collect_submission_candidate(ctx, state))
+    reviewed = []
+
+    def review(current, checks):
+        reviewed.append((current, checks))
+        raise AssertionError("review should not run after a command failure")
+
+    gate = CompletionGate(ctx, [check_spec()], reviewer=review)
+    checks = [ProposedCheck(
+        requirement="Explain the value", command=None,
+        coverage="Compare source and answer",
+    )]
+    gate.use_confirmed_checks(checks, checks_digest(ctx.run_id, checks))
+    def fail_check(*args, **kwargs):
+        raise ToolError("simulated command start failure")
+
+    monkeypatch.setattr("agent.graph.verification.run_check", fail_check)
+    result = gate.evaluate(state, execute=True)
+    assert not result["completion"].allowed
+    assert reviewed == []
+    assert result["checklist_results"][0].review_status == "not_run"
+    assert result["checklist_results"][0].unmet
+
+
+def test_check_execution_approval_binds_exact_request(ctx, monkeypatch):
+    gate = CompletionGate(ctx, [])
+    proposed = [ProposedCheck(
+        requirement="Run program", command=["python", "-c", "print(42)"],
+        coverage="Checks printed output",
+    )]
+    gate.use_confirmed_checks(proposed, checks_digest(ctx.run_id, proposed))
+    check = gate.required_checks[0]
+    seen = []
+
+    def wrong_response(payload):
+        seen.append(payload)
+        return {"approved": True, "approval_id": "wrong",
+                "expires_at": time.time() + 60}
+
+    monkeypatch.setattr("agent.graph.verification.interrupt", wrong_response)
+    with pytest.raises(ToolError, match="mismatched"):
+        gate._authorize_confirmed_check(check)
+    assert seen[0]["args"]["argv"] == proposed[0].command
+    assert seen[0]["kind"] == "check_execution_approval"
+
+    monkeypatch.setattr("agent.graph.verification.interrupt", lambda payload: {
+        "approved": True,
+        "approval_id": f"{ctx.run_id}:{payload['call_id']}",
+        "expires_at": time.time() - 1,
+    })
+    with pytest.raises(ToolError, match="expired"):
+        gate._authorize_confirmed_check(check)
+
+
+def test_uncertain_confirmed_command_is_not_restarted(ctx, monkeypatch):
+    gate = CompletionGate(ctx, [])
+    proposed = [ProposedCheck(
+        requirement="Run program", command=["python", "-c", "print(42)"],
+        coverage="Checks printed output",
+    )]
+    gate.use_confirmed_checks(proposed, checks_digest(ctx.run_id, proposed))
+    check = gate.required_checks[0]
+    state = initial_state(ctx.run_id, "run program")
+    state["submission"] = {"snapshot_digest": "d", "snapshot_version": 0}
+    state["workspace_digest"] = "d"
+    count = 0
+
+    def interrupted_run(*args, **kwargs):
+        nonlocal count
+        count += 1
+        raise ToolError("simulated crash after process start")
+
+    monkeypatch.setattr(gate, "_authorize_confirmed_check", lambda check: None)
+    monkeypatch.setattr("agent.graph.verification.run_check", interrupted_run)
+    with pytest.raises(ToolError, match="simulated crash"):
+        gate._run_confirmed_check(check, state, 10)
+    with pytest.raises(ToolError, match="uncertain prior outcome"):
+        gate._run_confirmed_check(check, state, 10)
+    assert count == 1
+
+
+def test_completed_confirmed_command_is_recovered_without_reexecution(ctx, monkeypatch):
+    gate = CompletionGate(ctx, [])
+    proposed = [ProposedCheck(
+        requirement="Run program", command=["python", "-c", "print(42)"],
+        coverage="Checks printed output",
+    )]
+    gate.use_confirmed_checks(proposed, checks_digest(ctx.run_id, proposed))
+    check = gate.required_checks[0]
+    state = initial_state(ctx.run_id, "run program")
+    state["submission"] = {"snapshot_digest": "d", "snapshot_version": 0}
+    state["workspace_digest"] = "d"
+    count = 0
+
+    def completed_run(*args, **kwargs):
+        nonlocal count
+        count += 1
+        return evidence(
+            check_id=check.check_id, kind="command", command=check.command_template,
+            agent_initiated=False, executed_count=1, passed_count=1,
+            files_digest="d",
+        )
+
+    monkeypatch.setattr(gate, "_authorize_confirmed_check", lambda check: None)
+    monkeypatch.setattr("agent.graph.verification.run_check", completed_run)
+    first, recovered_first = gate._run_confirmed_check(check, state, 10)
+    second, recovered_second = gate._run_confirmed_check(check, state, 10)
+    assert first.id == second.id
+    assert not recovered_first and recovered_second
+    assert count == 1
+
+
+def test_read_only_gate_requires_start_snapshot_and_completed_read(ctx):
+    gate = CompletionGate(ctx, [])
+    state = initial_state(ctx.run_id, "read source")
+    state["plan"] = Plan(goal="read source", verification_intent="read_only", steps=[
+        Step(description="read source", expected_tool="read_file", status=StepStatus.DONE),
+    ])
+    state["submission"] = {"summary": "source says 42", "artifacts": []}
+    state["initial_workspace_files"] = {"source.py": "digest"}
+    state["workspace_files"] = {"source.py": "digest"}
+    state["successful_reads"] = 1
+    decision = gate.decide(state)
+    assert decision.allowed and decision.status == "unverified"
+
+    state["plan"].verification_intent = "execute"
+    assert not gate.decide(state).allowed
+    state["plan"].verification_intent = "read_only"
+
+    state["successful_write_tool"] = True
+    assert not gate.decide(state).allowed
+    state["successful_write_tool"] = False
+    state["workspace_files"] = {"source.py": "changed"}
+    assert not gate.decide(state).allowed
+    state["workspace_files"] = {"source.py": "digest"}
+    state["plan"].steps[0].expected_tool = "write_file"
+    assert not gate.decide(state).allowed
+    state["plan"].steps[0].expected_tool = "read_file"
+    state["successful_reads"] = 0
+    assert not gate.decide(state).allowed
+    state["successful_reads"] = 1
+    state["initial_workspace_files"] = None
+    assert not gate.decide(state).allowed
 
 
 def test_model_json_roundtrip_preserves_evidence_provenance_and_versions() -> None:
@@ -307,9 +606,25 @@ def fake_gate_state(ctx: ToolContext) -> tuple[CompletionGate, AgentState]:
     state.update(
         plan=Plan(goal="deliver", steps=[Step(description="implement", status=StepStatus.DONE)]),
         required_checks=[check],
-        evidence=[evidence(agent_initiated=False, executed_count=1, passed_count=1)],
         artifacts=["answer.py"],
     )
+    submitted = registry.invoke(
+        ToolCall(
+            name="submit_result",
+            arguments={"summary": "answer ready", "artifacts": ["answer.py"]},
+        ),
+        ctx,
+    )
+    assert submitted.ok
+    state.update(collect_submission_candidate(ctx, state))
+    state["evidence"] = [
+        evidence(
+            agent_initiated=False,
+            executed_count=1,
+            passed_count=1,
+            files_digest=state["submission"]["snapshot_digest"],
+        )
+    ]
     return CompletionGate(ctx, [check]), state
 
 
@@ -372,7 +687,14 @@ def test_fake_latest_failed_check_blocks_prior_success(ctx: ToolContext) -> None
         evidence(id="failed", agent_initiated=False, executed_count=1, status="failed", exit_code=1)
     )
     assert not gate.decide(state).allowed
-    state["evidence"].append(evidence(id="recovered", agent_initiated=False, executed_count=1))
+    state["evidence"].append(
+        evidence(
+            id="recovered",
+            agent_initiated=False,
+            executed_count=1,
+            files_digest=state["submission"]["snapshot_digest"],
+        )
+    )
     assert gate.decide(state).evidence_ids == ["recovered"]
 
 
@@ -410,10 +732,11 @@ def test_fake_gate_requires_complete_plan_and_successful_tool_batch(ctx: ToolCon
     assert not gate.decide(state).allowed
 
 
-def test_fake_gate_requires_real_submit_when_plan_says_so(ctx: ToolContext) -> None:
+def test_fake_gate_requires_real_submit_even_when_plan_omits_it(ctx: ToolContext) -> None:
     gate, state = fake_gate_state(ctx)
-    state["plan"].steps[0].expected_tool = "submit_result"
+    state["submission"] = None
     assert not gate.decide(state).allowed
+    assert any(reason.startswith("G6:") for reason in gate.decide(state).reasons)
     result = registry.invoke(
         ToolCall(
             name="submit_result",
@@ -426,6 +749,7 @@ def test_fake_gate_requires_real_submit_when_plan_says_so(ctx: ToolContext) -> N
     )
     assert result.ok
     state["last_results"] = [result]
+    state.update(collect_submission_candidate(ctx, state))
     assert gate.decide(state).allowed
 
 
@@ -443,7 +767,7 @@ def test_fake_gate_rejects_excluded_missing_or_outside_artifacts(
 
 def test_plan_permissive_check_cannot_replace_repository_checks(ctx: ToolContext) -> None:
     ctx.workspace.write("tests/test_value.py", "def test_value(): assert False\n")
-    checks = build_required_checks(ctx.workspace.root)
+    checks = build_required_checks(ctx.workspace.root, include_repo_pytest=True)
     gate = CompletionGate(ctx, checks)
     state = initial_state("gate", "task")
     permissive = check_spec(source="planner", command_template=["echo", "ok"])
@@ -474,9 +798,14 @@ def test_no_repo_or_task_checks_cannot_become_verified(ctx: ToolContext) -> None
 
 def test_build_checks_reads_pytest_config_and_preserves_required_set(ctx: ToolContext) -> None:
     ctx.workspace.write("pyproject.toml", "[tool.pytest.ini_options]\ntestpaths = ['checks']\n")
-    assert build_required_checks(ctx.workspace.root)[0].source == "repo_config"
+    assert build_required_checks(ctx.workspace.root) == []
+    discovered = build_required_checks(ctx.workspace.root, include_repo_pytest=True)
+    assert discovered[0].source == "repo_config"
     with pytest.raises(ToolError, match="cannot replace"):
-        build_required_checks(ctx.workspace.root, [check_spec(source="task_meta", required=False)])
+        build_required_checks(
+            ctx.workspace.root, [check_spec(source="task_meta", required=False)],
+            include_repo_pytest=True,
+        )
 
 
 def test_build_task_checks_copies_input_and_ignores_planner(ctx: ToolContext) -> None:
@@ -550,7 +879,11 @@ def test_scripted_finish_needs_real_trusted_check_input(
                         "path": "answer.py",
                         "content": "VALUE = 42\n",
                     },
-                )
+                ),
+                ToolCall(
+                    name="submit_result",
+                    arguments={"summary": "verified answer", "artifacts": ["answer.py"]},
+                ),
             ]
         ),
         LLMResponse(
@@ -612,7 +945,11 @@ def test_model_give_up_advice_does_not_terminate_program(settings, tmp_path) -> 
                         "path": "answer.py",
                         "content": "VALUE = 42\n",
                     },
-                )
+                ),
+                ToolCall(
+                    name="submit_result",
+                    arguments={"summary": "verified answer", "artifacts": ["answer.py"]},
+                ),
             ]
         ),
         LLMResponse(

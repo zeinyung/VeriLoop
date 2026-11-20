@@ -26,6 +26,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel, Field
 
 from agent import __version__
+from agent.checks import ProposedCheck
 from agent.config import Settings, get_settings
 from agent.errors import StaleIndexError
 from agent.loop import Agent
@@ -72,6 +73,7 @@ class IndexRequest(BaseModel):
 class ApprovalDecision(BaseModel):
     approved: bool
     reason: str = ""
+    checks: list[ProposedCheck] | None = Field(default=None, min_length=1)
 
 
 def _websocket_protocol_token(headers: dict[bytes, bytes]) -> str | None:
@@ -201,6 +203,9 @@ def resolve_approval(settings: Settings, approval_id: str,
         raise ValueError("no such pending approval")
     if not item.get("task") or not item.get("workspace"):
         raise ValueError("approval has no recorded task or workspace")
+    kind = item.get("kind")
+    if decision.checks is not None and kind != "checklist_confirmation":
+        raise ValueError("checklist edits are valid only for checklist confirmation")
     workspace = (_allowed_path(item["workspace"], settings)
                  if enforce_allowed_roots else Path(item["workspace"]).expanduser().resolve())
     agent = Agent(
@@ -208,10 +213,23 @@ def resolve_approval(settings: Settings, approval_id: str,
         allowed_roots=(settings.effective_allowed_workspace_roots
                        if enforce_allowed_roots else None),
     )
+    resume: dict[str, Any] = {
+        "approved": decision.approved, "reason": decision.reason,
+        "approval_id": approval_id,
+    }
+    if kind == "checklist_confirmation":
+        resume["wait_started_at"] = item.get("wait_started_at")
+        if decision.checks is not None:
+            resume["checks"] = [
+                check.model_dump(mode="json", exclude_defaults=True)
+                for check in decision.checks
+            ]
+    elif kind == "check_execution_approval":
+        resume["expires_at"] = item.get("expires_at")
     result = agent.run(
         item["task"], run_id=item["run_id"], workspace=workspace,
         project=item.get("project") or None, bus=bus,
-        resume={"approved": decision.approved, "reason": decision.reason},
+        resume=resume,
     )
     return {"run_id": item["run_id"], "status": result.status.value,
             "result": result}

@@ -21,7 +21,11 @@ from agent.graph.nodes.approval import required_tool_call_id
 from agent.graph.nodes.common import Deps
 from agent.graph.nodes.recovery import record_tool_batch, terminal_reason
 from agent.graph.state import AgentState, note
-from agent.graph.verification import collect_submission_candidate, workspace_locked_tools
+from agent.graph.verification import (
+    READ_EVIDENCE_TOOLS,
+    collect_submission_candidate,
+    workspace_locked_tools,
+)
 from agent.observability.events import EventType
 from agent.observability.tracing import redact
 from agent.tool_failures import (
@@ -511,6 +515,25 @@ class ToolExecutionNode:
                 ),
             ),
         )
+        updates["successful_reads"] = state.get("successful_reads", 0) + sum(
+            result.ok and result.tool in READ_EVIDENCE_TOOLS
+            for result in results
+        )
+        updates["successful_write_tool"] = state.get("successful_write_tool", False) or any(
+            result.ok and result.tool in _FILE_WRITES for result in results
+        )
+        updates["code_tool_used"] = state.get("code_tool_used", False) or any(
+            result.tool in {"run_command", "run_python", "run_tests", "remember"}
+            for result in results
+        )
+        proposed = self.d.ctx.scratch.pop("proposed_checks", None)
+        if proposed is not None:
+            from agent.checks import ProposedCheck
+
+            updates["proposed_checks"] = [ProposedCheck.model_validate(item)
+                                          for item in proposed]
+            updates["confirmed_checks"] = []
+            updates["confirmed_checks_digest"] = None
         tracking = record_tool_batch(
             state, history_limit=self.d.settings.failure_history_limit
         )

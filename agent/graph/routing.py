@@ -50,11 +50,6 @@ class GraphRoutes:
             return "summarise"
         if terminal_reason(state, self.settings):
             return "halt"
-        plan = state.get("plan")
-        if plan is not None and plan.complete and not any(
-            check.required for check in self.gate.required_checks
-        ):
-            return "finalize"
         if state.get("recovery_trigger") is not None:
             return "recovery_judge"
         return "act"

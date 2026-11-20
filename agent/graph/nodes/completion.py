@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+import time
+
+from langchain_core.messages import HumanMessage
+from langgraph.types import interrupt
+from pydantic import ValidationError
+
+from agent.checks import ProposedCheck, checks_digest
 from agent.graph.nodes.common import Deps
 from agent.graph.nodes.recovery import record_terminal_round, terminal_reason
 from agent.graph.replan_policy import evaluate, record_round, suppressed_trigger
@@ -26,13 +33,22 @@ class CompletionNodes:
         self.replan_enabled = replan_enabled
 
     def completion(self, state: AgentState) -> AgentState:
+        confirmation = self._confirm_proposal(state)
+        if confirmation:
+            state = AgentState(**{**state, **confirmation})
+        self.gate.use_confirmed_checks(
+            state.get("confirmed_checks", []), state.get("confirmed_checks_digest")
+        )
         plan = state.get("plan")
         observation = state.get("last_observation")
         results = list(state.get("last_results", []))
         if self.gate_enabled:
+            has_candidate = bool(
+                state.get("submission") or self.d.ctx.scratch.get("submitted")
+            )
             updates = self.gate.evaluate(
                 state,
-                execute=bool(plan and plan.complete)
+                execute=has_candidate and bool(plan and plan.complete)
                 and all(result.ok for result in results),
             )
         else:
@@ -130,6 +146,72 @@ class CompletionNodes:
                 ]
         # evaluate 必须先于 record_round；否则本轮新证据会被提前消费。
         updates.update(record_round(current))
+        updates.update(confirmation)
+        return updates
+
+    def _confirm_proposal(self, state: AgentState) -> AgentState:
+        proposed = state.get("proposed_checks", [])
+        if not proposed:
+            return AgentState()
+        digest = checks_digest(state["run_id"], proposed)
+        if digest == state.get("confirmed_checks_digest"):
+            return AgentState()
+        response = interrupt({
+            "kind": "checklist_confirmation",
+            "call_id": f"checks-{digest[:16]}",
+            "tool": "propose_goal_checks",
+            "args": {"checks": [
+                check.model_dump(mode="json", exclude_defaults=True) for check in proposed
+            ]},
+            "risk": {"level": "approve", "reasons": ["confirm acceptance criteria"]},
+            "expires_at": None,
+            "wait_started_at": time.time(),
+        })
+        approval_id = f"{state['run_id']}:checks-{digest[:16]}"
+        waited = AgentState()
+        if isinstance(response, dict) and response.get("approval_id") == approval_id:
+            wait_started = response.get("wait_started_at")
+            deadline = state.get("deadline_at")
+            if (
+                isinstance(wait_started, (int, float))
+                and not isinstance(wait_started, bool)
+                and deadline is not None
+                and deadline > wait_started
+            ):
+                waited["deadline_at"] = deadline + max(0.0, time.time() - wait_started)
+        if (
+            not isinstance(response, dict)
+            or response.get("approved") is not True
+            or response.get("approval_id") != approval_id
+        ):
+            reason = (
+                response.get("reason", "rejected")
+                if isinstance(response, dict) else "rejected"
+            )
+            return AgentState(
+                **waited,
+                proposed_checks=[], confirmed_checks=[], confirmed_checks_digest=None,
+                messages=[HumanMessage(content=f"Acceptance proposal rejected: {reason}. "
+                                       "Revise and propose it again.")],
+            )
+        try:
+            approved = [ProposedCheck.model_validate(item)
+                        for item in response.get("checks", proposed)]
+            if not approved:
+                raise ValueError("confirmed checklist cannot be empty")
+        except (TypeError, ValueError, ValidationError) as exc:
+            return AgentState(
+                **waited,
+                proposed_checks=[], confirmed_checks=[], confirmed_checks_digest=None,
+                messages=[HumanMessage(content=f"Invalid acceptance confirmation: {exc}. "
+                                       "Revise and propose it again.")],
+            )
+        updates = AgentState(
+            **waited,
+            proposed_checks=approved,
+            confirmed_checks=approved,
+            confirmed_checks_digest=checks_digest(state["run_id"], approved),
+        )
         return updates
 
     def finalize(self, state: AgentState) -> AgentState:

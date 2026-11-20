@@ -23,6 +23,15 @@ fastest way to see what the agent actually produced.
 the workspace seeding; it says nothing about model quality. A green scripted run
 means the harness works.
 
+Normal `Agent.run` keeps the completion gate enabled and no longer infers a
+mandatory full pytest run from repository configuration. The scripted evaluation
+runner supplies its full pytest check explicitly for its fixed tasks. The
+`evidence_gate=False` ablation is wired only through that runner; it does not
+disable the gate in ordinary CLI or API runs. Confirmed, task-specific checks
+and conditional model review have different evidence limits: command success
+proves the command ran, while review is a bounded judgement over supplied
+sources and can return inconclusive.
+
 ## Writing a task
 
 ```yaml

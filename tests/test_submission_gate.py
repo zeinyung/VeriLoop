@@ -398,7 +398,14 @@ def test_tool001_four_turn_reproduction_succeeds_with_trusted_input(
     result = Agent(
         settings=settings.model_copy(update={"max_iterations": 4, "max_replans": 0}),
         llm=ScriptedClient(queue=script),
-    ).run("deliver ok.py", workspace=root, bus=bus)
+    ).run(
+        "deliver ok.py", workspace=root, bus=bus,
+        task_checks=[CheckSpec(
+            check_id="required_unit_tests", name="Repository pytest", tool="run_tests",
+            command_template=[sys.executable, "-m", "pytest", "-q"],
+            source="task_meta",
+        )],
+    )
     assert result.status is RunStatus.SUCCEEDED
     assert result.completion_status == "verified"
     assert result.iterations == (4 if premature else 3)

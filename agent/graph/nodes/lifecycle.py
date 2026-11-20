@@ -27,6 +27,8 @@ class LifecycleNodes:
         if watcher is not None and not state.get("digest_history"):
             updates["workspace_version"] = watcher.workspace_version
             updates["workspace_digest"] = watcher.workspace_digest
+            updates["initial_workspace_files"] = dict(watcher.snapshot.digests)
+            updates["workspace_files"] = dict(watcher.snapshot.digests)
             updates["digest_history"] = [watcher.workspace_digest]
         return updates
 

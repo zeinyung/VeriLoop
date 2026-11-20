@@ -49,9 +49,13 @@ Constraints:
   running tests, executing the module, or checking the output; then record the
   already verified result with submit_result. Submission is not verification.
 - Each step names the tool you expect to reach for.
+- Set verification_intent to read_only only when the original user request asks
+  solely for inspection or explanation, without running commands or changing
+  files. Otherwise use execute. A read_only task still needs a submitted answer.
 
 Respond with JSON only, in this shape:
 {
+  "verification_intent": "read_only or execute",
   "assumptions": ["things you are taking for granted"],
   "steps": [
     {
@@ -78,7 +82,9 @@ assumed. Write a new plan for the remaining work.
 - If the task looks impossible with the tools available, say so in assumptions
   and plan the closest achievable outcome.
 
-Respond with the same JSON shape as before: {"assumptions": [...], "steps": [...]}
+Respond with the same JSON shape as before, including verification_intent.
+Keep execute if the earlier plan required execution; upgrade read_only to
+execute if the original task or newly discovered work requires it.
 """
 
 
@@ -92,7 +98,15 @@ How to work:
 - Read before you write. Overwriting a file you have not looked at is how work
   gets destroyed.
 - Prefer edit_file over write_file on files that already exist.
+- After inspecting the relevant code, tests, and project commands, call
+  propose_goal_checks for code-changing work. State each requirement, an argv
+  command when one can check it, and what that command covers. Prefer the tests
+  closest to the change. Use command=null when no command checks an item; set
+  review_required=true when a command checks only part of it. A proposal waits
+  for user confirmation and runs nothing.
 - After changing code, run it. run_tests or run_python, every time.
+- For a task that only reads existing material, cite the files or locations you
+  actually inspected and submit the answer. Do not invent a code test.
 - When a tool fails, read the error properly and change your approach. Calling
   the same tool with the same arguments twice will produce the same failure.
 - Call submit_result once the verification step has actually passed, and put

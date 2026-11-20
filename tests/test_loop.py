@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
+from agent.graph.verification import CheckSpec
 from agent.llm.base import LLMResponse
 from agent.llm.scripted import ScriptedClient
 from agent.loop import Agent
@@ -81,17 +83,345 @@ def agent_with(queue, settings, **kwargs) -> Agent:
     return Agent(settings=settings, llm=ScriptedClient(queue=queue), **kwargs)
 
 
+def trusted_pytest_check() -> list[CheckSpec]:
+    """Preserve the old strong test gate explicitly in scripted code tasks."""
+    return [CheckSpec(
+        check_id="required_unit_tests", name="Repository pytest", tool="run_tests",
+        command_template=[sys.executable, "-m", "pytest", "-q"], source="task_meta",
+    )]
+
+
 # -- 正常路径 --------------------------------------------------------------
 
 
 def test_a_scripted_run_completes_and_writes_the_file(settings, tmp_path):
     agent = Agent(settings=settings, llm=ScriptedClient.demo(), retriever=None)
-    result = agent.run("write fizzbuzz", workspace=tmp_path / "ws")
+    result = agent.run(
+        "write fizzbuzz", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
+    )
 
     assert result.status is RunStatus.SUCCEEDED
     assert (tmp_path / "ws" / "solution.py").exists()
     assert result.iterations >= 3
     assert result.summary
+
+
+def test_normal_run_keeps_completion_gate_when_setting_is_disabled(settings, tmp_path):
+    settings.evidence_gate = False
+    agent = Agent(settings=settings, llm=ScriptedClient.demo(), retriever=None)
+
+    result = agent.run(
+        "write fizzbuzz", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
+    )
+
+    assert result.status is RunStatus.SUCCEEDED
+    assert result.completion_status == "verified"
+
+
+def test_proposed_checks_pause_for_confirmation(settings, tmp_path):
+    from server.app import list_approvals
+
+    command = ["python", "-m", "pytest", "-q", "test_required.py"]
+    agent = agent_with([
+        plan_response("propose relevant checks"),
+        tool_response("propose_goal_checks", checks=[{
+            "requirement": "The delivered code passes its test",
+            "command": command,
+            "coverage": "Runs the existing focused test",
+        }]),
+        observation(),
+    ], settings)
+    result = agent.run("implement the requested behavior", workspace=tmp_path / "ws")
+
+    assert result.status is RunStatus.ACTING
+    assert result.summary == "Awaiting acceptance checklist confirmation"
+    pending = next(item for item in list_approvals(settings)
+                   if item["run_id"] == result.run_id)
+    assert pending["kind"] == "checklist_confirmation"
+    assert pending["args"]["checks"][0]["command"] == command
+
+
+def test_confirmed_check_runs_only_after_resume(settings, tmp_path):
+    from server.app import list_approvals
+
+    root = tmp_path / "ws"
+    (root / "test_required.py").write_text(
+        "def test_delivered():\n    assert True\n", encoding="utf-8"
+    )
+    command = [sys.executable, "-m", "pytest", "-q", "test_required.py"]
+    agent = agent_with([
+        plan_response("propose acceptance checks"),
+        tool_response("propose_goal_checks", checks=[{
+            "requirement": "The focused test passes",
+            "command": command,
+            "coverage": "Runs one focused test",
+        }]),
+        observation(),
+        tool_response("submit_result", summary="focused test confirmed", artifacts=[]),
+        observation(),
+    ], settings)
+    task = "verify the requested behavior"
+    first = agent.run(task, workspace=root)
+    assert first.status is RunStatus.ACTING
+    pending = next(item for item in list_approvals(settings)
+                   if item["run_id"] == first.run_id)
+    second = agent.run(
+        task, run_id=first.run_id, workspace=root,
+        resume={"approved": True, "approval_id": pending["id"],
+                "wait_started_at": pending["wait_started_at"]},
+    )
+    assert second.status is RunStatus.ACTING
+    assert second.summary == "Awaiting check execution approval"
+    execution = next(item for item in list_approvals(settings) if item["run_id"] == first.run_id)
+    assert execution["args"]["argv"] == command
+    third = agent.run(
+        task, run_id=first.run_id, workspace=root,
+        resume={"approved": True, "approval_id": execution["id"],
+                "expires_at": execution["expires_at"]},
+    )
+    assert third.status is RunStatus.SUCCEEDED
+    assert third.completion_status == "verified"
+    assert len(third.checklist) == 1
+    assert third.checklist[0].command_status == "passed"
+    assert not third.checklist[0].unmet
+
+
+def test_api_resume_keeps_initial_trusted_check(settings, tmp_path, monkeypatch):
+    from importlib import import_module
+
+    from server.app import ApprovalDecision, list_approvals, resolve_approval
+
+    root = tmp_path / "ws"
+    (root / "test_required.py").write_text(
+        "def test_delivered():\n    assert True\n", encoding="utf-8"
+    )
+    (root / "test_trusted.py").write_text(
+        "def test_must_fail():\n    assert False\n", encoding="utf-8"
+    )
+    command = [sys.executable, "-m", "pytest", "-q", "test_required.py"]
+    trusted = CheckSpec(
+        check_id="trusted_failure", name="Trusted task check", tool="run_tests",
+        command_template=[sys.executable, "-m", "pytest", "-q", "test_trusted.py"],
+        source="task_meta", protected_inputs=["test_trusted.py"],
+    )
+    agent = agent_with([
+        plan_response("confirm checks"),
+        tool_response("propose_goal_checks", checks=[{
+            "requirement": "The focused test passes", "command": command,
+            "coverage": "Runs focused test",
+        }]),
+        observation(),
+        tool_response("submit_result", summary="submitted", artifacts=[]),
+        observation(),
+    ], settings)
+    first = agent.run("verify", workspace=root, task_checks=[trusted])
+    assert first.status is RunStatus.ACTING
+    pending = next(item for item in list_approvals(settings) if item["run_id"] == first.run_id)
+    monkeypatch.setattr(import_module("server.app"), "Agent", lambda **_kwargs: agent)
+    resumed = resolve_approval(
+        settings, pending["id"], ApprovalDecision(approved=True),
+        enforce_allowed_roots=False,
+    )["result"]
+    if resumed.status is RunStatus.ACTING:
+        execution = next(
+            item for item in list_approvals(settings) if item["run_id"] == first.run_id
+        )
+        assert execution["args"]["argv"] == command
+        resumed = resolve_approval(
+            settings, execution["id"], ApprovalDecision(approved=True),
+            enforce_allowed_roots=False,
+        )["result"]
+    assert resumed.completion_status != "verified"
+    assert resumed.status is not RunStatus.SUCCEEDED
+    assert "trusted_failure" in (resumed.error or "")
+
+
+def test_resume_rejects_weakened_initial_untracked_test(settings, tmp_path):
+    from server.app import list_approvals
+
+    root = tmp_path / "ws"
+    original = "def test_delivered():\n    assert True\n    assert 1 == 1\n"
+    (root / "test_required.py").write_text(original, encoding="utf-8")
+    command = [sys.executable, "-m", "pytest", "-q", "test_required.py"]
+    agent = agent_with([
+        plan_response("confirm focused test"),
+        tool_response("propose_goal_checks", checks=[{
+            "requirement": "The focused test passes", "command": command,
+            "coverage": "Runs focused test",
+        }]),
+        observation(),
+        tool_response("submit_result", summary="submitted", artifacts=[]),
+        observation(),
+    ], settings)
+    first = agent.run("verify", workspace=root)
+    assert first.status is RunStatus.ACTING
+    pending = next(item for item in list_approvals(settings) if item["run_id"] == first.run_id)
+    (root / "test_required.py").write_text(
+        "def test_delivered():\n    assert True\n", encoding="utf-8"
+    )
+    resumed = agent.run(
+        "verify", run_id=first.run_id, workspace=root,
+        resume={"approved": True, "approval_id": pending["id"],
+                "wait_started_at": pending["wait_started_at"]},
+    )
+    if resumed.status is RunStatus.ACTING:
+        execution = next(
+            item for item in list_approvals(settings) if item["run_id"] == first.run_id
+        )
+        assert execution["args"]["argv"] == command
+        resumed = agent.run(
+            "verify", run_id=first.run_id, workspace=root,
+            resume={"approved": True, "approval_id": execution["id"],
+                    "expires_at": execution["expires_at"]},
+        )
+    assert resumed.status is not RunStatus.SUCCEEDED
+    assert resumed.completion_status != "verified"
+
+
+def test_resume_without_trusted_initial_snapshot_fails_closed(settings, tmp_path):
+    import sqlite3
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.graph import StateGraph
+    from langgraph.types import interrupt
+
+    settings.trace_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(settings.trace_dir / "checkpoints.sqlite", check_same_thread=False)
+    try:
+        graph = StateGraph(dict)
+
+        def pause(state):
+            interrupt({"kind": "checklist_confirmation"})
+            return state
+
+        graph.add_node("pause", pause)
+        graph.set_entry_point("pause")
+        graph.set_finish_point("pause")
+        saved = graph.compile(checkpointer=SqliteSaver(conn)).invoke(
+            {"task": "verify"}, {"configurable": {"thread_id": "legacy_run"}},
+        )
+        assert "__interrupt__" in saved
+    finally:
+        conn.close()
+    agent = agent_with([], settings)
+    result = agent.run(
+        "verify", run_id="legacy_run", workspace=tmp_path / "ws",
+        resume={"approved": True},
+    )
+    assert result.status is RunStatus.ABORTED
+    assert "trusted initial run snapshot" in (result.error or "")
+
+
+def test_resume_rejects_changed_workspace_and_checks(settings, tmp_path):
+    root = tmp_path / "ws"
+    agent = agent_with([
+        plan_response("confirm checks"),
+        tool_response("propose_goal_checks", checks=[{
+            "requirement": "Review the output", "coverage": "Manual review",
+        }]),
+        observation(),
+    ], settings)
+    first = agent.run("verify", workspace=root)
+    assert first.status is RunStatus.ACTING
+    restarted = agent.run("verify", run_id=first.run_id, workspace=root)
+    assert restarted.status is RunStatus.ABORTED
+    assert "already has a checkpoint" in (restarted.error or "")
+    wrong_workspace = agent.run(
+        "verify", run_id=first.run_id, workspace=tmp_path / "other",
+        resume={"approved": True},
+    )
+    assert wrong_workspace.status is RunStatus.ABORTED
+    assert "trusted initial run snapshot" in (wrong_workspace.error or "")
+    wrong_checks = agent.run(
+        "verify", run_id=first.run_id, workspace=root,
+        task_checks=trusted_pytest_check(), resume={"approved": True},
+    )
+    assert wrong_checks.status is RunStatus.ABORTED
+    assert "cannot be replaced" in (wrong_checks.error or "")
+
+
+def test_high_risk_confirmed_check_waits_for_execution_approval(settings, tmp_path):
+    from server.app import list_approvals
+
+    root = tmp_path / "ws"
+    (root / "test_required.py").write_text(
+        "def test_delivered():\n    assert True\n", encoding="utf-8"
+    )
+    agent = agent_with([
+        plan_response("propose acceptance checks"),
+        tool_response("propose_goal_checks", checks=[{
+            "requirement": "Program prints expected output",
+            "command": [sys.executable, "-c", "print(42)"],
+            "coverage": "Runs the program expression",
+        }]),
+        observation(),
+        tool_response("submit_result", summary="program checked", artifacts=[]),
+        observation(),
+    ], settings)
+    task = "verify the requested behavior"
+    first = agent.run(task, workspace=root)
+    checklist = next(item for item in list_approvals(settings)
+                     if item["run_id"] == first.run_id)
+    second = agent.run(
+        task, run_id=first.run_id, workspace=root,
+        resume={"approved": True, "approval_id": checklist["id"],
+                "wait_started_at": checklist["wait_started_at"]},
+    )
+    assert second.status is RunStatus.ACTING
+    assert second.summary == "Awaiting check execution approval"
+    execution = next(item for item in list_approvals(settings)
+                     if item["run_id"] == first.run_id)
+    assert execution["kind"] == "check_execution_approval"
+    assert execution["args"]["argv"] == [sys.executable, "-c", "print(42)"]
+    third = agent.run(
+        task, run_id=first.run_id, workspace=root,
+        resume={"approved": True, "approval_id": execution["id"],
+                "expires_at": execution["expires_at"]},
+    )
+    assert third.status is RunStatus.SUCCEEDED
+    assert third.completion_status == "verified"
+    assert third.checklist[0].command_status == "passed"
+
+
+def test_read_only_delivery_uses_read_evidence_without_pytest(settings, tmp_path):
+    root = tmp_path / "ws"
+    (root / "notes.md").write_text("The answer is 42.\n", encoding="utf-8")
+    plan = LLMResponse(text=json.dumps({"verification_intent": "read_only", "steps": [
+        {"description": "read the source", "expected_tool": "read_file"},
+        {"description": "submit cited answer", "expected_tool": "submit_result"},
+    ]}))
+    bus = EventBus()
+    agent = agent_with([
+        plan,
+        tool_response("read_file", path="notes.md"),
+        observation(),
+        tool_response("submit_result", summary="[notes.md:1] says 42", artifacts=[]),
+        observation(),
+    ], settings)
+    result = agent.run("read notes and report the answer", workspace=root, bus=bus)
+
+    assert result.status is RunStatus.SUCCEEDED
+    assert result.completion_status == "unverified"
+    assert not any(event.type is EventType.VERIFICATION_RECORDED for event in bus.history())
+
+
+def test_list_dir_read_evidence_keeps_read_only_completion(settings, tmp_path):
+    root = tmp_path / "ws"
+    plan = LLMResponse(text=json.dumps({"verification_intent": "read_only", "steps": [
+        {"description": "list files", "expected_tool": "list_dir"},
+        {"description": "report files", "expected_tool": "submit_result"},
+    ]}))
+    agent = agent_with([
+        plan,
+        tool_response("list_dir", path="."),
+        observation(),
+        tool_response("submit_result", summary="The test file exists", artifacts=[]),
+        observation(),
+    ], settings)
+    result = agent.run("list files", workspace=root)
+    assert result.status is RunStatus.SUCCEEDED
+    assert result.completion_status == "unverified"
+
 
 
 def test_events_are_emitted_on_the_caller_supplied_bus(settings, tmp_path):
@@ -188,7 +518,12 @@ def test_a_verdict_of_replan_rewrites_the_plan(settings, tmp_path):
             "decision": "replan", "reason": "The plan premise is contradicted.",
         })),
         plan_response("try the right thing"),
-        tool_response("write_file", path="ok.py", content="1\n"),
+        LLMResponse(tool_calls=[
+            ToolCall(name="write_file", arguments={"path": "ok.py", "content": "1\n"}),
+            ToolCall(name="submit_result", arguments={
+                "summary": "created ok.py", "artifacts": ["ok.py"],
+            }),
+        ]),
         observation(satisfied=True, verdict="finish"),
         LLMResponse(text="done"),
     ]
@@ -201,7 +536,8 @@ def test_a_verdict_of_replan_rewrites_the_plan(settings, tmp_path):
     )
 
     result = agent_with(queue, settings, retriever=None).run(
-        "do the thing", workspace=tmp_path / "ws", bus=bus
+        "do the thing", workspace=tmp_path / "ws", bus=bus,
+        task_checks=trusted_pytest_check(),
     )
 
     assert revisions == [1]
@@ -285,12 +621,17 @@ def test_observer_checks_all_results_and_failed_batch_cannot_finish(settings, tm
         plan_response("write a file"),
         failed_batch,
         observation(satisfied=True, verdict="finish"),
-        tool_response("write_file", path="ok.py", content="1"),
+        LLMResponse(tool_calls=[
+            ToolCall(name="write_file", arguments={"path": "ok.py", "content": "1"}),
+            ToolCall(name="submit_result", arguments={
+                "summary": "created ok.py", "artifacts": ["ok.py"],
+            }),
+        ]),
         observation(satisfied=True, verdict="finish"),
         LLMResponse(text="verified"),
     ])
     result = Agent(settings=settings, llm=llm).run(
-        "write files", workspace=tmp_path / "ws"
+        "write files", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
     )
     assert result.status is RunStatus.SUCCEEDED
     assert result.iterations == 2
@@ -312,12 +653,19 @@ def test_submission_is_observed_instead_of_bypassing_validation(settings, tmp_pa
         observation(satisfied=False),
         tool_response("write_file", path="ok.py", content="value = 1"),
         observation(),
-        tool_response("run_python", code="from ok import value; assert value == 1"),
+        LLMResponse(tool_calls=[
+            ToolCall(name="run_python", arguments={
+                "code": "from ok import value; assert value == 1",
+            }),
+            ToolCall(name="submit_result", arguments={
+                "summary": "ok.py verified", "artifacts": ["ok.py"],
+            }),
+        ]),
         observation(satisfied=True, verdict="finish"),
         LLMResponse(text="done and checked"),
     ])
     result = Agent(settings=settings, llm=llm).run(
-        "write and verify", workspace=tmp_path / "ws"
+        "write and verify", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
     )
     assert result.status is RunStatus.SUCCEEDED
     assert result.iterations == 3
@@ -341,7 +689,7 @@ def test_submission_uses_prior_verified_evidence(settings, tmp_path):
         LLMResponse(text="created ok.py and verified that it printed 42"),
     ])
     result = Agent(settings=settings, llm=llm).run(
-        "write and verify", workspace=tmp_path / "ws"
+        "write and verify", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
     )
 
     assert result.status is RunStatus.SUCCEEDED
@@ -367,7 +715,7 @@ def test_submission_step_requires_submit_result_tool(settings, tmp_path):
         LLMResponse(text="verified and submitted"),
     ])
     result = Agent(settings=settings, llm=llm).run(
-        "verify and submit", workspace=tmp_path / "ws"
+        "verify and submit", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
     )
 
     assert result.status is RunStatus.SUCCEEDED
@@ -397,7 +745,8 @@ def test_one_verified_tool_can_cover_the_adjacent_verification_step(settings, tm
         LLMResponse(text="verified and submitted"),
     ])
     result = Agent(settings=settings, llm=llm).run(
-        "run, verify, and submit", workspace=tmp_path / "ws"
+        "run, verify, and submit", workspace=tmp_path / "ws",
+        task_checks=trusted_pytest_check(),
     )
 
     assert result.status is RunStatus.SUCCEEDED
