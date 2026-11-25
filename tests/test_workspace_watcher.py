@@ -282,3 +282,23 @@ def test_record_inside_workspace_rejected_and_instances_independent(ctx: ToolCon
     assert b.scan().workspace_version == 1
     with pytest.raises(TypeError):
         a.snapshot.digests["new.py"] = "forged"
+
+
+def test_restore_checkpoint_preserves_version_or_marks_changed_content(
+    ctx: ToolContext,
+) -> None:
+    ctx.workspace.write("app.py", "VALUE = 1\n")
+    original = make_watcher(ctx)
+    ctx.workspace.write("app.py", "VALUE = 2\n")
+    assert original.scan(full=True).workspace_version == 1
+    digest = original.workspace_digest
+
+    restarted = make_watcher(ctx)
+    assert restarted.workspace_version == 0
+    assert not restarted.restore_checkpoint(1, digest)
+    assert restarted.scan(full=True).workspace_version == 1
+
+    changed_while_stopped = make_watcher(ctx)
+    ctx.workspace.write("app.py", "VALUE = 3\n")
+    assert changed_while_stopped.restore_checkpoint(1, digest)
+    assert changed_while_stopped.scan(full=True).workspace_version == 2

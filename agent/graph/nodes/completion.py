@@ -58,6 +58,9 @@ class CompletionNodes:
                 execute=has_candidate and bool(plan and plan.complete)
                 and all(result.ok for result in results),
             )
+            if updates.get("submission_revalidation_pending"):
+                updates.update(confirmation)
+                return updates
         else:
             # P8-1 消融基线（组 A/C）：不执行可信检查，只按 P1-3 之前的
             # “观察者判定完成或计划走完”语义收尾，结论固定为 unverified。
@@ -233,7 +236,7 @@ class CompletionNodes:
         """Keep acceptance and optional memory capture in one workspace lease."""
         with exclusive_workspace(self.d.ctx):
             updates = self.gate.evaluate(state, execute=execute, final=final)
-            if self.memory_runtime is None:
+            if self.memory_runtime is None or updates.get("submission_revalidation_pending"):
                 return updates
             try:
                 runtime = self.memory_runtime.process(state.get("memory_event_ids", []))

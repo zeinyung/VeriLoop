@@ -120,6 +120,7 @@ def build_graph(
         "completion",
         routes.after_completion,
         {
+            "completion": "completion",
             "act": "act",
             "recovery_judge": "recovery_judge",
             "summarise": "summarise",

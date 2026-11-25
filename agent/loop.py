@@ -177,9 +177,12 @@ class Agent:
                 }
             else:
                 saved = checkpointer.get_tuple({"configurable": {"thread_id": run_id}})
+                saved_values = (
+                    saved.checkpoint.get("channel_values", {}) if saved is not None else {}
+                )
                 snapshot = (
-                    saved.checkpoint.get("channel_values", {}).get("trusted_run")
-                    if saved is not None else None
+                    saved_values.get("trusted_run")
+                    if isinstance(saved_values, dict) else None
                 )
                 if (
                     not isinstance(snapshot, dict)
@@ -191,6 +194,14 @@ class Agent:
                 ):
                     raise ValueError("trusted initial run snapshot is missing or invalid")
                 trusted_run = snapshot
+                changed = watcher.restore_checkpoint(
+                    saved_values.get("workspace_version", 0),
+                    saved_values.get("workspace_digest", ""),
+                )
+                log.info(
+                    "run %s restored workspace watcher at version %s; changed=%s",
+                    run_id, watcher.workspace_version, changed,
+                )
                 if task_checks is not None:
                     raise ValueError("task checks cannot be replaced while resuming a run")
                 required_checks = [

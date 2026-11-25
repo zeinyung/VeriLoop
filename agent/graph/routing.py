@@ -51,6 +51,10 @@ class GraphRoutes:
             return "summarise"
         if terminal_reason(state, self.settings):
             return "halt"
+        if state.get("program_stop_reason"):
+            return "halt"
+        if state.get("submission_revalidation_pending"):
+            return "completion"
         if state.get("recovery_trigger") is not None:
             return "recovery_judge"
         return "act"

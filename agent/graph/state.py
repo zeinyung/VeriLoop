@@ -71,6 +71,7 @@ class AgentState(TypedDict, total=False):
     memory_event_ids: list[str]
     completion: CompletionDecision | None
     submission_accepted: bool
+    submission_revalidation_pending: bool
     last_observation: Observation | None
     history: list[str]
 
@@ -159,6 +160,7 @@ def initial_state(
         memory_event_ids=[],
         completion=None,
         submission_accepted=False,
+        submission_revalidation_pending=False,
         last_observation=None,
         history=[],
         workspace_version=0,
@@ -281,6 +283,7 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "evidence": [item.model_dump(mode="json") for item in state.get("evidence", [])],
         "evidence_version": state.get("evidence_version", 0),
         "submission": state.get("submission"),
+        "submission_revalidation_pending": state.get("submission_revalidation_pending", False),
         "required_checks": [item.model_dump(mode="json")
                             for item in state.get("required_checks", [])],
         "proposed_checks": [item.model_dump(mode="json", exclude_defaults=True)

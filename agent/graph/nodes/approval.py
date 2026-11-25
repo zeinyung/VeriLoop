@@ -23,11 +23,47 @@ def required_tool_call_id(call: MessageToolCall) -> str:
     return call_id
 
 
+def submission_batch_error(calls: list[MessageToolCall]) -> str | None:
+    positions = [index for index, call in enumerate(calls) if call["name"] == "submit_result"]
+    if len(positions) > 1:
+        return "submit_result may appear only once in a tool batch"
+    if positions and positions[0] != len(calls) - 1:
+        return "submit_result must be the last tool call in a tool batch"
+    return None
+
+
+def submission_blocks_tools(state: AgentState, pending: object) -> bool:
+    return state.get("submission") is not None or pending is not None
+
+
 def approval(state: AgentState, deps: Deps) -> AgentState:
     """Classify calls and pause for consent; never invoke a tool here."""
     message = state["messages"][-1]
     if not isinstance(message, AIMessage):
         raise TypeError("approval requires an AIMessage")
+    replay_shape = (
+        not state.get("submission_accepted", False)
+        and not state.get("finished", False)
+        and state.get("submission") is None
+        and deps.ctx.scratch.get("submitted") is not None
+        and not deps.ctx.scratch.get("submission_accepted")
+        and len(message.tool_calls) == 1
+        and message.tool_calls[0]["name"] == "submit_result"
+    )
+    if submission_blocks_tools(state, deps.ctx.scratch.get("submitted")) and not replay_shape:
+        return AgentState(
+            approval_refusals={
+                required_tool_call_id(call): "tool calls are closed for the submitted result"
+                for call in message.tool_calls
+            }
+        )
+    batch_error = submission_batch_error(message.tool_calls)
+    if batch_error is not None:
+        return AgentState(
+            approval_refusals={
+                required_tool_call_id(call): batch_error for call in message.tool_calls
+            }
+        )
     policy = RiskPolicy(
         timeout_threshold_s=deps.settings.shell_timeout,
         disk_quota_bytes=deps.settings.max_file_bytes,
@@ -110,4 +146,6 @@ __all__ = [
     "ApprovalNode",
     "approval",
     "required_tool_call_id",
+    "submission_batch_error",
+    "submission_blocks_tools",
 ]

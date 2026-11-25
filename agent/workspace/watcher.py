@@ -71,6 +71,19 @@ class WorkspaceWatcher:
     def workspace_digest(self) -> str:
         return self.snapshot.workspace_digest
 
+    def restore_checkpoint(self, version: int, digest: str) -> bool:
+        """Align a new process with its saved version; changed content advances it once."""
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            raise ValueError("invalid checkpoint workspace version")
+        if not isinstance(digest, str):
+            raise ValueError("invalid checkpoint workspace digest")
+        if not digest:
+            return False  # checkpoints predating the first workspace snapshot
+        self.scan(full=True)
+        changed = self.workspace_digest != digest
+        self.workspace_version = version + int(changed)
+        return changed
+
     @staticmethod
     def diff(before: WorkspaceSnapshot, after: WorkspaceSnapshot) -> tuple[str, ...]:
         """只按路径与内容摘要比较，touch 和同内容重写不构成变化。"""

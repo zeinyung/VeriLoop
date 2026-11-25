@@ -17,7 +17,11 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from agent.errors import ToolError
-from agent.graph.nodes.approval import required_tool_call_id
+from agent.graph.nodes.approval import (
+    required_tool_call_id,
+    submission_batch_error,
+    submission_blocks_tools,
+)
 from agent.graph.nodes.common import Deps
 from agent.graph.nodes.recovery import record_tool_batch, terminal_reason
 from agent.graph.state import AgentState, note
@@ -91,6 +95,24 @@ class ToolExecutionNode:
                 elif record.get("phase") == "post":
                     post = record
         return pre, post
+
+    def _can_replay_submission(self, message: AIMessage, state: AgentState) -> bool:
+        if (
+            state.get("submission_accepted", False)
+            or state.get("finished", False)
+            or state.get("submission") is not None
+            or self.d.ctx.scratch.get("submitted") is None
+            or self.d.ctx.scratch.get("submission_accepted")
+            or len(message.tool_calls) != 1
+            or message.tool_calls[0]["name"] != "submit_result"
+        ):
+            return False
+        call = message.tool_calls[0]
+        pre, post = self._intent_history(call)
+        return post is not None or (
+            pre is not None
+            and submission_already_recorded(self.d.ctx, state.get("submission"), call["args"])
+        )
 
     def _intent_base(self, call: MessageToolCall) -> dict[str, Any]:
         key = hashlib.sha256(fingerprint(call["name"], call["args"]).encode()).hexdigest()
@@ -268,7 +290,37 @@ class ToolExecutionNode:
             raise TypeError("the tools node requires an AIMessage")
         reason = terminal_reason(state, self.d.settings, check_iterations=False)
         if reason is not None:
-            return self._terminal_refusal(message, reason)
+            return self._batch_refusal(
+                message,
+                reason,
+                error_type="terminal_refusal",
+                reason_code="run_already_terminal",
+            )
+        if submission_blocks_tools(state, self.d.ctx.scratch.get("submitted")):
+            try:
+                replay = self._can_replay_submission(message, state)
+            except OSError as exc:
+                return self._batch_refusal(
+                    message,
+                    f"submission intent log unavailable: {exc}",
+                    error_type="intent_log_unavailable",
+                    reason_code="submission_replay",
+                )
+            if not replay:
+                return self._batch_refusal(
+                    message,
+                    "tool calls are closed for the submitted result",
+                    error_type="submission_closed",
+                    reason_code="submitted_result",
+                )
+        batch_error = submission_batch_error(message.tool_calls)
+        if batch_error is not None:
+            return self._batch_refusal(
+                message,
+                batch_error,
+                error_type="invalid_tool_batch",
+                reason_code="submission_order",
+            )
         attempts = dict(state.get("call_attempts", {}))
         messages: list[AnyMessage] = []
         results: list[ToolResult] = []
@@ -419,7 +471,14 @@ class ToolExecutionNode:
             seen_calls=state.get("seen_calls", {}),
         )
 
-    def _terminal_refusal(self, message: AIMessage, reason: str) -> AgentState:
+    def _batch_refusal(
+        self,
+        message: AIMessage,
+        reason: str,
+        *,
+        error_type: str,
+        reason_code: str,
+    ) -> AgentState:
         """为已发出的每个调用生成失败结果，且不执行任何副作用。"""
         calls = list(message.tool_calls)
         results = [
@@ -429,10 +488,10 @@ class ToolExecutionNode:
                 ok=False,
                 error=reason,
                 failure=make_failure(
-                    "terminal_refusal",
+                    error_type,
                     "stop",
                     "tool_node",
-                    stable_fields={"reason": "run_already_terminal"},
+                    stable_fields={"reason": reason_code},
                     execution_attempted=False,
                     counts_toward_streak=False,
                 ),

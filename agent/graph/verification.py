@@ -195,6 +195,7 @@ def collect_submission_candidate(ctx: ToolContext, state: AgentState) -> AgentSt
     return AgentState(
         submission=candidate,
         submission_accepted=False,
+        submission_revalidation_pending=False,
         artifacts=list(candidate["artifacts"]),
     )
 
@@ -203,7 +204,7 @@ class CompletionGate:
     """持有独立可信集合；只有此模块能把运行置为完成及成功。
 
     G9 在构造时冻结测试输入，执行前后复核，不能建立只读时使用 degraded 摘要核对。
-    G6 绑定 submit_result 的候选快照；排他验收与接受前复核通过后才接受。
+    G6 将 submit_result 视为验收请求；检查改变工作区时，重定版并完整复核一次。
     """
 
     def __init__(
@@ -614,7 +615,7 @@ class CompletionGate:
     def finalize_verified_snapshot(
         self, state: AgentState, *, execute: bool = False, final: bool = False,
     ) -> AgentState:
-        """绑定候选提交时的内容；拒绝不持久占用候选或接受锁。"""
+        """按当前候选版本验收；检查造成变化时经 checkpoint 重验一次。"""
         from agent.graph.state import AgentState
 
         with exclusive_workspace(self.ctx):
@@ -642,6 +643,42 @@ class CompletionGate:
             current["workspace_version"] = latest.workspace_version
             current["workspace_digest"] = latest.snapshot.workspace_digest
             current["workspace_files"] = dict(latest.snapshot.digests)
+            if (
+                candidate is not None
+                and execute
+                and not final
+                and not issues
+                and not current.get("submission_revalidation_pending", False)
+                and snapshot_issues(latest)
+            ):
+                retargeted = {
+                    **candidate,
+                    "requested_snapshot_digest": candidate.get(
+                        "requested_snapshot_digest", candidate["snapshot_digest"]
+                    ),
+                    "requested_snapshot_version": candidate.get(
+                        "requested_snapshot_version", candidate["snapshot_version"]
+                    ),
+                    "snapshot_digest": latest.snapshot.workspace_digest,
+                    "snapshot_version": latest.workspace_version,
+                }
+                log.info(
+                    "run %s revalidating submission workspace version %s as %s",
+                    self.ctx.run_id,
+                    candidate["snapshot_version"],
+                    latest.workspace_version,
+                )
+                updates.update(AgentState(
+                    submission=retargeted,
+                    submission_revalidation_pending=True,
+                    review=None,
+                    completion=None,
+                    last_results=batch_results,
+                    workspace_version=latest.workspace_version,
+                    workspace_digest=latest.snapshot.workspace_digest,
+                    workspace_files=dict(latest.snapshot.digests),
+                ))
+                return updates
             progress = progress_from_gate(
                 state,
                 evidence=current.get("evidence", []),
@@ -697,7 +734,14 @@ class CompletionGate:
                 workspace_files=dict(latest.snapshot.digests),
                 checklist_results=self._checklist_outcomes(current),
                 completion=decision, finished=False, submission_accepted=False,
+                submission_revalidation_pending=False,
             ))
+            if issues and candidate is not None:
+                updates["program_stop_reason"] = (
+                    "submission workspace changed from target version "
+                    f"{candidate['snapshot_version']} to {latest.workspace_version} "
+                    "outside the allowed revalidation"
+                )
             if decision.allowed:
                 updates.update(AgentState(finished=True, status=RunStatus.SUCCEEDED))
                 if candidate is not None:
