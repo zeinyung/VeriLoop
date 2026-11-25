@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from agent.graph.verification import ProgressSignal, VerificationResult
+from agent.graph.verification_types import ProgressSignal, VerificationResult
 from agent.tool_failures import (
     attempt_digest,
     legacy_failure,

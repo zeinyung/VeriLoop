@@ -12,8 +12,10 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from agent.config import Settings
-from agent.graph import verification
+from agent.graph import check_runner, verification
 from agent.graph.nodes import Deps, Nodes
+from agent.graph.nodes.completion import CompletionNodes
+from agent.graph.nodes.summarise import SummariseNode
 from agent.graph.state import AgentState, initial_state
 from agent.graph.verification import (
     CheckSpec,
@@ -24,10 +26,11 @@ from agent.graph.verification import (
 from agent.llm.base import LLMResponse
 from agent.llm.scripted import ScriptedClient
 from agent.loop import Agent
-from agent.observability.events import EventBus
+from agent.memory.runtime import MemoryRuntimeResult
+from agent.observability.events import EventBus, EventType
 from agent.tools import registry, shell
 from agent.tools.registry import ToolContext
-from agent.types import ExecutionResult, Plan, RunStatus, Step, StepStatus, ToolCall
+from agent.types import ExecutionResult, Plan, RunStatus, Step, StepStatus, ToolCall, Usage
 from agent.workspace.watcher import WorkspaceWatcher
 
 
@@ -98,6 +101,89 @@ def test_tool_records_candidate_without_accepting_or_finishing(ctx: ToolContext)
     assert state["submission"]["artifacts"] == ["answer.py"]
     assert "submitted" not in ctx.scratch
     assert not state["finished"]
+
+
+def test_summarise_uses_checkpointed_accepted_submission_after_scratch_is_lost(
+    ctx: ToolContext,
+) -> None:
+    state = initial_state("run_test", "deliver")
+    state["status"] = RunStatus.SUCCEEDED
+    state["iterations"] = ctx.settings.max_iterations
+    state["submission_accepted"] = True
+    state["submission"] = {"summary": "accepted from checkpoint", "artifacts": []}
+    ctx.scratch.clear()
+    deps = Deps(
+        settings=ctx.settings, llm=ScriptedClient([]), registry=registry,
+        ctx=ctx, bus=EventBus(ctx.run_id),
+    )
+
+    result = SummariseNode(deps)(state)
+    assert result["summary"] == "accepted from checkpoint"
+
+
+def test_completion_node_captures_memory_after_decision_under_workspace_lock(
+    ctx: ToolContext,
+) -> None:
+    gate, state = prepare(ctx)
+    bus = EventBus(ctx.run_id)
+    ctx.events = bus
+    state["memory_event_ids"] = ["old"]
+    state["usage"] = Usage(input_tokens=2)
+    seen: list[list[str]] = []
+
+    class Runtime:
+        def process(self, watermark: list[str]) -> MemoryRuntimeResult:
+            assert ctx.scratch.get("workspace_lease") is not None
+            assert bus.history()[-1].type is EventType.COMPLETION_DECIDED
+            seen.append(watermark)
+            return MemoryRuntimeResult(
+                processed_event_ids=("old", "new"), status="ok",
+                usage=Usage(input_tokens=3),
+            )
+
+    deps = Deps(
+        settings=ctx.settings, llm=ScriptedClient([]), registry=registry,
+        ctx=ctx, bus=bus,
+    )
+    node = CompletionNodes(
+        deps, gate, memory_runtime=Runtime(), gate_enabled=True, replan_enabled=True,
+    )
+
+    updates = node.finalize(state)
+
+    assert seen == [["old"]]
+    assert updates["memory_event_ids"] == ["old", "new"]
+    assert updates["usage"].input_tokens == 5
+    assert [event.type for event in bus.history()[-2:]] == [
+        EventType.COMPLETION_DECIDED, EventType.MEMORY_CAPTURE_RECORDED,
+    ]
+
+
+def test_memory_capture_failure_preserves_completion_and_watermark(ctx: ToolContext) -> None:
+    gate, state = prepare(ctx)
+    bus = EventBus(ctx.run_id)
+    ctx.events = bus
+    state["memory_event_ids"] = ["old"]
+
+    class Runtime:
+        def process(self, watermark: list[str]) -> MemoryRuntimeResult:
+            raise RuntimeError("capture failed")
+
+    deps = Deps(
+        settings=ctx.settings, llm=ScriptedClient([]), registry=registry,
+        ctx=ctx, bus=bus,
+    )
+    node = CompletionNodes(
+        deps, gate, memory_runtime=Runtime(), gate_enabled=True, replan_enabled=True,
+    )
+
+    updates = node.finalize(state)
+
+    assert updates["status"] is RunStatus.FAILED
+    assert not updates["completion"].allowed
+    assert "memory_event_ids" not in updates
+    assert state["memory_event_ids"] == ["old"]
+    assert bus.history()[-1].type is EventType.WARNING
 
 
 def test_rejected_candidate_is_cleared_and_second_submission_is_accepted(ctx: ToolContext) -> None:
@@ -462,7 +548,7 @@ def test_harness_retains_unicode_streams_without_changing_verdict(
         captured.append(result)
         return result
 
-    monkeypatch.setattr(verification, "_execute_result", capture)
+    monkeypatch.setattr(check_runner, "_execute_result", capture)
     check = CheckSpec(
         check_id="unicode_output",
         name="Unicode output",

@@ -8,7 +8,7 @@ import httpx
 import pytest
 from ov_fakes import FakeOpenViking, make_settings, make_store
 
-from agent.memory.facts import parse_fact
+from agent.memory.facts import build_fact, parse_fact
 from agent.memory.openviking_backend import FactProposal, FactScope
 from agent.memory.openviking_client import OpenVikingError
 from agent.memory.openviking_state import MemoryStateStore
@@ -102,6 +102,27 @@ def test_replay_uses_registered_scope_mapping_for_other_projects(
     report = store.replay_tombstones()
 
     assert report["removed"] == [created.memory_id]
+    assert uri not in fake.files
+
+
+def test_delete_registers_scope_mapping_for_preexisting_fact(tmp_path: Path) -> None:
+    fake = FakeOpenViking()
+    store = make_store(make_settings(tmp_path), fake)
+    scope = FactScope.project("preexisting-project")
+    memory_id = "mem_" + "a" * 32
+    uri = scope.fact_uri(memory_id)
+    fact = build_fact(
+        memory_id=memory_id, description="Existing", content="Previously stored fact",
+        fact_type="project", scope_id_value=scope.scope_id, version=1,
+        status="active", source_kind="user_message", source_ref="test",
+    )
+    fake.files[uri] = fact.render()
+    assert store.state.scope_identity(scope.scope_id) is None
+
+    assert store.forget_fact(memory_id, scope=scope).status == "done"
+    assert store.state.scope_identity(scope.scope_id) == scope.identity
+    fake.files[uri] = fact.render()
+    assert store.replay_tombstones()["removed"] == [memory_id]
     assert uri not in fake.files
 
 

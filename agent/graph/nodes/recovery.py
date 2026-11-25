@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from agent.graph.nodes.common import Deps, ModelNode, over_budget
 from agent.graph.replan_policy import ReplanTrigger, record_tool_outcomes
 from agent.graph.state import AgentState, CachedRecovery, merge_usage, note
-from agent.graph.verification import ProgressSignal, RecoveryDecision
+from agent.graph.verification_types import ProgressSignal, RecoveryDecision
 from agent.llm.structured import RecoveryOutput
 from agent.observability.events import EventType
 from agent.types import (

@@ -6,9 +6,12 @@ import hashlib
 import json
 import re
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from agent.memory.facts import FACT_TYPES, FactSchemaError, MemoryFact, build_fact
-from agent.memory.openviking_backend import FactScope
+
+if TYPE_CHECKING:
+    from agent.memory.openviking_backend import FactScope
 
 _FIELDS = re.compile(r"\n\n<!-- MEMORY_FIELDS\s*\n(.*?)\n-->\s*$", re.DOTALL)
 _NATIVE_PATH = re.compile(

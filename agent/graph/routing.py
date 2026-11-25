@@ -7,7 +7,8 @@ from langchain_core.messages import AIMessage
 from agent.config import Settings
 from agent.graph.nodes.recovery import terminal_reason
 from agent.graph.state import AgentState
-from agent.graph.verification import CompletionGate, RecoveryDecision
+from agent.graph.verification import CompletionGate
+from agent.graph.verification_types import RecoveryDecision
 
 
 class GraphRoutes:

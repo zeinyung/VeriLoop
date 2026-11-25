@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from agent.errors import ToolError
-from agent.graph import protected_tests, verification
+from agent.graph import check_runner, protected_tests, verification
 from agent.graph.protected_tests import ProtectedTests
 from agent.graph.state import AgentState, initial_state
 from agent.graph.verification import (
@@ -199,7 +199,7 @@ def test_degraded_rechecks_workspace_and_execution_copy_after_process(
 ) -> None:
     monkeypatch.setattr(protected_tests, "probe_readonly", lambda _path, _ctx: False)
     gate, state = prepare(ctx)
-    original = verification._execute_result
+    original = check_runner._execute_result
 
     def mutate_after_check(
         argv: list[str],
@@ -215,7 +215,7 @@ def test_degraded_rechecks_workspace_and_execution_copy_after_process(
         path.write_text(SOURCE + "# changed while running\n", encoding="utf-8")
         return execution
 
-    monkeypatch.setattr(verification, "_execute_result", mutate_after_check)
+    monkeypatch.setattr(check_runner, "_execute_result", mutate_after_check)
     result, evidence = execute(gate, state)
     assert evidence.exit_code == 0
     assert evidence.status == "invalid"
@@ -374,7 +374,7 @@ def test_deleted_snapshot_directory_is_invalid(
 ) -> None:
     monkeypatch.setattr(protected_tests, "probe_readonly", lambda _path, _ctx: False)
     gate, state = prepare(ctx)
-    original = verification._execute_result
+    original = check_runner._execute_result
 
     def remove_copy(argv: list[str], tool_ctx: ToolContext, timeout: float) -> ExecutionResult:
         execution = original(argv, tool_ctx, timeout)
@@ -385,7 +385,7 @@ def test_deleted_snapshot_directory_is_invalid(
         path.parent.rmdir()
         return execution
 
-    monkeypatch.setattr(verification, "_execute_result", remove_copy)
+    monkeypatch.setattr(check_runner, "_execute_result", remove_copy)
     result, evidence = execute(gate, state)
     assert evidence.status == "invalid"
     assert evidence.exit_code == 0
@@ -398,7 +398,7 @@ def test_degraded_delete_then_restore_has_explicit_honesty_note(
 ) -> None:
     monkeypatch.setattr(protected_tests, "probe_readonly", lambda _path, _ctx: False)
     gate, state = prepare(ctx)
-    original = verification._execute_result
+    original = check_runner._execute_result
 
     def restore_before_digest(
         argv: list[str], tool_ctx: ToolContext, timeout: float
@@ -410,7 +410,7 @@ def test_degraded_delete_then_restore_has_explicit_honesty_note(
         path.write_bytes(contents)
         return execution
 
-    monkeypatch.setattr(verification, "_execute_result", restore_before_digest)
+    monkeypatch.setattr(check_runner, "_execute_result", restore_before_digest)
     result, evidence = execute(gate, state)
     assert evidence.status == "passed"
     assert "degraded 无法阻止运行中删除后恢复" in evidence.protection_notes

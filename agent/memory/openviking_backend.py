@@ -743,6 +743,7 @@ class OpenVikingMemoryBackend:
                         ),
                     ),
                 )
+            self._remember_scope(scope)
             self._state.add_tombstone(
                 memory_id=memory_id,
                 scope_id=scope.scope_id,
@@ -842,7 +843,16 @@ class OpenVikingMemoryBackend:
         entries: list[Any] = []
         offset = 0
         while True:
-            page = self._client.ls_page(uri, node_limit=256, offset=offset)
+            try:
+                page = self._client.ls_page(uri, node_limit=256, offset=offset)
+            except OpenVikingNotFound as exc:
+                if offset == 0:
+                    raise
+                raise StoreError(f"OpenViking ls lost page at {uri} offset {offset}") from exc
+            except OpenVikingError as exc:
+                raise StoreError(
+                    f"cannot list memory directory {uri} at offset {offset}: {exc}"
+                ) from exc
             entries.extend(page.entries)
             if not page.has_more:
                 return entries
@@ -850,16 +860,13 @@ class OpenVikingMemoryBackend:
                 raise StoreError(f"OpenViking ls returned an empty non-final page: {uri}")
             offset += len(page.entries)
 
-    def _native_entries(self, scope: FactScope, *, limit: int | None) -> list[Any]:
+    def _native_entries(self, scope: FactScope) -> list[Any]:
         from agent.memory.native_reader import native_roots
 
         entries: list[Any] = []
         for root in native_roots(scope):
             try:
-                if limit is None:
-                    entries.extend(self._list_all_entries(root))
-                else:
-                    entries.extend(self._client.ls(root, node_limit=limit))
+                entries.extend(self._list_all_entries(root))
             except OpenVikingNotFound:
                 continue
         return entries
@@ -873,32 +880,37 @@ class OpenVikingMemoryBackend:
             return []
         tombstones = self._state.tombstoned_ids(scope.scope_id)
         facts: FactList = []
-        for entry in self._native_entries(scope, limit=None):
+        for entry in self._native_entries(scope):
             if entry.is_dir or native_id(entry.uri) in tombstones:
                 continue
             try:
-                fact = parse_native_fact(self._client.read(entry.uri, raw=True), uri=entry.uri, scope=scope)
-            except (OpenVikingNotFound, OpenVikingError, FactSchemaError) as exc:
-                log.info("skipping unreadable native memory %s: %s", entry.uri, exc)
-                continue
+                fact = parse_native_fact(
+                    self._client.read(entry.uri, raw=True), uri=entry.uri, scope=scope
+                )
+            except (OpenVikingError, FactSchemaError) as exc:
+                raise StoreError(f"cannot list memory {entry.uri}: {exc}") from exc
             facts.append(fact)
         return facts
 
     def _get_native_fact(self, memory_id: str, *, scope: FactScope) -> MemoryFact | None:
-        from agent.memory.native_reader import native_id, parse_native_fact
+        from agent.memory.native_reader import parse_native_fact
 
-        for entry in self._native_entries(scope, limit=5000):
-            if not entry.is_dir and native_id(entry.uri) == memory_id:
-                return parse_native_fact(self._client.read(entry.uri, raw=True), uri=entry.uri, scope=scope)
-        return None
+        uri = self._find_native_uri(memory_id, scope=scope)
+        if uri is None:
+            return None
+        return parse_native_fact(self._client.read(uri, raw=True), uri=uri, scope=scope)
 
     def _find_native_uri(self, memory_id: str, *, scope: FactScope) -> str | None:
-        from agent.memory.native_reader import native_id
+        from agent.memory.native_reader import native_uri_for_id
 
-        for entry in self._native_entries(scope, limit=5000):
-            if not entry.is_dir and native_id(entry.uri) == memory_id:
-                return entry.uri
-        return None
+        return native_uri_for_id(
+            memory_id, scope=scope,
+            uris=[entry.uri for entry in self._native_entries(scope) if not entry.is_dir],
+        )
+
+    def is_native_fact(self, memory_id: str, *, scope: FactScope) -> bool:
+        """Whether an ID resolves to a native fact in the authorized project scope."""
+        return self._find_native_uri(memory_id, scope=scope) is not None
 
     # --- 召回 ---------------------------------------------------------
     def recall_facts(
@@ -1264,9 +1276,8 @@ class OpenVikingMemoryBackend:
                 continue
             try:
                 fact = parse_fact(self._client.read(entry.uri), expected_uri=entry.uri)
-            except (OpenVikingNotFound, OpenVikingError, FactSchemaError) as exc:
-                log.info("skipping unreadable memory %s: %s", entry.uri, exc)
-                continue
+            except (OpenVikingError, FactSchemaError) as exc:
+                raise StoreError(f"cannot list memory {entry.uri}: {exc}") from exc
             if fact.metadata.scope_id != scope.scope_id:
                 continue
             if statuses is not None and fact.metadata.status not in set(statuses):
@@ -1354,16 +1365,7 @@ def _conflict_signals(facts: Sequence[MemoryFact]) -> tuple[RecallSignal, ...]:
 
 
 def build_openviking_backend(settings: Any) -> OpenVikingMemoryBackend:
-    return OpenVikingMemoryBackend(
-        settings,
-        client=OpenVikingClient(
-            str(settings.openviking_url),
-            api_key=str(settings.openviking_api_key),
-            account=str(settings.openviking_account or ""),
-            user=str(settings.openviking_user or ""),
-            timeout=float(settings.memory_request_timeout_s),
-        ),
-    )
+    return OpenVikingMemoryBackend(settings)
 
 
 __all__ = [

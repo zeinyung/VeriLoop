@@ -6,6 +6,7 @@ from typing import Any
 
 from langgraph.graph import END, StateGraph
 
+from agent.graph.check_runner import build_required_checks
 from agent.graph.nodes import Deps, Nodes
 from agent.graph.nodes.approval import ApprovalNode
 from agent.graph.nodes.common import over_budget
@@ -15,7 +16,8 @@ from agent.graph.nodes.recovery import RecoveryNode
 from agent.graph.nodes.reviewer import ChecklistReviewer
 from agent.graph.routing import GraphRoutes
 from agent.graph.state import AgentState
-from agent.graph.verification import CheckSpec, CompletionGate, build_required_checks
+from agent.graph.verification import CompletionGate
+from agent.graph.verification_types import CheckSpec
 from agent.memory.runtime import MemoryRuntime
 
 __all__ = ["build_graph", "over_budget"]
@@ -42,7 +44,6 @@ def build_graph(
         required_checks
         if required_checks is not None
         else build_required_checks(deps.ctx.workspace.root),
-        memory_runtime=memory_runtime,
         reviewer=ChecklistReviewer(deps),
         protected_snapshot=protected_snapshot,
     )
@@ -52,6 +53,7 @@ def build_graph(
     completion = CompletionNodes(
         deps,
         gate,
+        memory_runtime=memory_runtime,
         gate_enabled=gate_enabled,
         replan_enabled=replan_enabled,
     )

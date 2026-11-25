@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 
 from langchain_core.messages import HumanMessage
@@ -12,10 +13,14 @@ from agent.checks import ProposedCheck, checks_digest
 from agent.graph.nodes.common import Deps
 from agent.graph.nodes.recovery import record_terminal_round, terminal_reason
 from agent.graph.replan_policy import evaluate, record_round, suppressed_trigger
-from agent.graph.state import AgentState
-from agent.graph.verification import CompletionDecision, CompletionGate
+from agent.graph.state import AgentState, merge_usage
+from agent.graph.verification import CompletionGate, exclusive_workspace
+from agent.graph.verification_types import CompletionDecision
+from agent.memory.runtime import MemoryRuntime
 from agent.observability.events import EventType
 from agent.types import RunStatus, StepStatus, Verdict
+
+log = logging.getLogger(__name__)
 
 
 class CompletionNodes:
@@ -24,11 +29,13 @@ class CompletionNodes:
         deps: Deps,
         gate: CompletionGate,
         *,
+        memory_runtime: MemoryRuntime | None,
         gate_enabled: bool,
         replan_enabled: bool,
     ) -> None:
         self.d = deps
         self.gate = gate
+        self.memory_runtime = memory_runtime
         self.gate_enabled = gate_enabled
         self.replan_enabled = replan_enabled
 
@@ -46,7 +53,7 @@ class CompletionNodes:
             has_candidate = bool(
                 state.get("submission") or self.d.ctx.scratch.get("submitted")
             )
-            updates = self.gate.evaluate(
+            updates = self._evaluate_with_capture(
                 state,
                 execute=has_candidate and bool(plan and plan.complete)
                 and all(result.ok for result in results),
@@ -218,4 +225,37 @@ class CompletionNodes:
         if not self.gate_enabled:
             # 消融基线没有可信检查可跑；halt/finished 的状态已由前面的节点定好。
             return AgentState()
-        return self.gate.evaluate(state, final=True)
+        return self._evaluate_with_capture(state, final=True)
+
+    def _evaluate_with_capture(
+        self, state: AgentState, *, execute: bool = False, final: bool = False,
+    ) -> AgentState:
+        """Keep acceptance and optional memory capture in one workspace lease."""
+        with exclusive_workspace(self.d.ctx):
+            updates = self.gate.evaluate(state, execute=execute, final=final)
+            if self.memory_runtime is None:
+                return updates
+            try:
+                runtime = self.memory_runtime.process(state.get("memory_event_ids", []))
+            except Exception as exc:  # noqa: BLE001 - memory failure must not alter task completion
+                log.warning("memory capture failed: %s", exc)
+                if self.d.ctx.events is not None:
+                    self.d.ctx.events.emit(
+                        EventType.WARNING,
+                        message=f"memory_capture_failed: {type(exc).__name__}: {exc}",
+                    )
+                return updates
+            updates["memory_event_ids"] = list(runtime.processed_event_ids)
+            updates["usage"] = merge_usage(
+                AgentState(**{**state, **updates}), runtime.usage
+            )
+            if self.d.ctx.events is not None:
+                self.d.ctx.events.emit(
+                    EventType.MEMORY_CAPTURE_RECORDED,
+                    status=runtime.status,
+                    job_id=runtime.job_id,
+                    candidates=runtime.candidates,
+                    watermark_advanced=runtime.advanced,
+                    detail=runtime.detail[:200],
+                )
+            return updates

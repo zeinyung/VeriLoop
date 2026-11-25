@@ -14,7 +14,7 @@ from langgraph.graph.message import add_messages
 
 from agent.checks import CheckOutcome, ProposedCheck, ReviewRecord
 from agent.graph.replan_policy import ReplanTrigger
-from agent.graph.verification import (
+from agent.graph.verification_types import (
     CheckSpec,
     CompletionDecision,
     ProgressSignal,

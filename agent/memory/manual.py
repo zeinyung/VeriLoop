@@ -55,18 +55,12 @@ def _fact_backend(backend: OpenVikingMemoryBackend) -> OpenVikingMemoryBackend:
     return backend
 
 
-def _fact_scope(backend: OpenVikingMemoryBackend, settings: Settings,
-                project: str | None) -> FactScope:
-    scope = _scope(settings, project)
-    backend.state.remember_scope(scope_id=scope.scope_id, identity=scope.identity)
-    return scope
-
-
 def fact_scope_for(
     backend: OpenVikingMemoryBackend, settings: Settings, project: str | None = None
 ) -> FactScope:
     """公开的作用域解析入口（CLI/API 共用），不写任何事实。"""
-    return _fact_scope(_fact_backend(backend), settings, project)
+    _fact_backend(backend)
+    return _scope(settings, project)
 
 
 def _require_fact_type(fact_type: str) -> FactType:
@@ -100,7 +94,7 @@ def remember_project_fact(
     if not description.strip() or not content.strip():
         raise ValueError("description and content must not be blank")
     store = _fact_backend(backend)
-    scope = _fact_scope(store, settings, project)
+    scope = _scope(settings, project)
     fact_type_value = _require_fact_type(fact_type)
     if settings.memory_native_sessions:
         from agent.memory.native_session import NativeSessionJobs, SessionMessage
@@ -182,7 +176,7 @@ def revise_project_fact(
 ) -> MemoryOpResult:
     """显式修改一条事实：必须带 `expected_version`，版本不符返回 conflict。"""
     store = _fact_backend(backend)
-    scope = _fact_scope(store, settings, project)
+    scope = _scope(settings, project)
     current = store.get_fact(memory_id, scope=scope)
     if current is None:
         return MemoryOpResult(
@@ -194,7 +188,7 @@ def revise_project_fact(
             detail="当前作用域内找不到该记忆",
         )
     if settings.memory_native_sessions:
-        if store._find_native_uri(memory_id, scope=scope) is None:
+        if not store.is_native_fact(memory_id, scope=scope):
             return MemoryOpResult(
                 status="rejected", operation_id=operation_id or f"revise:{memory_id}",
                 memory_id=memory_id, scope_id=scope.scope_id,
@@ -271,7 +265,7 @@ def forget_project_fact(
 ) -> MemoryOpResult:
     """显式忘记：先写墓碑再物理删除，回读确认读不到才算 done。"""
     store = _fact_backend(backend)
-    scope = _fact_scope(store, settings, project)
+    scope = _scope(settings, project)
     result = store.forget_fact(
         memory_id,
         scope=scope,
@@ -309,7 +303,7 @@ def recall_project_facts(
     不修改任何事实状态。
     """
     store = _fact_backend(backend)
-    scope = _fact_scope(store, settings, project)
+    scope = _scope(settings, project)
     outcome = store.recall_facts(
         query,
         scope=scope,
@@ -334,7 +328,7 @@ def list_project_facts(
     if limit < 1 or limit > 200:
         raise ValueError("limit must be between 1 and 200")
     store = _fact_backend(backend)
-    scope = _fact_scope(store, settings, project)
+    scope = _scope(settings, project)
     return store.list_facts(
         scope=scope, statuses=[_require_fact_status(status)], limit=limit
     )
@@ -401,8 +395,8 @@ def submit_agent_candidate(
     if not description.strip() or not content.strip():
         raise ValueError("description and content must not be blank")
     fact_type_value = _require_fact_type(fact_type)
-    store = _fact_backend(backend)
-    scope = _fact_scope(store, settings, project)
+    _fact_backend(backend)
+    scope = _scope(settings, project)
     digest = hashlib.sha256(
         "\0".join((run_id, scope.scope_id, fact_type_value, description, content)).encode()
     ).hexdigest()
@@ -464,7 +458,7 @@ def list_candidates(
     if not 1 <= limit <= 200:
         raise ValueError("limit must be between 1 and 200")
     store = _fact_backend(backend)
-    scope = _fact_scope(store, settings, project)
+    scope = _scope(settings, project)
     return candidate_service(store, settings).list_candidates(
         scope=scope, status=status, limit=limit
     )
@@ -480,7 +474,7 @@ def approve_candidate(
 ) -> ApprovalResult:
     """逐条确认：重新核对 scope/job/证据 → Reconciler → 写入 OpenViking。"""
     store = _fact_backend(backend)
-    scope = _fact_scope(store, settings, project)
+    scope = _scope(settings, project)
     service = candidate_service(store, settings, trace_id=trace_id)
     result = service.approve(candidate_id, scope=scope)
     if (

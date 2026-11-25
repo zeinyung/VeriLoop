@@ -21,9 +21,10 @@ from langgraph.types import Command
 from agent.config import Settings, get_settings
 from agent.errors import StructuredOutputError
 from agent.graph.builder import build_graph
+from agent.graph.check_runner import build_required_checks, capture_protected_tests
 from agent.graph.nodes import Deps
 from agent.graph.state import AgentState, initial_state
-from agent.graph.verification import CheckSpec, build_required_checks, capture_protected_tests
+from agent.graph.verification_types import CheckSpec
 from agent.llm.base import LLMClient, build_client
 from agent.memory.openviking_backend import OpenVikingMemoryBackend
 from agent.memory.scope import memory_project

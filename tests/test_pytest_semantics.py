@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from agent.errors import ToolError
-from agent.graph import verification
+from agent.graph import check_runner, verification
 from agent.graph.verification import CheckSpec, VerificationKind, VerificationResult, run_check
 from agent.tools import registry, shell
 from agent.tools.registry import ToolContext
@@ -222,7 +222,7 @@ def test_fake_missing_malformed_or_empty_report_cannot_pass(
             report.write_text(report_text, encoding="utf-8")
         return ExecutionResult(exit_code=0, stdout="100 tests passed", stderr="")
 
-    monkeypatch.setattr(verification, "_execute_result", fake_execute)
+    monkeypatch.setattr(check_runner, "_execute_result", fake_execute)
     result = run(ctx, spec())
     assert result.status == "invalid"
     assert result.executed_count == 0
@@ -278,7 +278,7 @@ def test_fake_timeout_never_becomes_passed(
     def fake_execute(_argv: list[str], _ctx: ToolContext, _timeout: float) -> ExecutionResult:
         return ExecutionResult(exit_code=-9, stdout="", stderr="", timed_out=True)
 
-    monkeypatch.setattr(verification, "_execute_result", fake_execute)
+    monkeypatch.setattr(check_runner, "_execute_result", fake_execute)
     result = run(ctx, spec())
     assert result.status == "failed"
     assert result.exit_code == -9

@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent.errors import StoreError
 from agent.memory.facts import build_fact
 from agent.memory.manual import list_project_facts
 from agent.memory.native_reader import native_id
@@ -102,6 +103,79 @@ def test_latest_native_fact_after_first_page_is_visible(tmp_path: Path) -> None:
         for index in (259, 258)
     ]
     assert [fact.id for fact in listed] == expected
+
+
+def test_native_id_operations_follow_server_pagination(tmp_path: Path, monkeypatch) -> None:
+    fake = FakeOpenViking()
+    settings = make_settings(tmp_path).model_copy(update={"memory_native_sessions": True})
+    store = make_store(settings, fake)
+    scope = store.scope_for({"project": settings.memory_project})
+    for index in range(1, 4):
+        target_id = _seed_native(fake, scope, index)
+
+    original_ls = fake._ls
+
+    def capped_ls(request: httpx.Request) -> httpx.Response:
+        capped = httpx.Request(
+            request.method, request.url.copy_set_param("node_limit", "2")
+        )
+        return original_ls(capped)
+
+    monkeypatch.setattr(fake, "_ls", capped_ls)
+    found = store.get_fact(target_id, scope=scope)
+    assert found is not None and found.id == target_id
+    assert store.is_native_fact(target_id, scope=scope)
+    assert store.forget_fact(target_id, scope=scope, operation_id="paged-delete").status == "done"
+    assert store.get_fact(target_id, scope=scope) is None
+
+
+def test_missing_later_list_page_is_not_treated_as_an_empty_directory(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    fake = FakeOpenViking()
+    settings = make_settings(tmp_path)
+    store = make_store(settings, fake)
+    scope = store.scope_for({"project": settings.memory_project})
+    for index in range(1, 4):
+        _seed_old(fake, scope, index)
+    original_ls = fake._ls
+
+    def lost_second_page(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("offset") == "2":
+            return httpx.Response(
+                404, json={"status": "error", "error": {"code": "NOT_FOUND", "message": "lost"}}
+            )
+        return original_ls(httpx.Request(
+            request.method, request.url.copy_set_param("node_limit", "2")
+        ))
+
+    monkeypatch.setattr(fake, "_ls", lost_second_page)
+    with pytest.raises(StoreError, match="lost page"):
+        store.list_facts(scope=scope)
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("malformed", [False, True])
+def test_listing_fails_when_a_listed_fact_cannot_be_read(
+    tmp_path: Path, native: bool, malformed: bool,
+) -> None:
+    fake = FakeOpenViking()
+    settings = make_settings(tmp_path).model_copy(update={"memory_native_sessions": native})
+    store = make_store(settings, fake)
+    scope = store.scope_for({"project": settings.memory_project})
+    memory_id = _seed_native(fake, scope, 1) if native else _seed_old(fake, scope, 1)
+    uri = (
+        next(uri for uri in fake.files if uri.endswith("native-0001.md"))
+        if native else scope.fact_uri(memory_id)
+    )
+    if malformed:
+        fake.files[uri] = "not a valid fact"
+    else:
+        fake.fail_read_uris.add(uri)
+
+    with pytest.raises(StoreError, match="cannot list memory") as caught:
+        store.list_facts(scope=scope)
+    assert uri in str(caught.value)
 
 
 def test_mixed_timezone_timestamps_are_ordered_by_instant(tmp_path: Path) -> None:

@@ -10,7 +10,7 @@ from agent.graph.state import (
     note,
     step_requires_submission,
 )
-from agent.graph.verification import progress_from_observation
+from agent.graph.verification_progress import progress_from_observation
 from agent.llm.structured import ObservationOutput
 from agent.observability.events import EventType
 from agent.types import Observation, Plan, RunStatus, StepStatus, ToolResult, Verdict

@@ -11,9 +11,7 @@ class SummariseNode(ModelNode):
     def __call__(self, state: AgentState) -> AgentState:
         status = state.get("status", RunStatus.FAILED)
         submitted = (
-            self.d.ctx.scratch.get("submitted", {})
-            if state.get("submission_accepted")
-            else {}
+            state.get("submission") or {} if state.get("submission_accepted") else {}
         )
         outcome = state.get("error") or status.value
         summary = state.get("summary", "")

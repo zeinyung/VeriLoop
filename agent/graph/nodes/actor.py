@@ -8,7 +8,7 @@ from agent import prompts
 from agent.graph.nodes.common import ModelNode
 from agent.graph.nodes.recovery import record_terminal_round
 from agent.graph.state import AgentState, merge_usage, note
-from agent.graph.verification import ProgressSignal
+from agent.graph.verification_types import ProgressSignal
 from agent.observability.events import EventType
 from agent.types import RunStatus, StepStatus
 from agent.utils import truncate
