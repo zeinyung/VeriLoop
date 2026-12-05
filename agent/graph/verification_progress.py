@@ -89,7 +89,7 @@ def normalize_failure_signature(text: str, *, failed_tests: list[str] | None = N
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _diagnostic_signature(text: str) -> str:
+def diagnostic_signature(text: str) -> str:
     """只把带异常类型或应用定位的内容视为诊断，普通 ls/cat 输出不算。"""
     components = _failure_components(text, [])
     if not components.get("exception") and not components.get("frame"):
@@ -112,7 +112,7 @@ def progress_from_observation(
     read_only_progress = False
     for result in results:
         text = result.content if result.ok else (result.error or "")
-        signature = _diagnostic_signature(text)
+        signature = result.metadata.get("diagnostic_signature") or diagnostic_signature(text)
         if not signature or signature in known:
             continue
         known.add(signature)

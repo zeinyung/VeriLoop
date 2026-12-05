@@ -5,12 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 from langgraph.graph import END, StateGraph
+from langgraph.runtime import Runtime
 
 from agent.graph.check_runner import build_required_checks
 from agent.graph.nodes import Deps, Nodes
 from agent.graph.nodes.approval import ApprovalNode
 from agent.graph.nodes.common import over_budget
 from agent.graph.nodes.completion import CompletionNodes
+from agent.graph.nodes.context_prepare import ContextPrepareNode
 from agent.graph.nodes.lifecycle import LifecycleNodes
 from agent.graph.nodes.recovery import RecoveryNode
 from agent.graph.nodes.reviewer import ChecklistReviewer
@@ -35,9 +37,7 @@ def build_graph(
     """构建状态图；两个消融因子只供 P8 评测使用，默认跟随配置。"""
     settings = deps.settings
     gate_enabled = settings.evidence_gate if evidence_gate is None else evidence_gate
-    replan_enabled = (
-        settings.event_replanning if event_replanning is None else event_replanning
-    )
+    replan_enabled = settings.event_replanning if event_replanning is None else event_replanning
     memory_runtime = _memory_runtime(deps)
     gate = CompletionGate(
         deps.ctx,
@@ -60,12 +60,24 @@ def build_graph(
     routes = GraphRoutes(settings, gate)
 
     graph = StateGraph(AgentState)
+
+    def checkpoint_usage(node: Any, needs_runtime: bool):
+        def run(state: AgentState, runtime: Runtime) -> AgentState:
+            updates = node(state, runtime=runtime) if needs_runtime else node(state)
+            ledger = deps.ctx.scratch.get("usage_ledger")
+            if "usage" in updates and ledger is not None:
+                updates["usage_receipt_count"] = len(ledger.receipts)
+            return updates
+
+        return run
+
     for name, node in (
         ("start", lifecycle.start),
         ("ground", core.ground),
         ("plan", core.plan),
         ("replan", core.replan),
         ("act", core.act),
+        ("context_prepare", ContextPrepareNode(deps)),
         ("approval", ApprovalNode(deps)),
         ("execute_tools", core.tools),
         ("collect_results", core.collect_results),
@@ -76,22 +88,21 @@ def build_graph(
         ("summarise", core.summarise),
         ("halt", lifecycle.halt),
     ):
-        graph.add_node(name, node)
+        graph.add_node(name, checkpoint_usage(node, node is core.tools))
 
     graph.set_entry_point("start")
+    graph.add_conditional_edges("start", routes.after_start, {"halt": "halt", "ground": "ground"})
+    graph.add_conditional_edges("ground", routes.before_plan, {"plan": "plan", "halt": "halt"})
     graph.add_conditional_edges(
-        "start", routes.after_start, {"halt": "halt", "ground": "ground"}
+        "plan", routes.before_act, {"act": "context_prepare", "halt": "halt"}
     )
     graph.add_conditional_edges(
-        "ground", routes.before_plan, {"plan": "plan", "halt": "halt"}
-    )
-    graph.add_conditional_edges(
-        "plan", routes.before_act, {"act": "act", "halt": "halt"}
-    )
-    graph.add_conditional_edges(
-        "replan", routes.before_act, {"act": "act", "halt": "halt"}
+        "replan", routes.before_act, {"act": "context_prepare", "halt": "halt"}
     )
     graph.add_edge("approval", "execute_tools")
+    graph.add_conditional_edges(
+        "context_prepare", routes.before_act, {"act": "act", "halt": "halt"}
+    )
     graph.add_edge("execute_tools", "collect_results")
     graph.add_conditional_edges(
         "collect_results",
@@ -111,7 +122,7 @@ def build_graph(
         routes.after_act,
         {
             "tools": "approval",
-            "act": "act",
+            "act": "context_prepare",
             "finalize": "finalize",
             "halt": "halt",
         },
@@ -121,7 +132,7 @@ def build_graph(
         routes.after_completion,
         {
             "completion": "completion",
-            "act": "act",
+            "act": "context_prepare",
             "recovery_judge": "recovery_judge",
             "summarise": "summarise",
             "halt": "halt",
@@ -131,7 +142,7 @@ def build_graph(
     graph.add_conditional_edges(
         "recovery_judge",
         routes.after_recovery,
-        {"act": "act", "replan": "replan", "halt": "halt"},
+        {"act": "context_prepare", "replan": "replan", "halt": "halt"},
     )
     return graph.compile(checkpointer=checkpointer)
 

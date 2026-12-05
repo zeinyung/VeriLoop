@@ -39,6 +39,7 @@ class SummariseNode(ModelNode):
             completion_status=completion.status if completion is not None else "unverified",
         )
         return AgentState(
+            run_ended=True,
             summary=summary,
             status=status,
             usage=usage,

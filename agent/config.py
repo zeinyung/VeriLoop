@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     )
 
     # --- 大语言模型 --------------------------------------------------------
-    deepseek_api_key: str = Field(default="", alias="DEEPSEEK_API_KEY")
+    deepseek_api_key: str = Field(default="", alias="DEEPSEEK_API_KEY", repr=False)
     deepseek_base_url: str = "https://api.deepseek.com"
     model: str = "deepseek-v4-flash"
     planner_model: str = "deepseek-v4-flash"
@@ -99,6 +99,21 @@ class Settings(BaseSettings):
 
     # --- 上下文预算 --------------------------------------------------------
     context_window: int = Field(default=128_000, gt=0)
+    context_counting: Literal["official", "approximate"] = "official"
+    context_tokenizer_dir: Path = Field(
+        default_factory=lambda: Path.home() / ".aca" / "tokenizers" / "v41"
+    )
+    context_safety_tokens: int = Field(default=2048, ge=0)
+    context_output_threshold: int = Field(default=4000, gt=0)
+    context_archive_enabled: bool = True
+    context_output_preview_tokens: int = Field(default=1024, gt=0)
+    context_archive_file_bytes: int = Field(default=16 * 1024 * 1024, gt=0)
+    context_archive_run_bytes: int = Field(default=256 * 1024 * 1024, gt=0)
+    context_compaction: bool = False
+    context_trigger_ratio: float = Field(default=0.75, gt=0, lt=1)
+    context_target_ratio: float = Field(default=0.55, gt=0, lt=1)
+    context_summary_max_tokens: int = Field(default=4000, gt=0)
+    context_compaction_max_calls: int = Field(default=4, ge=1, le=8)
 
     # --- 沙箱 --------------------------------------------------------------
     workspace_root: Path = Path("./workspaces")
@@ -161,6 +176,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _complete_prices(self) -> Settings:
+        if self.context_target_ratio >= self.context_trigger_ratio:
+            raise ValueError("context target ratio must be below trigger ratio")
         self.trace_dir = self.trace_dir.expanduser().resolve()
         if "memory_state_path" in self.model_fields_set:
             self.memory_state_path = self.memory_state_path.expanduser().resolve()

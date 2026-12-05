@@ -643,7 +643,8 @@ def test_observer_checks_all_results_and_failed_batch_cannot_finish(settings, tm
     history = actor_calls[1]["messages"]
     tool_ids = [m.tool_call_id for m in history if m.type == "tool"]
     assert tool_ids == ["write", "edit"]
-    assert len(history) == 4
+    assert history[0].content.startswith("TASK\nwrite files")
+    assert history[1].content.startswith("PLAN\n")
 
 
 def test_submission_is_observed_instead_of_bypassing_validation(settings, tmp_path):

@@ -16,6 +16,9 @@ from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
+from agent.context.archive import OutputArchive, sanitize_output
+from agent.context.budget import estimate_tokens
+from agent.context.tokenizer import official_counter
 from agent.errors import ToolError
 from agent.graph.nodes.approval import (
     required_tool_call_id,
@@ -30,6 +33,7 @@ from agent.graph.verification import (
     collect_submission_candidate,
     workspace_locked_tools,
 )
+from agent.llm.deepseek_client import DeepSeekClient
 from agent.observability.events import EventType
 from agent.observability.tracing import redact
 from agent.tool_failures import (
@@ -47,7 +51,11 @@ from agent.utils import fingerprint, truncate
 MAX_REPEATED_CALL = 2
 _FILE_WRITES = {"write_file", "edit_file", "append_file"}
 _INTENT_TOOLS = _FILE_WRITES | {
-    "submit_result", "remember", "run_command", "run_python", "run_tests",
+    "submit_result",
+    "remember",
+    "run_command",
+    "run_python",
+    "run_tests",
 }
 
 
@@ -72,7 +80,8 @@ class ToolExecutionNode:
             os.fsync(stream.fileno())
 
     def _intent_history(
-        self, call: MessageToolCall,
+        self,
+        call: MessageToolCall,
     ) -> tuple[dict | None, dict | None]:
         path = self._intent_path()
         if not path.exists():
@@ -85,10 +94,7 @@ class ToolExecutionNode:
                     record = json.loads(line)
                 except json.JSONDecodeError:
                     continue  # an interrupted final append is not a committed intent
-                if (
-                    record.get("call_id") != required_tool_call_id(call)
-                    or record.get("key") != key
-                ):
+                if record.get("call_id") != required_tool_call_id(call) or record.get("key") != key:
                     continue
                 if record.get("phase") == "pre":
                     pre, post = record, None
@@ -116,8 +122,12 @@ class ToolExecutionNode:
 
     def _intent_base(self, call: MessageToolCall) -> dict[str, Any]:
         key = hashlib.sha256(fingerprint(call["name"], call["args"]).encode()).hexdigest()
-        return {"run_id": self.d.ctx.run_id, "call_id": required_tool_call_id(call),
-                "tool": call["name"], "key": key}
+        return {
+            "run_id": self.d.ctx.run_id,
+            "call_id": required_tool_call_id(call),
+            "tool": call["name"],
+            "key": key,
+        }
 
     def _intent_phase(self, call: MessageToolCall) -> str:
         path = self._intent_path()
@@ -141,16 +151,19 @@ class ToolExecutionNode:
             path = call["args"].get("path")
             try:
                 before = (
-                    self._file_state(self.d.ctx.workspace.resolve(path))
-                    if path
-                    else (None, None)
+                    self._file_state(self.d.ctx.workspace.resolve(path)) if path else (None, None)
                 )
             except (OSError, ToolError, ValueError):
                 before = (None, None)
             return f"file:{before[0]}:{before[1]}:{self._intent_phase(call)}"
         if tool in {
-            "run_tests", "run_python", "run_command",
-            "list_dir", "read_file", "find_files", "grep",
+            "run_tests",
+            "run_python",
+            "run_command",
+            "list_dir",
+            "read_file",
+            "find_files",
+            "grep",
         }:
             return f"workspace:{state.get('workspace_version', 0)}"
         if tool in {"search_knowledge", "recall"}:
@@ -173,9 +186,7 @@ class ToolExecutionNode:
             return None, None
         return hashlib.sha256(target.read_bytes()).hexdigest(), target.stat().st_size
 
-    def _unstructured_failure(
-        self, call: MessageToolCall, message: str
-    ) -> ToolFailure:
+    def _unstructured_failure(self, call: MessageToolCall, message: str) -> ToolFailure:
         if call["name"] not in self.d.tool_names:
             return make_failure(
                 "unknown_tool",
@@ -189,8 +200,7 @@ class ToolExecutionNode:
             spec.args_model(**call["args"])
         except ValidationError as exc:
             issues = [
-                {"location": list(error["loc"]), "type": error["type"]}
-                for error in exc.errors()
+                {"location": list(error["loc"]), "type": error["type"]} for error in exc.errors()
             ]
             return make_failure(
                 "invalid_arguments",
@@ -202,7 +212,9 @@ class ToolExecutionNode:
         return legacy_failure(message, tool=call["name"])
 
     def _recover_intent(
-        self, call: MessageToolCall, state: AgentState,
+        self,
+        call: MessageToolCall,
+        state: AgentState,
     ) -> tuple[ToolResult | None, bool]:
         """Return a recovered result, or whether an executable pre-record exists."""
         tool = call["name"]
@@ -218,10 +230,14 @@ class ToolExecutionNode:
                 current = self._file_state(target)
                 after = (effect["expected_after_digest"], effect["expected_after_length"])
                 if current != after:
-                    confirmation = interrupt({
-                        "kind": "unknown_side_effect", "call_id": call_id, "tool": tool,
-                        "reason": "file changed after recorded execution",
-                    })
+                    confirmation = interrupt(
+                        {
+                            "kind": "unknown_side_effect",
+                            "call_id": call_id,
+                            "tool": tool,
+                            "reason": "file changed after recorded execution",
+                        }
+                    )
                     reason = (
                         "unknown_side_effect acknowledged; no automatic retry"
                         if isinstance(confirmation, dict)
@@ -241,7 +257,9 @@ class ToolExecutionNode:
                 before = (effect["before_digest"], effect["before_length"])
                 if current == after:
                     result = ToolResult(
-                        call_id=call_id, tool=tool, ok=True,
+                        call_id=call_id,
+                        tool=tool,
+                        ok=True,
                         content=f"{tool} already applied; recovered from intent log",
                         metadata={"execution_attempted": False},
                     )
@@ -250,10 +268,14 @@ class ToolExecutionNode:
                 if current == before:
                     return None, True
             elif tool == "submit_result" and submission_already_recorded(
-                self.d.ctx, state.get("submission"), call["args"],
+                self.d.ctx,
+                state.get("submission"),
+                call["args"],
             ):
                 result = ToolResult(
-                    call_id=call_id, tool=tool, ok=True,
+                    call_id=call_id,
+                    tool=tool,
+                    ok=True,
                     content="candidate already recorded; recovered from intent log",
                     metadata={"execution_attempted": False},
                 )
@@ -261,10 +283,14 @@ class ToolExecutionNode:
                 return result, False
             elif tool == "submit_result":
                 return None, True  # only replaces a graph/scratch candidate
-            confirmation = interrupt({
-                "kind": "unknown_side_effect", "call_id": call_id, "tool": tool,
-                "reason": "execution started but no durable result was recorded",
-            })
+            confirmation = interrupt(
+                {
+                    "kind": "unknown_side_effect",
+                    "call_id": call_id,
+                    "tool": tool,
+                    "reason": "execution started but no durable result was recorded",
+                }
+            )
             reason = (
                 "unknown_side_effect acknowledged; no automatic retry"
                 if isinstance(confirmation, dict) and confirmation.get("acknowledged") is True
@@ -282,9 +308,12 @@ class ToolExecutionNode:
         self._append_intent({**base, "phase": "pre", "effect": effect})
         return None, True
 
-    def __call__(
-        self, state: AgentState, runtime: Runtime | None = None
-    ) -> AgentState:
+    def __call__(self, state: AgentState, runtime: Runtime | None = None) -> AgentState:
+        if not self.d.ctx.run_id:
+            # Direct graph/node callers predate run-scoped archives. State is the
+            # authority; Agent.run already supplies the same identity to both.
+            self.d.ctx.run_id = state["run_id"]
+        self.d.ctx.scratch["context_sources"] = dict(state.get("context_sources", {}))
         message = state["messages"][-1]
         if not isinstance(message, AIMessage):
             raise TypeError("the tools node requires an AIMessage")
@@ -324,6 +353,13 @@ class ToolExecutionNode:
         attempts = dict(state.get("call_attempts", {}))
         messages: list[AnyMessage] = []
         results: list[ToolResult] = []
+        text_count = estimate_tokens
+        if (
+            isinstance(self.d.llm, DeepSeekClient)
+            and self.d.settings.context_counting == "official"
+        ):
+            text_count = official_counter(self.d.settings.context_tokenizer_dir).text_tokens
+        archive = OutputArchive(self.d.settings, self.d.ctx.run_id, text_count)
         refusals = state.get("approval_refusals", {})
         window = state.get("recovery_window")
         if window is not None and not isinstance(window, RecoveryWindow):
@@ -378,13 +414,16 @@ class ToolExecutionNode:
                 try:
                     recovered, logged = self._recover_intent(call, state)
                 except OSError as exc:
-                    recovered, logged = self._refused(
-                        call,
-                        f"intent log unavailable: {exc}",
-                        error_type="intent_log_unavailable",
-                        recoverability="retry_same",
-                        counts_toward_streak=True,
-                    ), False
+                    recovered, logged = (
+                        self._refused(
+                            call,
+                            f"intent log unavailable: {exc}",
+                            error_type="intent_log_unavailable",
+                            recoverability="retry_same",
+                            counts_toward_streak=True,
+                        ),
+                        False,
+                    )
                 if recovered is not None:
                     result = recovered
                 else:
@@ -397,35 +436,52 @@ class ToolExecutionNode:
                     finally:
                         watcher = self.d.ctx.scratch.get("workspace_watcher")
                         if watcher is not None:
-                            change = watcher.scan()
+                            change = watcher.scan(full=True)
                             if self.d.ctx.on_files_changed is not None:
                                 self.d.ctx.on_files_changed(change)
                     tool_message = output["messages"][0]
                     artifact = tool_message.artifact
                     if isinstance(artifact, dict) and "ok" in artifact:
-                        result = ToolResult.model_validate({
-                            **artifact,
-                            "call_id": call_id,
-                            "tool": call["name"],
-                        })
+                        result = ToolResult.model_validate(
+                            {
+                                **artifact,
+                                "call_id": call_id,
+                                "tool": call["name"],
+                            }
+                        )
                     else:
                         content = str(tool_message.content)
                         result = ToolResult(
-                            call_id=call_id, tool=call["name"],
+                            call_id=call_id,
+                            tool=call["name"],
                             ok=tool_message.status != "error",
                             content=content if tool_message.status != "error" else "",
                             error=content if tool_message.status == "error" else None,
                             failure=(
                                 self._unstructured_failure(call, content)
-                                if tool_message.status == "error" else None
+                                if tool_message.status == "error"
+                                else None
                             ),
                         )
+                    watcher = self.d.ctx.scratch.get("workspace_watcher")
+                    if watcher is not None:
+                        result.metadata = {
+                            **result.metadata,
+                            "workspace_version": watcher.workspace_version,
+                            "workspace_digest": watcher.workspace_digest,
+                        }
                     if logged:
                         try:
-                            self._append_intent({
-                                **self._intent_base(call), "phase": "post",
-                                "result": redact(result.model_dump(mode="json")),
-                            })
+                            result = archive.store(result)
+                            self._append_intent(
+                                {
+                                    **self._intent_base(call),
+                                    "phase": "post",
+                                    "result": result.model_dump(mode="json")
+                                    if result.metadata.get("context_output")
+                                    else sanitize_output(result.model_dump(mode="json")),
+                                }
+                            )
                         except OSError as exc:
                             result = self._refused(
                                 call,
@@ -434,16 +490,23 @@ class ToolExecutionNode:
                                 recoverability="retry_same",
                                 counts_toward_streak=True,
                             )
+            result = archive.store(result)
             result.duration_ms = int((time.perf_counter() - started) * 1000)
+            if result.metadata.get("context_output"):
+                reference = result.metadata["context_output"]
+                catalog = self.d.ctx.scratch.setdefault("context_sources", {})
+                catalog[reference["source_id"]] = reference
             results.append(result)
             # 注册表会返回 ok=False；明确同步到 ToolMessage.status，避免把失败当成功。
-            messages.append(ToolMessage(
-                content=result.truncated(),
-                name=result.tool,
-                tool_call_id=result.call_id,
-                status="success" if result.ok else "error",
-                artifact=result.model_dump(),
-            ))
+            messages.append(
+                ToolMessage(
+                    content=result.truncated(),
+                    name=result.tool,
+                    tool_call_id=result.call_id,
+                    status="success" if result.ok else "error",
+                    artifact=result.model_dump(),
+                )
+            )
             self.d.bus.emit(
                 EventType.TOOL_RESULT,
                 call_id=result.call_id,
@@ -467,6 +530,7 @@ class ToolExecutionNode:
         return AgentState(
             messages=messages,
             last_results=results,
+            context_sources=dict(self.d.ctx.scratch.get("context_sources", {})),
             call_attempts=attempts,
             seen_calls=state.get("seen_calls", {}),
         )
@@ -575,8 +639,7 @@ class ToolExecutionNode:
             ),
         )
         updates["successful_reads"] = state.get("successful_reads", 0) + sum(
-            result.ok and result.tool in READ_EVIDENCE_TOOLS
-            for result in results
+            result.ok and result.tool in READ_EVIDENCE_TOOLS for result in results
         )
         updates["successful_write_tool"] = state.get("successful_write_tool", False) or any(
             result.ok and result.tool in _FILE_WRITES for result in results
@@ -589,13 +652,10 @@ class ToolExecutionNode:
         if proposed is not None:
             from agent.checks import ProposedCheck
 
-            updates["proposed_checks"] = [ProposedCheck.model_validate(item)
-                                          for item in proposed]
+            updates["proposed_checks"] = [ProposedCheck.model_validate(item) for item in proposed]
             updates["confirmed_checks"] = []
             updates["confirmed_checks_digest"] = None
-        tracking = record_tool_batch(
-            state, history_limit=self.d.settings.failure_history_limit
-        )
+        tracking = record_tool_batch(state, history_limit=self.d.settings.failure_history_limit)
         before = state.get("recovery_window")
         if before is not None and not isinstance(before, RecoveryWindow):
             before = RecoveryWindow.model_validate(before)

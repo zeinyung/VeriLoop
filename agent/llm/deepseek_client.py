@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
 import httpx
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from pydantic import SecretStr
 
 from agent.config import Settings
-from agent.errors import LLMError
+from agent.errors import LLMError, ProviderContextOverflow
 from agent.llm.base import LLMResponse
 from agent.llm.pricing import estimate_cost
+from agent.llm.requests import request_payload
 from agent.types import ToolCall, Usage
 
 
@@ -30,6 +35,7 @@ class DeepSeekClient:
         self._injected = client
         self._responses_client = responses_client
         self._models: dict[tuple[str, int, float], Any] = {}
+        self._counts: OrderedDict[str, int] = OrderedDict()
 
     def _model(self, name: str, max_tokens: int, temperature: float) -> Any:
         if self._injected is not None:
@@ -63,6 +69,17 @@ class DeepSeekClient:
         temperature: float | None = None,
     ) -> LLMResponse:
         name = model or self.settings.model
+        started = time.perf_counter()
+        measure = self._verify_context(
+            request_payload(
+                system=system,
+                messages=messages,
+                tools=tools,
+                model=name,
+                max_tokens=self.settings.max_tokens if max_tokens is None else max_tokens,
+                thinking=self.settings.thinking,
+            )
+        )
         chat = self._model(
             name,
             self.settings.max_tokens if max_tokens is None else max_tokens,
@@ -73,6 +90,8 @@ class DeepSeekClient:
         try:
             message = chat.invoke([SystemMessage(content=system), *messages])
         except Exception as exc:
+            if _is_context_overflow(exc):
+                raise ProviderContextOverflow("provider rejected context capacity") from exc
             raise LLMError(f"{type(exc).__name__}: {exc}") from exc
         if not isinstance(message, AIMessage):
             raise LLMError("DeepSeek did not return an AIMessage")
@@ -89,6 +108,8 @@ class DeepSeekClient:
             stop_reason=str(message.response_metadata.get("finish_reason") or "stop"),
             usage=_usage_from(message, name, self.settings),
             message=message,
+            context_measure=measure,
+            duration_ms=int((time.perf_counter() - started) * 1000),
         )
 
     def complete_structured(
@@ -104,27 +125,26 @@ class DeepSeekClient:
     ) -> LLMResponse:
         """Use the Responses API so the provider constrains output to the JSON Schema."""
         name = model or self.settings.model
-        payload: dict[str, Any] = {
-            "model": name,
-            "instructions": system,
-            "input": [_response_input(message) for message in messages],
-            "max_output_tokens": self.settings.max_tokens if max_tokens is None else max_tokens,
-            "reasoning": {"effort": "high" if self.settings.thinking else "none"},
-            "text": {
-                "format": {
-                    "type": "json_schema",
-                    "name": schema_name,
-                    "schema": schema,
-                }
-            },
-        }
+        started = time.perf_counter()
+        payload = request_payload(
+            system=system,
+            messages=messages,
+            model=name,
+            max_tokens=self.settings.max_tokens if max_tokens is None else max_tokens,
+            thinking=self.settings.thinking,
+            schema=schema,
+            schema_name=schema_name,
+        )
         if not self.settings.thinking:
             payload["temperature"] = (
                 self.settings.temperature if temperature is None else temperature
             )
+        measure = self._verify_context(payload)
         try:
             body = self._post_response(payload)
         except httpx.HTTPStatusError as exc:
+            if _is_context_overflow(exc):
+                raise ProviderContextOverflow("provider rejected context capacity") from exc
             raise LLMError(
                 f"DeepSeek Responses API returned HTTP {exc.response.status_code}"
             ) from exc
@@ -146,6 +166,8 @@ class DeepSeekClient:
             text=_response_text(body),
             stop_reason=stop_reason,
             usage=_usage_from_response(body, name, self.settings),
+            context_measure=measure,
+            duration_ms=int((time.perf_counter() - started) * 1000),
         )
 
     def _post_response(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -166,15 +188,65 @@ class DeepSeekClient:
             raise TypeError("response body must be a JSON object")
         return body
 
+    def _verify_context(self, payload: dict[str, Any]) -> dict[str, Any]:
+        # Custom transports do not waive counting. Offline protocol tests choose
+        # the explicit approximate mode; production callers still fail closed.
+        from agent.context.budget import estimate_tokens
+        from agent.context.tokenizer import official_counter
+        from agent.errors import ContextBudgetError
 
-def _response_input(message: BaseMessage) -> dict[str, str]:
-    if isinstance(message, HumanMessage):
-        role = "user"
-    elif isinstance(message, AIMessage):
-        role = "assistant"
-    else:
-        raise LLMError(f"unsupported Responses API message type: {message.type}")
-    return {"role": role, "content": str(message.text)}
+        started = time.perf_counter()
+        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        digest = hashlib.sha256(serialized.encode()).hexdigest()
+        cache_hit = False
+        if self.settings.context_counting == "official":
+            counter = official_counter(self.settings.context_tokenizer_dir)
+            cache_key = f"{counter.version}:{digest}"
+            cache_hit = cache_key in self._counts
+            count = self._counts[cache_key] if cache_hit else counter.count(payload)
+            self._counts[cache_key] = count
+            self._counts.move_to_end(cache_key)
+            if len(self._counts) > 16:
+                self._counts.popitem(last=False)
+            version = "v41_" + counter.version
+        else:
+            count = estimate_tokens(serialized)
+            version = "chars_div_4"
+        reserve = int(payload.get("max_output_tokens", payload.get("max_tokens", 0)))
+        safety = max(self.settings.context_safety_tokens, self.settings.context_window // 64)
+        available = self.settings.context_window - reserve - safety
+        if count > available:
+            raise ContextBudgetError(
+                f"final provider request requires {count} input tokens; capacity={available}",
+                reason_code="tokenizer_overflow",
+                required=count,
+            )
+        return {
+            "protocol": "responses" if "input" in payload else "chat",
+            "counter_version": version,
+            "request_digest": digest,
+            "rough_input": estimate_tokens(serialized),
+            "counted_input": count,
+            "counter_cache_hit": cache_hit,
+            "counting_mode": self.settings.context_counting,
+            "counter_latency_ms": int((time.perf_counter() - started) * 1000),
+            "safety": safety,
+        }
+
+
+def _is_context_overflow(error: Exception) -> bool:
+    codes = {"context_length_exceeded", "context_window_exceeded", "max_context_length_exceeded"}
+    if getattr(error, "code", None) in codes:
+        return True
+    if isinstance(error, httpx.HTTPStatusError):
+        try:
+            body = error.response.json()
+        except ValueError:
+            return False
+        if isinstance(body, dict):
+            detail = body.get("error", {})
+            return isinstance(detail, dict) and detail.get("code") in codes
+    return False
 
 
 def _response_text(body: dict[str, Any]) -> str:

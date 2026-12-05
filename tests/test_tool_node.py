@@ -8,6 +8,7 @@ from agent.llm.scripted import ScriptedClient
 from agent.observability.events import EventBus, EventType
 from agent.tools import registry
 from agent.types import Usage
+from agent.workspace.watcher import WorkspaceWatcher
 
 
 def make_nodes(ctx, settings, names=None):
@@ -38,6 +39,27 @@ def test_dependent_tools_execute_sequentially_and_preserve_ids(ctx, settings):
     assert "42" in result["last_results"][1].content
     assert all(isinstance(m, ToolMessage) for m in result["messages"])
     assert [m.tool_call_id for m in result["messages"]] == ["write", "read"]
+
+
+def test_replayed_result_keeps_execution_version_after_other_file_changes(ctx, settings):
+    watcher = WorkspaceWatcher(ctx.workspace.root,
+                               record_path=settings.trace_dir / "watcher.jsonl")
+    ctx.scratch["workspace_watcher"] = watcher
+    nodes = make_nodes(ctx, settings)
+    state = tool_state({"id": "write", "name": "write_file",
+                        "args": {"path": "created.py", "content": "value = 1"}})
+    first = nodes.tools(state)["last_results"][0]
+    assert first.ok
+    original_version = first.metadata["workspace_version"]
+    original_digest = first.metadata["workspace_digest"]
+    (ctx.workspace.root / "other.py").write_text("changed = 2", encoding="utf-8")
+    watcher.scan(full=True)
+    assert watcher.workspace_version > original_version
+    replay = nodes.tools(state)["last_results"][0]
+    assert replay.ok
+    assert replay.metadata["execution_attempted"] is False
+    assert replay.metadata["workspace_version"] == original_version
+    assert replay.metadata["workspace_digest"] == original_digest
 
 
 def test_validation_error_is_an_error_tool_message(ctx, settings):

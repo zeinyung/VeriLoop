@@ -10,7 +10,7 @@ from agent.context.budget import (
     estimate_tokens,
     fit_failure_evidence,
 )
-from agent.errors import ConfigError
+from agent.errors import ConfigError, ContextBudgetError
 from agent.graph.nodes.common import Deps, ModelNode
 from agent.llm.scripted import ScriptedClient
 from agent.observability.events import EventBus, EventType
@@ -52,10 +52,28 @@ def test_budget_keeps_messages_when_under_budget() -> None:
 
 
 def test_budget_rejects_system_prompt_over_sixty_percent() -> None:
-    budget = ContextBudget(window=1_000, output_reserve=100)
+    budget = ContextBudget(window=1_000, output_reserve=100, safety=100)
     oversized = big_text(700)  # 700 tokens > 60% of a 1000-token window
     with pytest.raises(ConfigError, match="tool schema|system prompt"):
         budget.fit([HumanMessage(content="hi")], system=oversized)
+
+
+def test_budget_rejects_single_message_larger_than_available() -> None:
+    budget = ContextBudget(window=2_000, output_reserve=200, safety=100)
+    with pytest.raises(ContextBudgetError, match="available=1700"):
+        budget.fit([HumanMessage(content=big_text(2_000))])
+
+
+def test_budget_rejects_fixed_overhead_without_messages() -> None:
+    budget = ContextBudget(window=1_000, output_reserve=900, safety=200)
+    with pytest.raises(ContextBudgetError, match="available=-100"):
+        budget.fit([])
+
+
+def test_budget_reports_overhead_even_when_system_exceeds_share_limit() -> None:
+    budget = ContextBudget(window=1_000, output_reserve=300, safety=100)
+    with pytest.raises(ContextBudgetError, match="available=-100"):
+        budget.fit([], system="s" * 2_800)
 
 
 def test_budget_drops_orphan_tool_messages() -> None:
@@ -139,7 +157,7 @@ def test_history_evicted_before_retrieval_and_memory() -> None:
     assert len(kept["history"]) < len(segments["history"])
 
 
-def test_history_summarized_when_fixed_segments_exceed_budget() -> None:
+def test_segments_reject_fixed_content_larger_than_available() -> None:
     segments = {
         "task": [HumanMessage(content="task")],
         "plan": [HumanMessage(content="plan")],
@@ -147,10 +165,58 @@ def test_history_summarized_when_fixed_segments_exceed_budget() -> None:
         "history": [HumanMessage(content="h" * 400) for _ in range(5)],
     }
     budget = ContextBudget(window=4_000, output_reserve=200, safety=100)
-    kept, _ = budget.fit_segments(segments)
-    assert len(kept["failure"]) == 1
-    assert len(kept["history"]) == 1
-    assert "Earlier history summary" in kept["history"][0].content
+    with pytest.raises(ContextBudgetError, match="fixed segments"):
+        budget.fit_segments(segments)
+
+
+def test_segments_drop_older_batch_whole_and_keep_latest_batch() -> None:
+    calls = [
+        {"id": "one", "name": "read_file", "args": {"path": "a.py"}},
+        {"id": "two", "name": "read_file", "args": {"path": "b.py"}},
+    ]
+    history = [
+        AIMessage(content="", tool_calls=calls),
+        ToolMessage(content=big_text(250), tool_call_id="one"),
+        ToolMessage(content=big_text(250), tool_call_id="two"),
+        AIMessage(content="later"),
+        AIMessage(content="", tool_calls=[{
+            "id": "latest", "name": "read_file", "args": {"path": "c.py"},
+        }]),
+        ToolMessage(content="latest diagnostic", tool_call_id="latest"),
+    ]
+    budget = ContextBudget(window=1_200, output_reserve=100, safety=100)
+    kept, plan = budget.fit_segments({
+        "task": [HumanMessage(content=big_text(800))],
+        "history": history,
+    })
+    kept_history = kept["history"]
+    kept_ids = {m.tool_call_id for m in kept_history if isinstance(m, ToolMessage)}
+    call_ids = {call["id"] for m in kept_history if isinstance(m, AIMessage)
+                for call in m.tool_calls}
+    assert kept_ids == call_ids == {"latest"}
+    assert kept_history[-2:] == history[-2:]
+    assert not any(isinstance(m, ToolMessage) and m.tool_call_id in {"one", "two"}
+                   for m in kept_history)
+    assert plan.used <= plan.available
+
+    wide_budget = ContextBudget(window=4_000, output_reserve=100, safety=100)
+    wide_kept, wide_plan = wide_budget.fit_segments({
+        "task": [HumanMessage(content=big_text(800))],
+        "history": history,
+    })
+    assert wide_kept["history"] == history
+    assert wide_plan.used <= wide_plan.available
+
+
+def test_segments_drop_last_history_summary_if_fixed_content_needs_space() -> None:
+    budget = ContextBudget(window=2_000, output_reserve=200, safety=100)
+    kept, plan = budget.fit_segments({
+        "task": [HumanMessage(content=big_text(1_680))],
+        "history": [AIMessage(content=big_text(500))],
+    })
+    assert kept["task"]
+    assert kept["history"] == []
+    assert plan.used <= plan.available
 
 
 def test_failure_evidence_layers() -> None:
@@ -232,8 +298,9 @@ def test_stress_sixty_thousand_token_history_has_no_overflow() -> None:
     kept, plan = budget.fit_segments(segments)
 
     assert plan.used <= plan.available
-    assert plan.dropped > 0
-    assert plan.segments["history"] <= int(plan.available * 0.40) + 1
+    # Soft quotas borrow unused capacity; a fitting request loses no history.
+    assert plan.dropped == 0
+    assert plan.segments["history"] == 60000
     assert len(kept["memory"]) == 20
     assert len(kept["retrieval"]) == 10
 

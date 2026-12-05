@@ -23,7 +23,6 @@ from agent.types import (
     Usage,
     Verdict,
 )
-from agent.utils import truncate
 
 RECOVERY_SYSTEM = """You are the RECOVERY_JUDGE. Reassess the current failure without tools.
 Return only JSON with decision (continue, retry, adjust, replan) and one sentence reason.
@@ -300,7 +299,7 @@ class RecoveryJudge(ModelNode):
         return json.dumps(
             {
                 "trigger": vars(trigger),
-                "task": truncate(state.get("task", ""), 2000),
+                "task": state.get("task", ""),
                 "step": step.model_dump(mode="json") if step else None,
                 "assumptions": plan.assumptions if plan else [],
                 "observation": observation.model_dump(mode="json") if observation else None,

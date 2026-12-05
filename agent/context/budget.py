@@ -14,10 +14,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
 
-from agent.errors import ConfigError
+from agent.errors import ConfigError, ContextBudgetError
 
 DEFAULT_CONTEXT_WINDOW = 128_000
 SYSTEM_SHARE_LIMIT = 0.60
@@ -30,10 +30,11 @@ SEGMENT_QUOTAS: dict[str, float] = {
     "plan": 0.08,
     "failure": 0.15,
     "retrieval": 0.20,
-    "memory": 0.12,
-    "history": 0.40,
+    "memory": 0.10,
+    "summary": 0.15,
+    "history": 0.55,
 }
-FIXED_SEGMENTS = ("task", "plan", "failure")
+FIXED_SEGMENTS = ("task", "plan", "failure", "summary", "repair")
 # 超总量时的淘汰顺序：旧普通历史 → 旧检索块 → 旧记忆 → 规则式历史摘要。
 EVICTION_ORDER = ("history", "retrieval", "memory")
 
@@ -58,9 +59,7 @@ def message_tokens(message: BaseMessage) -> int:
             call.get("args", {}) if isinstance(call, dict) else getattr(call, "arguments", {})
             for call in calls
         ]
-        total += estimate_tokens(
-            json.dumps(arguments, ensure_ascii=False, default=str)
-        )
+        total += estimate_tokens(json.dumps(arguments, ensure_ascii=False, default=str))
     return total
 
 
@@ -133,8 +132,38 @@ def _trim_to(messages: list[BaseMessage], quota: int) -> list[BaseMessage]:
         kept.append(message)
         used += cost
     kept.reverse()
-    while kept and isinstance(kept[0], ToolMessage):
-        kept.pop(0)
+    return _complete_tool_blocks(kept)
+
+
+def _complete_tool_blocks(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """Only pass complete assistant tool-call batches and their matching results."""
+    kept: list[BaseMessage] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        if isinstance(message, ToolMessage):
+            index += 1
+            continue
+        if not isinstance(message, AIMessage) or not message.tool_calls:
+            kept.append(message)
+            index += 1
+            continue
+        end = index + 1
+        while end < len(messages) and isinstance(messages[end], ToolMessage):
+            end += 1
+        expected = [str(call["id"]) for call in message.tool_calls if call.get("id")]
+        actual = [
+            result.tool_call_id
+            for result in messages[index + 1 : end]
+            if isinstance(result, ToolMessage)
+        ]
+        if (
+            len(expected) == len(message.tool_calls)
+            and len(expected) == len(set(expected))
+            and sorted(expected) == sorted(actual)
+        ):
+            kept.extend(messages[index:end])
+        index = end
     return kept
 
 
@@ -208,6 +237,26 @@ class ContextBudget:
                 "shrink the prompt or the tool schema instead of truncating it silently"
             )
 
+    def _capacity(
+        self,
+        *,
+        system: str,
+        tools: list[BaseTool] | None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> tuple[int, int]:
+        fixed = self.fixed_tokens(system, tools, response_schema)
+        available = self.window - self.output_reserve - (self.safety or 0) - fixed
+        if available < 0:
+            raise ContextBudgetError(
+                f"fixed overhead exceeds context window: available={available}, "
+                f"window={self.window}, output_reserve={self.output_reserve}, "
+                f"safety={self.safety or 0}, system_tokens={fixed}",
+                reason_code="fixed_overhead",
+                required=fixed,
+            )
+        self.validate(system=system, tools=tools, response_schema=response_schema)
+        return fixed, available
+
     def fit(
         self,
         messages: list[BaseMessage],
@@ -215,22 +264,31 @@ class ContextBudget:
         system: str = "",
         tools: list[BaseTool] | None = None,
         response_schema: dict[str, Any] | None = None,
+        preserve_all: bool = False,
     ) -> tuple[list[BaseMessage], BudgetPlan]:
-        self.validate(system=system, tools=tools, response_schema=response_schema)
-        fixed = self.fixed_tokens(system, tools, response_schema)
-        available = max(0, self.window - self.output_reserve - (self.safety or 0) - fixed)
-        kept: list[BaseMessage] = []
-        used = 0
-        for message in reversed(messages):
-            cost = message_tokens(message)
-            if kept and used + cost > available:
-                break
-            kept.append(message)
-            used += cost
-        kept.reverse()
-        # 工具调用块被截断时，孤立的 ToolMessage 会被供应商拒绝，直接丢弃。
-        while kept and isinstance(kept[0], ToolMessage):
-            used -= message_tokens(kept.pop(0))
+        fixed, available = self._capacity(
+            system=system, tools=tools, response_schema=response_schema
+        )
+        kept: list[BaseMessage] = list(messages) if preserve_all else []
+        if not preserve_all:
+            used = 0
+            for message in reversed(messages):
+                cost = message_tokens(message)
+                if kept and used + cost > available:
+                    break
+                kept.append(message)
+                used += cost
+            kept.reverse()
+        # A truncated tool batch cannot be sent as a partial provider request.
+        kept = _complete_tool_blocks(kept)
+        used = sum(message_tokens(message) for message in kept)
+        if used > available:
+            raise ContextBudgetError(
+                f"{'protected messages' if preserve_all else 'latest message'} "
+                f"exceeds context budget: available={available}, required={used}",
+                reason_code="protected_messages" if preserve_all else "latest_message",
+                required=used,
+            )
         plan = BudgetPlan(
             window=self.window,
             output_reserve=self.output_reserve,
@@ -249,33 +307,82 @@ class ContextBudget:
         *,
         system: str = "",
         tools: list[BaseTool] | None = None,
+        response_schema: dict[str, Any] | None = None,
     ) -> tuple[dict[str, list[BaseMessage]], BudgetPlan]:
         """按段配额裁剪，再按淘汰顺序丢旧内容，最后把更早历史压成规则摘要。
 
-        `task`/`plan`/`failure` 是不可裁剪的固定段；`history`/`retrieval`/`memory`
-        先各自受配额约束，总量仍超时按 history → retrieval → memory 继续丢弃。
+        `task`/`plan`/`failure` 与最新完整工具批次及其后续消息不可裁剪；其余
+        `history`/`retrieval`/`memory` 先受配额约束，再按淘汰顺序继续减量。
         """
-        self.validate(system=system, tools=tools)
-        fixed = self.fixed_tokens(system, tools)
-        available = max(0, self.window - self.output_reserve - (self.safety or 0) - fixed)
+        fixed, available = self._capacity(
+            system=system, tools=tools, response_schema=response_schema
+        )
+        history = _complete_tool_blocks(list(segments.get("history", [])))
+        protected_start = max(
+            (
+                i
+                for i, message in enumerate(history)
+                if isinstance(message, AIMessage) and message.tool_calls
+            ),
+            default=len(history),
+        )
+        protected_tail = history[protected_start:]
+        protected_tokens = sum(message_tokens(message) for message in protected_tail)
+        fixed_used = (
+            _total_tokens({name: segments.get(name, []) for name in FIXED_SEGMENTS})
+            + protected_tokens
+        )
+        if fixed_used > available:
+            raise ContextBudgetError(
+                f"fixed segments exceed context budget: available={available}, "
+                f"required={fixed_used}",
+                reason_code="protected_segments",
+                required=fixed_used,
+            )
         kept: dict[str, list[BaseMessage]] = {}
         for name, messages in segments.items():
-            quota = int(available * SEGMENT_QUOTAS.get(name, 1.0))
+            quota = int(max(0, available - fixed_used) * SEGMENT_QUOTAS.get(name, 1.0))
             if name in FIXED_SEGMENTS:
                 kept[name] = list(messages)
+            elif name == "history" and protected_tail:
+                kept[name] = (
+                    _trim_to(history[:protected_start], max(0, quota - protected_tokens))
+                    + protected_tail
+                )
             else:
                 kept[name] = _trim_to(messages, quota)
         used = _total_tokens(kept)
+        for name in ("history", "retrieval", "memory"):
+            original = history if name == "history" else segments.get(name, [])
+            if not original:
+                continue
+            candidate = _trim_to(
+                original, max(0, available - used + _total_tokens({name: kept.get(name, [])}))
+            )
+            if len(candidate) > len(kept.get(name, [])):
+                kept[name] = candidate
+                used = _total_tokens(kept)
         for name in EVICTION_ORDER:
-            keep_floor = 1 if name == "history" else 0
+            keep_floor = max(1, len(protected_tail)) if name == "history" else 0
             while len(kept.get(name, [])) > keep_floor and used > available:
-                dropped = kept[name].pop(0)
-                used -= message_tokens(dropped)
-        if used > available and kept.get("history"):
+                kept[name].pop(0)
+                if name == "history":
+                    kept[name] = _complete_tool_blocks(kept[name])
+                used = _total_tokens(kept)
+        if used > available and kept.get("history") and not protected_tail:
             # 最后一步：把残余历史压成规则式摘要（不调 LLM），而不是整段丢弃。
             used -= _total_tokens({"history": kept["history"]})
             kept["history"] = [summarize_messages(kept["history"])]
             used += message_tokens(kept["history"][0])
+        if used > available and kept.get("history") and not protected_tail:
+            kept["history"] = []
+            used = _total_tokens(kept)
+        if used > available:
+            raise ContextBudgetError(
+                f"segmented context exceeds budget: available={available}, required={used}",
+                reason_code="segmented_context",
+                required=used,
+            )
         plan = BudgetPlan(
             window=self.window,
             output_reserve=self.output_reserve,
@@ -283,9 +390,7 @@ class ContextBudget:
             system_tokens=fixed,
             available=available,
             used=used,
-            dropped=sum(
-                len(segments.get(name, [])) - len(kept.get(name, [])) for name in segments
-            ),
+            dropped=sum(len(segments.get(name, [])) - len(kept.get(name, [])) for name in segments),
             segments={name: _total_tokens({name: messages}) for name, messages in kept.items()},
         )
         return kept, plan

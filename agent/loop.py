@@ -19,7 +19,10 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from agent.config import Settings, get_settings
-from agent.errors import StructuredOutputError
+from agent.context.ownership import run_lock
+from agent.context.storage import cleanup_marker
+from agent.context.usage import UsageLedger
+from agent.errors import ContextBudgetError, StructuredOutputError
 from agent.graph.builder import build_graph
 from agent.graph.check_runner import build_required_checks, capture_protected_tests
 from agent.graph.nodes import Deps
@@ -68,6 +71,34 @@ class Agent:
         self._evaluation_gate_override = _evaluation_gate_override
 
     def run(
+        self,
+        task: str,
+        *,
+        run_id: str | None = None,
+        workspace: str | Path | None = None,
+        project: str | None = None,
+        bus: EventBus | None = None,
+        task_checks: list[CheckSpec] | None = None,
+        resume: dict[str, Any] | None = None,
+    ) -> RunResult:
+        run_id = run_id or new_id("run")
+        workspace_path = workspace or (self.settings.workspace_root / run_id)
+        self.settings.assert_trusted_paths_outside_workspace(workspace_path)
+        # Acquire before creating watcher/events/checkpoint, including on resume.
+        with run_lock(self.settings.trace_dir, run_id):
+            if cleanup_marker(self.settings.trace_dir, run_id).exists():
+                raise ValueError("run is marked for cleanup; use a new run_id")
+            return self._run_owned(
+                task,
+                run_id=run_id,
+                workspace=workspace,
+                project=project,
+                bus=bus,
+                task_checks=task_checks,
+                resume=resume,
+            )
+
+    def _run_owned(
         self,
         task: str,
         *,
@@ -150,6 +181,7 @@ class Agent:
         backend = None
         checkpoint_conn = None
         result: RunResult | None = None
+        starting_usage = Usage()
         try:
             if self.settings.sandbox == "docker":
                 # 授权断言已在上面执行；这里在任务开始前启动容器并挂载遮蔽剩余敏感文件。
@@ -159,10 +191,16 @@ class Agent:
                 backend.start(ws.root)
                 ctx.scratch["sandbox_backend"] = backend
             self.settings.trace_dir.mkdir(parents=True, exist_ok=True)
+            checkpoint_path = self.settings.trace_dir / "checkpoints.sqlite"
+            if checkpoint_path.resolve() != checkpoint_path:
+                raise ValueError("checkpoint database must not be linked")
             checkpoint_conn = sqlite3.connect(
-                self.settings.trace_dir / "checkpoints.sqlite", check_same_thread=False,
+                checkpoint_path,
+                check_same_thread=False,
             )
             checkpointer = SqliteSaver(checkpoint_conn)
+            checkpoint_usage = Usage()
+            receipt_count = 0
             trusted_run: dict[str, Any]
             if resume is None:
                 if checkpointer.get_tuple({"configurable": {"thread_id": run_id}}) is not None:
@@ -181,8 +219,7 @@ class Agent:
                     saved.checkpoint.get("channel_values", {}) if saved is not None else {}
                 )
                 snapshot = (
-                    saved_values.get("trusted_run")
-                    if isinstance(saved_values, dict) else None
+                    saved_values.get("trusted_run") if isinstance(saved_values, dict) else None
                 )
                 if (
                     not isinstance(snapshot, dict)
@@ -194,35 +231,58 @@ class Agent:
                 ):
                     raise ValueError("trusted initial run snapshot is missing or invalid")
                 trusted_run = snapshot
+                checkpoint_usage = Usage.model_validate(saved_values.get("usage", Usage()))
+                starting_usage = checkpoint_usage
+                receipt_count = saved_values.get("usage_receipt_count", 0)
+                ctx.scratch["context_sources"] = saved_values.get("context_sources", {})
+                from agent.context.compaction import validate_context_state
+
+                validate_context_state(saved_values.get("context_state", {}))
                 changed = watcher.restore_checkpoint(
                     saved_values.get("workspace_version", 0),
                     saved_values.get("workspace_digest", ""),
                 )
                 log.info(
                     "run %s restored workspace watcher at version %s; changed=%s",
-                    run_id, watcher.workspace_version, changed,
+                    run_id,
+                    watcher.workspace_version,
+                    changed,
                 )
                 if task_checks is not None:
                     raise ValueError("task checks cannot be replaced while resuming a run")
                 required_checks = [
                     CheckSpec.model_validate(value) for value in trusted_run["checks"]
                 ]
+            usage_ledger = UsageLedger(self.settings.trace_dir, run_id, checkpoint_usage)
+            starting_usage = usage_ledger.reconcile(checkpoint_usage, receipt_count)
+            ctx.scratch["usage_ledger"] = usage_ledger
             graph = build_graph(
-                deps, required_checks=required_checks,
+                deps,
+                required_checks=required_checks,
                 evidence_gate=(
-                    True if self._evaluation_gate_override is None
+                    True
+                    if self._evaluation_gate_override is None
                     else self._evaluation_gate_override
                 ),
                 checkpointer=checkpointer,
                 protected_snapshot=trusted_run["protected_tests"],
             )
+            if resume is not None:
+                reconciled = usage_ledger.reconcile(checkpoint_usage, receipt_count)
+                if reconciled != checkpoint_usage:
+                    graph.update_state(
+                        {"configurable": {"thread_id": run_id}},
+                        {"usage": reconciled, "usage_receipt_count": len(usage_ledger.receipts)},
+                    )
             final = graph.invoke(
                 initial_state(run_id, task, trusted_run=trusted_run)
-                if resume is None else Command(resume=resume),
+                if resume is None
+                else Command(resume=resume),
                 config={
-                    "recursion_limit": self.settings.max_iterations * 6 + 20,
+                    "recursion_limit": self.settings.max_iterations * 9 + 30,
                     "configurable": {"thread_id": run_id},
                 },
+                durability="sync",
             )
             if "__interrupt__" in final:
                 pending = final["__interrupt__"]
@@ -233,8 +293,13 @@ class Agent:
                     "check_execution_approval": "Awaiting check execution approval",
                 }.get(kind if isinstance(kind, str) else "", "Awaiting tool approval")
                 result = RunResult(
-                    run_id=run_id, task=task, status=RunStatus.ACTING,
-                    summary=summary, started_at=started,
+                    run_id=run_id,
+                    task=task,
+                    status=RunStatus.ACTING,
+                    summary=summary,
+                    started_at=started,
+                    usage=final.get("usage", Usage()),
+                    iterations=final.get("iterations", 0),
                 )
             else:
                 result = self._to_result(run_id, task, final, started)
@@ -245,6 +310,9 @@ class Agent:
                     f"The model returned invalid {exc.schema_name} output after "
                     f"{exc.attempts} attempts."
                 )
+            elif isinstance(exc, ContextBudgetError):
+                log.warning("run %s stopped on context budget: %s", run_id, exc)
+                summary = f"Context budget exceeded: {exc}"
             else:
                 log.exception("run %s crashed", run_id)
                 summary = f"The run crashed: {exc}"
@@ -254,7 +322,8 @@ class Agent:
                 task=task,
                 status=RunStatus.ABORTED,
                 summary=summary,
-                usage=Usage(
+                usage=starting_usage
+                + Usage(
                     input_tokens=metrics.input_tokens,
                     output_tokens=metrics.output_tokens,
                     cache_read_tokens=metrics.cache_read_tokens,
@@ -275,8 +344,7 @@ class Agent:
                 writer.close()
 
         assert result is not None
-        metrics_registry.record({**metrics.snapshot(), "status": result.status.value,
-                                 "task": task})
+        metrics_registry.record({**metrics.snapshot(), "status": result.status.value, "task": task})
         return result
 
     # -- 辅助方法 -----------------------------------------------------------

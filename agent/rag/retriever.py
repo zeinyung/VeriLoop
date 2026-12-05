@@ -19,7 +19,7 @@ from typing import Any
 
 from agent.errors import StaleIndexError, ToolError
 from agent.memory.embeddings import Embedder
-from agent.rag.identity import document_key
+from agent.rag.identity import absolute_source_root, document_key
 from agent.rag.store import ChunkStore
 from agent.types import RetrievedChunk
 from agent.workspace.protected import ProtectedPaths, is_sensitive_path
@@ -30,6 +30,28 @@ log = logging.getLogger(__name__)
 VECTOR_WEIGHT = 0.7
 TEXT_WEIGHT = 0.3
 MAX_PER_SOURCE = 3
+
+
+def source_is_fresh(chunk: RetrievedChunk, *, workspace: Path | None = None) -> bool:
+    """检索及已召回片段共用字节级校验；不修改索引或片段快照。"""
+    metadata = chunk.metadata
+    if not metadata.get("source_digest") or metadata.get("stale_at") is not None:
+        return False
+    if metadata.get("source_kind") != "file":
+        return True  # index_text 的不可变文档不代表工作区文件。
+    origin = metadata.get("source_root")
+    if not isinstance(origin, str) or not origin:
+        return False
+    if workspace is not None and origin != str(workspace.resolve()):
+        return False
+    if is_sensitive_path(chunk.source) or is_sensitive_path(origin):
+        return False
+    try:
+        path = ProtectedPaths(origin).require_protected(chunk.source)
+        current = hashlib.sha256(path.read_bytes()).hexdigest()
+    except (OSError, ToolError):
+        return False
+    return current == metadata["source_digest"]
 
 
 def _normalise(scores: list[float]) -> list[float]:
@@ -117,9 +139,7 @@ class Retriever:
         qvec = self.embedder.embed([query])[0]
         # 绝对下限必须在最小—最大归一化之前：唯一弱候选归一化后会被抬成 1.0。
         dense = [
-            chunk
-            for chunk in self.store.vector_search(qvec, pool)
-            if chunk.score >= self.min_dense
+            chunk for chunk in self.store.vector_search(qvec, pool) if chunk.score >= self.min_dense
         ]
         sparse = (
             [
@@ -177,32 +197,20 @@ class Retriever:
         return kept
 
     def _source_is_fresh(self, chunk: RetrievedChunk) -> bool:
-        metadata = chunk.metadata
-        if not metadata.get("source_digest") or metadata.get("stale_at") is not None:
-            return False
-        if metadata.get("source_kind") != "file":
-            return True  # index_text 的不可变文档不代表工作区文件。
-        origin = metadata.get("source_root")
-        if not origin:
-            return False
-        if self.workspace is not None and origin != str(self.workspace):
-            return False  # 当前任务不读取其它工作区的同名来源。
-        if is_sensitive_path(chunk.source) or is_sensitive_path(origin):
-            return False  # 拒绝返回修复前已建立的敏感索引，也不再读取原始文件。
-        try:
-            path = ProtectedPaths(origin).require_protected(chunk.source)
-            content = path.read_bytes()
-        except (OSError, ToolError) as exc:
-            log.warning(
-                "cannot verify indexed source %s: %s; reindex or read_file", chunk.source, exc
-            )
+        fresh = source_is_fresh(chunk, workspace=self.workspace)
+        origin = chunk.metadata.get("source_root")
+        if (
+            not fresh
+            and chunk.metadata.get("source_kind") == "file"
+            and isinstance(origin, str)
+            and absolute_source_root(origin)
+            and (self.workspace is None or origin == str(self.workspace))
+            and not is_sensitive_path(chunk.source)
+            and not is_sensitive_path(origin)
+        ):
+            # 排除其它工作区的候选不能把那个工作区的索引标成过期。
             self.store.mark_stale(chunk.source, document_key=self._document_key(chunk))
-            return False
-        current = hashlib.sha256(content).hexdigest()
-        if current != metadata["source_digest"]:
-            self.store.mark_stale(chunk.source, document_key=self._document_key(chunk))
-            return False
-        return True
+        return fresh
 
     def _diversify(self, chunks: list[RetrievedChunk], k: int) -> list[RetrievedChunk]:
         """限制单个文件在结果集中可以占据的数量。"""
@@ -230,7 +238,8 @@ class Retriever:
             {"source_root": metadata.get("source_root")},
         )
 
-    def as_context_block(self, chunks: list[RetrievedChunk]) -> str:
+    @staticmethod
+    def as_context_block(chunks: list[RetrievedChunk]) -> str:
         if not chunks:
             return ""
         parts = [f"[{c.citation()}]\n{c.text.strip()}" for c in chunks]

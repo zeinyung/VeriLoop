@@ -21,6 +21,8 @@ class LLMResponse(BaseModel):
     stop_reason: str = "stop"
     usage: Usage = Field(default_factory=Usage)
     message: AIMessage | None = None
+    context_measure: dict[str, Any] = Field(default_factory=dict)
+    duration_ms: int = 0
 
     @property
     def wants_tools(self) -> bool:

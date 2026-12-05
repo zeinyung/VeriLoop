@@ -36,6 +36,13 @@ class RunMetrics:
         self.cache_read_tokens = 0
         self.usd = 0.0
         self.context_overflow_count = 0
+        self.context_budget_rejections = 0
+        self.context_provider_overflows = 0
+        self.context_compactions: Counter[str] = Counter()
+        self.context_usage_samples = 0
+        self.context_underestimate_max = 0
+        self.phase_usd: dict[str, float] = {}
+        self.phase_latency_ms: dict[str, list[int]] = {}
         self.context_tokens_total = 0
         self.context_dropped_total = 0
         self.context_segments: Counter[str] = Counter()
@@ -62,6 +69,9 @@ class RunMetrics:
                 self.tool_failures[tool] += 1
             self.tool_latency_ms.setdefault(tool, []).append(int(data.get("duration_ms", 0)))
         elif event.type is EventType.LLM_CALL:
+            phase = str(data.get("phase", "unknown"))
+            self.phase_usd[phase] = self.phase_usd.get(phase, 0) + float(data.get("usd", 0))
+            self.phase_latency_ms.setdefault(phase, []).append(int(data.get("duration_ms", 0)))
             self.llm_requests += 1
             self.input_tokens += int(data.get("input_tokens", 0))
             self.output_tokens += int(data.get("output_tokens", 0))
@@ -72,6 +82,17 @@ class RunMetrics:
             self.retrievals += 1
             if not data.get("hits"):
                 self.empty_retrievals += 1
+        elif event.type is EventType.CONTEXT_BUDGET_REJECTED:
+            self.context_budget_rejections += 1
+        elif event.type is EventType.CONTEXT_PROVIDER_OVERFLOW:
+            self.context_provider_overflows += 1
+        elif event.type is EventType.CONTEXT_COMPACTION:
+            self.context_compactions[str(data.get("outcome", "unknown"))] += 1
+        elif event.type is EventType.CONTEXT_USAGE:
+            self.context_usage_samples += 1
+            self.context_underestimate_max = max(
+                self.context_underestimate_max, int(data.get("delta", 0))
+            )
         elif event.type is EventType.MEMORY_WRITE:
             self.memories_written += 1
         elif event.type is EventType.WARNING:
@@ -155,6 +176,13 @@ class RunMetrics:
             "cache_hit_rate": self.cache_hit_rate,
             "usd": round(self.usd, 4),
             "context_overflow_count": self.context_overflow_count,
+            "context_budget_rejections": self.context_budget_rejections,
+            "context_provider_overflows": self.context_provider_overflows,
+            "context_compactions": dict(self.context_compactions),
+            "context_usage_samples": self.context_usage_samples,
+            "context_underestimate_max": self.context_underestimate_max,
+            "phase_usd": dict(self.phase_usd),
+            "phase_latency_ms": self.phase_latency_ms,
             "context_overflow_rate": self.context_overflow_rate,
             "context_tokens_total": self.context_tokens_total,
             "context_dropped_total": self.context_dropped_total,

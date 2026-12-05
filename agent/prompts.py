@@ -194,9 +194,13 @@ def replanner_user(
     evidence: list[Any] | None = None,
     recovery_results: list[Any] | None = None,
     history: list[str] | None = None,
+    workspace_version: int | None = None,
+    workspace_digest: str = "",
+    failure_brief: str | None = None,
 ) -> str:
-    brief = build_failure_brief(
-        {"evidence": evidence or [], "recovery_results": recovery_results or []}
+    brief = failure_brief if failure_brief is not None else build_failure_brief(
+        {"evidence": evidence or [], "recovery_results": recovery_results or [],
+         "workspace_version": workspace_version, "workspace_digest": workspace_digest}
     )
     parts = [f"TASK\n{task}"]
     if brief:
@@ -224,7 +228,7 @@ def observer_user(
     parts = [
         f"CURRENT STEP\n{step_description}",
         f"TOOL CALLED\n{tool} ({status})",
-        f"TOOL OUTPUT\n{truncate(output, 6000)}",
+        f"TOOL OUTPUT\n{output}",
     ]
     if failure_brief:
         parts.insert(0, f"RECENT FAILURE EVIDENCE\n{failure_brief}")

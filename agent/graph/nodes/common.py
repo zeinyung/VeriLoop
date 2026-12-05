@@ -10,15 +10,27 @@ from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ValidationError
 
 from agent.config import Settings
+from agent.context.assembly import ContextBuilder
 from agent.context.budget import ContextBudget
-from agent.errors import StructuredOutputError
+from agent.context.tokenizer import official_counter
+from agent.errors import (
+    ConfigError,
+    ContextBudgetError,
+    ProviderContextOverflow,
+    StoreError,
+    StructuredOutputError,
+    TokenizerError,
+)
 from agent.graph.state import AgentState
 from agent.llm.base import LLMClient, LLMResponse
+from agent.llm.deepseek_client import DeepSeekClient
+from agent.llm.requests import request_payload
 from agent.memory.openviking_backend import OpenVikingMemoryBackend
+from agent.memory.scope import run_scope
 from agent.observability.events import EventBus, EventType
-from agent.rag.retriever import Retriever
+from agent.rag.retriever import Retriever, source_is_fresh
 from agent.tools.registry import ToolContext, ToolRegistry
-from agent.types import Usage
+from agent.types import RetrievedChunk, Usage
 
 StructuredModel = TypeVar("StructuredModel", bound=BaseModel)
 STRUCTURED_OUTPUT_ATTEMPTS = 2
@@ -39,9 +51,7 @@ class Deps:
     tools: list[BaseTool] = field(default_factory=list)
 
 
-def over_budget(
-    state: AgentState, settings: Any, *, check_iterations: bool = True
-) -> str | None:
+def over_budget(state: AgentState, settings: Any, *, check_iterations: bool = True) -> str | None:
     """预算检查共用同一实现；最后一次 Act 仍可完成其工具执行和观察。"""
     if check_iterations and state.get("iterations", 0) >= settings.max_iterations:
         return f"hit the iteration ceiling ({settings.max_iterations})"
@@ -57,9 +67,112 @@ class ModelNode:
     def __init__(self, deps: Deps) -> None:
         self.d = deps
 
-    def _call(
-        self, *, system: str, user: str, label: str, model: str | None = None
-    ) -> LLMResponse:
+    def _counter(self, system, model, tools=None, schema=None, schema_name="response"):
+        if not isinstance(self.d.llm, DeepSeekClient):
+            return None
+        if self.d.settings.context_counting == "approximate":
+            self.d.bus.emit(
+                EventType.WARNING, message="context counting explicitly degraded to approximate"
+            )
+            return None
+
+        def count(messages):
+            return official_counter(self.d.settings.context_tokenizer_dir).count(
+                request_payload(
+                    system=system,
+                    messages=messages,
+                    tools=tools,
+                    schema=schema,
+                    schema_name=schema_name,
+                    model=model or self.d.settings.model,
+                    max_tokens=self.d.settings.max_tokens,
+                    thinking=self.d.settings.thinking,
+                )
+            )
+
+        return count
+
+    def _source_updates(self, state: AgentState) -> AgentState:
+        """在注入前刷新来源视图；返回图状态增量，不修改传入状态。"""
+        updates = AgentState()
+        if state.get("memories") and "memory_fact_ids" not in state:
+            updates["memory_fact_ids"] = []
+            updates["memories"] = (
+                "Historical memory snapshot has no source identities and was not injected. "
+                "Recall current memory if needed."
+            )
+            self.d.bus.emit(
+                EventType.CONTEXT_SOURCE_INVALIDATED, reason_code="legacy_memory_without_sources"
+            )
+        if state.get("memory_fact_ids"):
+            current_facts = []
+            unavailable = False
+            scope = run_scope(self.d.ctx)
+            for memory_id in state["memory_fact_ids"]:
+                try:
+                    fact = self.d.memory.get_fact(memory_id, scope=scope) if self.d.memory else None
+                except StoreError:
+                    unavailable = True
+                    fact = None
+                if (
+                    fact is not None
+                    and fact.injectable
+                    and fact.metadata.scope_id == scope.scope_id
+                ):
+                    current_facts.append(fact)
+                else:
+                    self.d.bus.emit(
+                        EventType.CONTEXT_SOURCE_INVALIDATED,
+                        source_id=memory_id,
+                        reason_code="memory_unavailable_or_invalid",
+                    )
+            updates["memories"] = "\n".join(
+                f"- [{f.id}; v{f.metadata.version}; {f.metadata.type}] {f.description}: {f.content}"
+                for f in current_facts
+            )
+            if unavailable:
+                updates["memories"] += (
+                    "\nSome recalled memories are unavailable; no stale body was injected."
+                )
+            # Keep IDs during an outage so a later safe boundary can revalidate.
+        watcher = self.d.ctx.scratch.get("workspace_watcher")
+        if watcher is not None:
+            change = watcher.scan(full=True)
+            if self.d.ctx.on_files_changed is not None:
+                self.d.ctx.on_files_changed(change)
+            updates.update(
+                AgentState(
+                    workspace_version=change.workspace_version,
+                    workspace_digest=change.snapshot.workspace_digest,
+                    workspace_files=dict(change.snapshot.digests),
+                )
+            )
+        chunks: list[RetrievedChunk] = []
+        for chunk in state.get("retrieved_chunks", []):
+            if source_is_fresh(chunk, workspace=self.d.ctx.workspace.root):
+                chunks.append(chunk)
+            else:
+                self.d.bus.emit(
+                    EventType.CONTEXT_SOURCE_INVALIDATED,
+                    source_id=chunk.id,
+                    reason_code="source_not_current_or_unavailable",
+                )
+        if state.get("context") and not state.get("retrieved_chunks"):
+            # 旧 checkpoint 无来源身份，不能把旧文本猜成当前工作区事实。
+            self.d.bus.emit(
+                EventType.CONTEXT_SOURCE_INVALIDATED,
+                reason_code="legacy_context_without_sources",
+            )
+        updates.update(
+            AgentState(
+                retrieved_chunks=chunks,
+                context=Retriever.as_context_block(chunks),
+                citations=[chunk.citation() for chunk in chunks],
+            )
+        )
+        return updates
+
+    def _call(self, *, system: str, user: str, label: str, model: str | None = None) -> LLMResponse:
         return self._complete(
             system=system, messages=[HumanMessage(content=user)], label=label, model=model
         )
@@ -68,7 +181,8 @@ class ModelNode:
         self,
         *,
         system: str,
-        messages: list[BaseMessage],
+        messages: list[BaseMessage] | None = None,
+        segments: dict[str, list[BaseMessage]] | None = None,
         label: str,
         tools: list[BaseTool] | None = None,
         model: str | None = None,
@@ -76,12 +190,44 @@ class ModelNode:
         budget = ContextBudget(
             window=self.d.settings.context_window,
             output_reserve=self.d.settings.max_tokens,
+            safety=max(self.d.settings.context_safety_tokens, self.d.settings.context_window // 64),
         )
-        fitted, plan = budget.fit(messages, system=system, tools=tools)
-        self.d.bus.emit(EventType.CONTEXT_BUDGET, phase=label, **plan.as_dict())
-        response = self.d.llm.complete(
-            system=system, messages=fitted, tools=tools, model=model
+        if (messages is None) == (segments is None):
+            raise ValueError("provide either messages or context segments")
+        try:
+            prepared = ContextBuilder(budget).build(
+                phase=label,
+                system=system,
+                messages=messages,
+                segments=segments,
+                tools=tools,
+                count=self._counter(system, model, tools),
+            )
+            fitted, plan = prepared.messages, prepared.budget
+        except (ContextBudgetError, ConfigError) as exc:
+            self._emit_budget_rejection(label, model, budget, system, exc, tools=tools)
+            raise
+        self.d.bus.emit(
+            EventType.CONTEXT_BUDGET,
+            phase=label,
+            manifest={
+                **prepared.manifest,
+                "model": model or self.d.settings.model,
+                "counting_mode": self.d.settings.context_counting
+                if isinstance(self.d.llm, DeepSeekClient)
+                else "offline_approximate",
+            },
+            **plan.as_dict(),
         )
+        try:
+            response = self.d.llm.complete(system=system, messages=fitted, tools=tools, model=model)
+        except ProviderContextOverflow:
+            self.d.bus.emit(
+                EventType.CONTEXT_PROVIDER_OVERFLOW,
+                phase=label,
+                model=model or self.d.settings.model,
+            )
+            raise
         self._emit_llm_call(label, model, response, plan.as_dict())
         return response
 
@@ -94,8 +240,11 @@ class ModelNode:
         output_model: type[StructuredModel],
         schema_name: str,
         model: str | None = None,
+        input_segments: dict[str, list[BaseMessage]] | None = None,
     ) -> tuple[StructuredModel, Usage]:
-        messages: list[BaseMessage] = [HumanMessage(content=user)]
+        messages: list[BaseMessage] = (
+            [] if input_segments is not None else [HumanMessage(content=user)]
+        )
         schema = output_model.model_json_schema()
         total = Usage()
         issues: list[str] = []
@@ -103,16 +252,48 @@ class ModelNode:
             budget = ContextBudget(
                 window=self.d.settings.context_window,
                 output_reserve=self.d.settings.max_tokens,
+                safety=max(
+                    self.d.settings.context_safety_tokens, self.d.settings.context_window // 64
+                ),
             )
-            fitted, plan = budget.fit(messages, system=system, response_schema=schema)
-            self.d.bus.emit(EventType.CONTEXT_BUDGET, phase=label, **plan.as_dict())
-            response = self.d.llm.complete_structured(
-                system=system,
-                messages=fitted,
-                schema_name=schema_name,
-                schema=schema,
-                model=model,
+            try:
+                prepared = ContextBuilder(budget).build(
+                    phase=label,
+                    system=system,
+                    messages=messages if input_segments is None else None,
+                    segments={**input_segments, "repair": messages}
+                    if input_segments is not None
+                    else None,
+                    schema=schema,
+                    count=self._counter(system, model, schema=schema, schema_name=schema_name),
+                )
+                fitted, plan = prepared.messages, prepared.budget
+            except (ContextBudgetError, ConfigError) as exc:
+                self._emit_budget_rejection(
+                    label, model, budget, system, exc, response_schema=schema
+                )
+                raise
+            self.d.bus.emit(
+                EventType.CONTEXT_BUDGET,
+                phase=label,
+                manifest={**prepared.manifest, "protocol": "responses"},
+                **plan.as_dict(),
             )
+            try:
+                response = self.d.llm.complete_structured(
+                    system=system,
+                    messages=fitted,
+                    schema_name=schema_name,
+                    schema=schema,
+                    model=model,
+                )
+            except ProviderContextOverflow:
+                self.d.bus.emit(
+                    EventType.CONTEXT_PROVIDER_OVERFLOW,
+                    phase=label,
+                    model=model or self.d.settings.model,
+                )
+                raise
             total += response.usage
             self._emit_llm_call(label, model, response, plan.as_dict())
             issues = _response_issues(response)
@@ -143,6 +324,37 @@ class ModelNode:
                 )
         raise StructuredOutputError(schema_name, STRUCTURED_OUTPUT_ATTEMPTS, issues)
 
+    def _emit_budget_rejection(
+        self,
+        label: str,
+        model: str | None,
+        budget: ContextBudget,
+        system: str,
+        error: ContextBudgetError | ConfigError,
+        *,
+        tools: list[BaseTool] | None = None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> None:
+        fixed = budget.fixed_tokens(system, tools, response_schema)
+        self.d.bus.emit(
+            EventType.CONTEXT_BUDGET_REJECTED,
+            phase=label,
+            model=model or self.d.settings.model,
+            reason_code=(
+                error.reason_code
+                if isinstance(error, ContextBudgetError)
+                else "tokenizer_error"
+                if isinstance(error, TokenizerError)
+                else "fixed_share_limit"
+            ),
+            window=budget.window,
+            output_reserve=budget.output_reserve,
+            safety=budget.safety or 0,
+            system_tokens=fixed,
+            available=budget.window - budget.output_reserve - (budget.safety or 0) - fixed,
+            required=error.required if isinstance(error, ContextBudgetError) else fixed,
+        )
+
     def _emit_llm_call(
         self,
         label: str,
@@ -150,6 +362,16 @@ class ModelNode:
         response: LLMResponse,
         budget: dict[str, Any],
     ) -> None:
+        if response.context_measure:
+            actual = response.usage.input_tokens + response.usage.cache_read_tokens
+            self.d.bus.emit(
+                EventType.CONTEXT_USAGE,
+                phase=label,
+                model=model or self.d.settings.model,
+                actual_input=actual,
+                delta=actual - response.context_measure["counted_input"],
+                **response.context_measure,
+            )
         self.d.bus.emit(
             EventType.LLM_CALL,
             phase=label,
@@ -162,7 +384,17 @@ class ModelNode:
             context_tokens=budget["used"],
             context_dropped=budget["dropped"],
             context_budget=budget,
+            duration_ms=response.duration_ms,
         )
+        ledger = self.d.ctx.scratch.get("usage_ledger")
+        if ledger is not None:
+            ledger.record(
+                label,
+                response.usage,
+                self.d.ctx.scratch.get("context_compaction_attempt")
+                if label == "context_compaction"
+                else None,
+            )
 
 
 def _response_issues(response: LLMResponse) -> list[str]:

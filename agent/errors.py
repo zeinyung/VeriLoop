@@ -11,8 +11,23 @@ class ConfigError(AcaError):
     """配置缺失或相互矛盾。"""
 
 
+class TokenizerError(ConfigError):
+    """Pinned token counting resources or request format are unavailable."""
+
+
 class BudgetExceeded(AcaError):
     """运行达到迭代、时间或费用上限。"""
+
+
+class ContextBudgetError(AcaError):
+    """模型输入按当前估算口径无法装入配置的上下文窗口。"""
+
+    def __init__(
+        self, message: str, *, reason_code: str = "context_limit", required: int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.required = required
 
 
 class ToolError(AcaError):
@@ -48,6 +63,10 @@ class SandboxViolation(ToolError):
 
 class LLMError(AcaError):
     """模型供应商调用在重试后仍然失败。"""
+
+
+class ProviderContextOverflow(LLMError):
+    """Provider explicitly rejected request capacity; distinct from local refusal."""
 
 
 class StructuredOutputError(LLMError):

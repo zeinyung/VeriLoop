@@ -18,6 +18,11 @@ from agent.observability.events import EventBus, EventType
 from agent.types import RunStatus, ToolCall, Usage
 
 
+@pytest.fixture(autouse=True)
+def offline_protocol_counter(settings):
+    settings.context_counting = "approximate"
+
+
 def _plan(description: str) -> LLMResponse:
     return LLMResponse(
         text=json.dumps({"assumptions": [], "steps": [{"description": description}]}),

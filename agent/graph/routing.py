@@ -23,7 +23,11 @@ class GraphRoutes:
         return "halt" if terminal_reason(state, self.settings) else "plan"
 
     def before_act(self, state: AgentState) -> str:
-        return "halt" if terminal_reason(state, self.settings) else "act"
+        return (
+            "halt"
+            if terminal_reason(state, self.settings) or state.get("program_stop_reason")
+            else "act"
+        )
 
     def after_act(self, state: AgentState) -> str:
         message = state["messages"][-1]

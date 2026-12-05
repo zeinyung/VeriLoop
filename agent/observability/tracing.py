@@ -27,8 +27,8 @@ log = logging.getLogger(__name__)
 MAX_TRACE_VALUE = 2000
 _SENSITIVE_KEY = re.compile(r"api[_-]?key|secret|password|authorization|token(?!s\b)", re.I)
 _ASSIGNMENT = re.compile(
-    r'''(\b(?:api[_-]?key|token|secret|password|authorization)\b["']?\s*[:=]\s*)'''
-    r'''(?:"[^"]*"|'[^']*'|Bearer\s+[^\s,;]+|[^\s,;]+)''',
+    r"""(\b(?:api[_-]?key|token|secret|password|authorization)\b["']?\s*[:=]\s*)"""
+    r"""(?:"[^"]*"|'[^']*'|Bearer\s+[^\s,;]+|[^\s,;]+)""",
     re.I,
 )
 _BEARER = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.I)
@@ -39,14 +39,27 @@ _RANDOM = re.compile(
     r"(?=[A-Za-z0-9_+/=-]*[a-z])(?=[A-Za-z0-9_+/=-]*[A-Z])"
     r"(?=[A-Za-z0-9_+/=-]*[0-9])[A-Za-z0-9_+/=-]{32,})(?![A-Za-z0-9_])"
 )
-_DIGEST_KEYS = frozenset({
-    "attempt_digest",
-    "failure_digest",
-    "output_digest",
-    "files_digest",
-    "workspace_digest",
-    "snapshot_digest",
-})
+_DIGEST_KEYS = frozenset(
+    {
+        "attempt_digest",
+        "failure_digest",
+        "output_digest",
+        "files_digest",
+        "workspace_digest",
+        "snapshot_digest",
+        "request_digest",
+        "source_digest",
+        "view_digest",
+    }
+)
+
+
+def redact_text(value: str) -> str:
+    """Redact credentials without the trace-specific length limit."""
+    value = _ASSIGNMENT.sub(r"\1[REDACTED]", value)
+    value = _BEARER.sub("Bearer [REDACTED]", value)
+    value = _CREDENTIAL.sub("[REDACTED]", value)
+    return _RANDOM.sub("[REDACTED]", value)
 
 
 def redact(value: Any, *, key: str = "") -> Any:
@@ -67,13 +80,10 @@ def redact(value: Any, *, key: str = "") -> Any:
     if re.search(r"\bR[1-6]:[A-Za-z0-9_\-:.]+", value):
         return "[REDACTED]"
     original_length = len(value)
-    value = _ASSIGNMENT.sub(r"\1[REDACTED]", value)
-    value = _BEARER.sub("Bearer [REDACTED]", value)
-    value = _CREDENTIAL.sub("[REDACTED]", value)
-    value = _RANDOM.sub("[REDACTED]", value)
+    value = redact_text(value)
     if len(value) > MAX_TRACE_VALUE:
         suffix = f"...[truncated,length={original_length}]"
-        value = value[:MAX_TRACE_VALUE - len(suffix)] + suffix
+        value = value[: MAX_TRACE_VALUE - len(suffix)] + suffix
     return value
 
 

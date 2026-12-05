@@ -21,6 +21,7 @@ from rich.table import Table
 
 from agent import __version__
 from agent.config import get_settings
+from agent.context.storage import app as context_app
 from agent.errors import StaleIndexError
 from agent.observability.events import Event, EventBus, EventType
 from agent.observability.tracing import read_trace
@@ -35,6 +36,7 @@ memory_app = typer.Typer(no_args_is_help=True, help="Inspect long-term memory.")
 app.add_typer(memory_app, name="memory")
 approvals_app = typer.Typer(no_args_is_help=True, help="Review paused tool calls.")
 app.add_typer(approvals_app, name="approvals")
+app.add_typer(context_app, name="context")
 
 console = Console()
 

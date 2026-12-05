@@ -277,9 +277,9 @@ def run_local_process(argv: list[str], cwd: Path, timeout: float) -> ExecutionRe
 def _format(label: str, code: int, stdout: str, stderr: str) -> str:
     parts = [f"$ {label}", f"exit code: {code}"]
     if stdout.strip():
-        parts.append("--- stdout ---\n" + _clip(stdout))
+        parts.append("--- stdout ---\n" + stdout.rstrip())
     if stderr.strip():
-        parts.append("--- stderr ---\n" + _clip(stderr))
+        parts.append("--- stderr ---\n" + stderr.rstrip())
     if not stdout.strip() and not stderr.strip():
         parts.append("(no output)")
     return "\n".join(parts)

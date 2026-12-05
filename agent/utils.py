@@ -76,25 +76,77 @@ def older_history_summary(history: list[str], keep_recent: int = 3) -> str:
     return "\n".join(lines)
 
 
+def evidence_context_status(item: Any, state: Mapping[str, Any]) -> str:
+    """版本变化只让证据成为历史，不表示失败已修复。"""
+    return _context_status(
+        getattr(item, "workspace_version", None), getattr(item, "files_digest", ""), state
+    )
+
+
+def _context_status(version: Any, digest: str, state: Mapping[str, Any]) -> str:
+    current = state.get("workspace_version")
+    if version is None or current is None:
+        return "version_unknown"
+    if version != current:
+        return "historical"
+    current_digest = state.get("workspace_digest", "")
+    if current_digest and not digest:
+        return "version_unknown"
+    if current_digest and digest != current_digest:
+        return "historical"
+    return "current"
+
+
 def build_failure_brief(state: Mapping[str, Any]) -> str:
     """从结构化证据与工具结果提取最近失败事实；不读历史字符串或模型文字。"""
     lines: list[str] = []
-    for item in state.get("evidence", [])[-4:]:
+    completion = state.get("completion")
+    accepted_ids = set(completion.evidence_ids) if completion is not None else set()
+    evidence = state.get("evidence", [])
+    latest_trusted = {
+        item.check_id: item
+        for item in evidence
+        if not item.agent_initiated
+        and evidence_context_status(item, state) == "current"
+        and state.get("evidence_version", state.get("workspace_version"))
+        == state.get("workspace_version")
+    }
+    for item in evidence[-4:]:
         if getattr(item, "status", None) != "failed":
             continue
         failed = getattr(item, "failed_tests", []) or []
         tests = ", ".join(failed) if failed else "(no failing test)"
+        scope = evidence_context_status(item, state)
+        latest = latest_trusted.get(item.check_id)
+        resolution = (
+            f" resolved_by={latest.id}"
+            if latest is not None
+            and latest.status == "passed"
+            and latest.id in accepted_ids
+            and latest.produced_at >= item.produced_at
+            else ""
+        )
         lines.append(
             f"- check {getattr(item, 'check_id', '?')} "
+            f"[{scope}] evidence_id={item.id} workspace_version={item.workspace_version} "
             f"exit_code={getattr(item, 'exit_code', '?')} "
             f"failed_tests={tests} "
-            f"signature={getattr(item, 'failure_signature', '')}"
+            f"signature={getattr(item, 'failure_signature', '')}{resolution}"
         )
     for result in state.get("recovery_results", []) or []:
         if getattr(result, "ok", True):
             continue
         error = tail_lines(getattr(result, "error", None) or "", 40)
-        lines.append(f"- tool {getattr(result, 'tool', '?')} failed:\n{error}")
+        version = result.metadata.get("workspace_version")
+        scope = _context_status(version, result.metadata.get("workspace_digest", ""), state)
+        failure = result.failure
+        lines.append(
+            f"- tool {result.tool} failed [{scope}] call_id={result.call_id} "
+            f"workspace_version={version} "
+            f"error_type={failure.error_type if failure else 'legacy_unknown'} "
+            f"execution_attempted={failure.execution_attempted if failure else 'unknown'} "
+            f"recoverability={failure.recoverability if failure else 'unknown'}:\n{error}"
+        )
     return "\n".join(lines)
 
 

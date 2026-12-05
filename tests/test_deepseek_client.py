@@ -16,15 +16,24 @@ from agent.tools.langchain import build_langchain_tools
 from agent.tools.registry import registry
 
 
+@pytest.fixture(autouse=True)
+def offline_protocol_counter(settings):
+    # This module tests transport contracts without downloading model resources.
+    # Official counting has its own pinned-resource integration test.
+    settings.context_counting = "approximate"
+
+
 def test_bind_tools_preserves_message_and_call_ids(settings, ctx):
     message = AIMessage(
         content="",
-        tool_calls=[{
-            "name": "read_file", "args": {"path": "a.py"}, "id": "call_abc", "type": "tool_call"
-        }],
+        tool_calls=[
+            {"name": "read_file", "args": {"path": "a.py"}, "id": "call_abc", "type": "tool_call"}
+        ],
         additional_kwargs={"reasoning_content": "retained provider metadata"},
         usage_metadata={
-            "input_tokens": 1000, "output_tokens": 250, "total_tokens": 1250,
+            "input_tokens": 1000,
+            "output_tokens": 250,
+            "total_tokens": 1250,
             "input_token_details": {"cache_read": 600},
         },
     )
@@ -32,9 +41,7 @@ def test_bind_tools_preserves_message_and_call_ids(settings, ctx):
     chat.bind_tools.return_value.invoke.return_value = message
     client = DeepSeekClient(settings, client=chat)
     tools = build_langchain_tools(registry, ctx, ["read_file"])
-    result = client.complete(
-        system="actor", messages=[HumanMessage(content="read")], tools=tools
-    )
+    result = client.complete(system="actor", messages=[HumanMessage(content="read")], tools=tools)
 
     chat.bind_tools.assert_called_once_with(tools)
     assert result.as_message() is message
@@ -66,9 +73,7 @@ def test_tool_messages_are_passed_back_unchanged(settings):
     result = ToolMessage(content="contents", tool_call_id="c1")
     chat = Mock()
     chat.invoke.return_value = response
-    DeepSeekClient(settings, client=chat).complete(
-        system="actor", messages=[previous, result]
-    )
+    DeepSeekClient(settings, client=chat).complete(system="actor", messages=[previous, result])
     sent = chat.invoke.call_args.args[0]
     assert sent[1] is previous
     assert sent[2] is result
@@ -85,10 +90,15 @@ def test_invalid_tool_arguments_cannot_be_treated_as_completion(settings):
     chat = Mock()
     chat.invoke.return_value = AIMessage(
         content="",
-        invalid_tool_calls=[{
-            "name": "read_file", "args": "{", "id": "broken",
-            "error": "invalid JSON", "type": "invalid_tool_call",
-        }],
+        invalid_tool_calls=[
+            {
+                "name": "read_file",
+                "args": "{",
+                "id": "broken",
+                "error": "invalid JSON",
+                "type": "invalid_tool_call",
+            }
+        ],
     )
     with pytest.raises(LLMError, match="malformed tool arguments"):
         DeepSeekClient(settings, client=chat).complete(system="actor", messages=[])

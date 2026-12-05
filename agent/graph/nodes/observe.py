@@ -3,6 +3,7 @@
 from langchain_core.messages import AIMessage, ToolMessage
 
 from agent import prompts
+from agent.context.archive import OutputArchive
 from agent.graph.nodes.common import ModelNode
 from agent.graph.state import (
     AgentState,
@@ -14,7 +15,7 @@ from agent.graph.verification_progress import progress_from_observation
 from agent.llm.structured import ObservationOutput
 from agent.observability.events import EventType
 from agent.types import Observation, Plan, RunStatus, StepStatus, ToolResult, Verdict
-from agent.utils import build_failure_brief, truncate
+from agent.utils import build_failure_brief, evidence_context_status, truncate
 
 VERIFICATION_TOOLS = {"run_tests", "run_python", "run_command"}
 
@@ -22,8 +23,10 @@ VERIFICATION_TOOLS = {"run_tests", "run_python", "run_command"}
 def recent_tool_facts(state: AgentState, current_ids: set[str]) -> list[str]:
     """Bounded prior tool outcomes, taken from recorded messages rather than model prose."""
     calls = {
-        call["id"]: call for message in state.get("messages", [])
-        if isinstance(message, AIMessage) for call in message.tool_calls
+        call["id"]: call
+        for message in state.get("messages", [])
+        if isinstance(message, AIMessage)
+        for call in message.tool_calls
     }
     facts: list[str] = []
     for message in state.get("messages", []):
@@ -39,27 +42,35 @@ def recent_tool_facts(state: AgentState, current_ids: set[str]) -> list[str]:
         call = calls.get(message.tool_call_id)
         target = call["args"].get("path") if call and call["name"] == result.tool else None
         label = f"{result.tool} {target}" if isinstance(target, str) else result.tool
-        facts.append(
-            f"{label} ({'succeeded' if result.ok else 'failed'}): {result.truncated(500)}"
-        )
+        facts.append(f"{label} ({'succeeded' if result.ok else 'failed'}): {result.truncated(500)}")
     return facts[-8:]
 
 
 class ObserveNode(ModelNode):
     def __call__(self, state: AgentState) -> AgentState:
-        results = state.get("last_results", [])
+        results = [
+            OutputArchive(self.d.settings, self.d.ctx.run_id).hydrate(r)
+            for r in state.get("last_results", [])
+        ]
         if not results:
             return AgentState(status=RunStatus.ACTING)
         plan = state["plan"].model_copy(deep=True)
         step = plan.current
         all_ok = all(result.ok for result in results)
         submitted = any(r.tool == "submit_result" and r.ok for r in results)
-        prior_verified = [f"{item.check_id}: {item.status}" for item in state.get("evidence", [])
-                          if not item.agent_initiated]
+        prior_verified = [
+            f"{item.check_id}: {item.status} "
+            f"[{evidence_context_status(item, state)}; "
+            f"workspace_version={item.workspace_version}; evidence_id={item.id}]"
+            for item in state.get("evidence", [])
+            if not item.agent_initiated
+        ]
         prior_facts = recent_tool_facts(state, {r.call_id for r in results})
         failure_brief = build_failure_brief(state)
         tool_output = "\n\n".join(
-            f"TOOL {r.tool} ({'succeeded' if r.ok else 'failed'})\n{r.truncated(3000)}"
+            f"TOOL {r.tool} call_id={r.call_id} ({'succeeded' if r.ok else 'failed'}) "
+            f"workspace_version={r.metadata.get('workspace_version')} "
+            f"error_type={r.failure.error_type if r.failure else None}\n{r.truncated(3000)}"
             for r in results
         )
         decision, usage = self._call_structured(
@@ -72,7 +83,8 @@ class ObserveNode(ModelNode):
                 prior_verified,
                 prior_facts,
                 failure_brief,
-            ),
+            )
+            + f"\n\nORIGINAL TASK AND CONSTRAINTS\n{state['task']}",
             label="observe",
             output_model=ObservationOutput,
             schema_name="observation",
@@ -80,9 +92,7 @@ class ObserveNode(ModelNode):
         observation = self._observation_from(decision, step.id if step else None, results)
         # 此处只识别实际提交步骤；是否通过可信检查、是否完成由 gate 决定。
         submission_ready = (
-            submitted
-            and all_ok
-            and self._prior_steps_complete(plan, step.id if step else None)
+            submitted and all_ok and self._prior_steps_complete(plan, step.id if step else None)
         )
         if submitted:
             observation.step_satisfied = submission_ready
@@ -90,9 +100,7 @@ class ObserveNode(ModelNode):
             if submission_ready:
                 observation.evidence = prior_verified[-6:]
                 observation.concerns = []
-        elif step is not None and step_requires_submission(
-            step.description, step.expected_tool
-        ):
+        elif step is not None and step_requires_submission(step.description, step.expected_tool):
             # 最终步骤明确要求提交时，额外测试再成功也不能冒充提交动作。
             observation.step_satisfied = False
             observation.verdict = Verdict.CONTINUE

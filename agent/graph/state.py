@@ -27,6 +27,7 @@ from agent.types import (
     Observation,
     Plan,
     RecoveryWindow,
+    RetrievedChunk,
     RunStatus,
     ToolResult,
     Usage,
@@ -57,9 +58,14 @@ class AgentState(TypedDict, total=False):
     run_id: str
     task: str
 
-    # 在规划前一次性收集的事实依据
-    context: str
+    # Ground 收集来源快照；模型边界复核后重建兼容文本和引用列表。
+    context: str  # retrieved_chunks 的派生投影，不是来源有效性的依据。
+    retrieved_chunks: list[RetrievedChunk]
     memories: str
+    memory_fact_ids: list[str]
+    context_resources: dict[str, Any]
+    context_sources: dict[str, dict[str, Any]]
+    context_state: dict[str, Any]
     citations: list[str]
 
     plan: Plan
@@ -142,16 +148,25 @@ class AgentState(TypedDict, total=False):
     artifacts: list[str]
     error: str | None
     finished: bool
+    run_ended: bool
+    usage_receipt_count: int
 
 
 def initial_state(
-    run_id: str, task: str, *, trusted_run: dict[str, Any] | None = None,
+    run_id: str,
+    task: str,
+    *,
+    trusted_run: dict[str, Any] | None = None,
 ) -> AgentState:
     return AgentState(
         run_id=run_id,
         task=task,
         context="",
+        retrieved_chunks=[],
         memories="",
+        memory_fact_ids=[],
+        context_sources={},
+        context_state={},
         citations=[],
         messages=[],
         last_results=[],
@@ -227,6 +242,8 @@ def initial_state(
         artifacts=[],
         error=None,
         finished=False,
+        run_ended=False,
+        usage_receipt_count=0,
     )
 
 
@@ -248,8 +265,7 @@ def plan_requires_submission(plan: Plan | None) -> bool:
     return bool(
         plan
         and any(
-            step_requires_submission(step.description, step.expected_tool)
-            for step in plan.steps
+            step_requires_submission(step.description, step.expected_tool) for step in plan.steps
         )
     )
 
@@ -284,16 +300,22 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "evidence_version": state.get("evidence_version", 0),
         "submission": state.get("submission"),
         "submission_revalidation_pending": state.get("submission_revalidation_pending", False),
-        "required_checks": [item.model_dump(mode="json")
-                            for item in state.get("required_checks", [])],
-        "proposed_checks": [item.model_dump(mode="json", exclude_defaults=True)
-                            for item in state.get("proposed_checks", [])],
-        "confirmed_checks": [item.model_dump(mode="json", exclude_defaults=True)
-                             for item in state.get("confirmed_checks", [])],
+        "required_checks": [
+            item.model_dump(mode="json") for item in state.get("required_checks", [])
+        ],
+        "proposed_checks": [
+            item.model_dump(mode="json", exclude_defaults=True)
+            for item in state.get("proposed_checks", [])
+        ],
+        "confirmed_checks": [
+            item.model_dump(mode="json", exclude_defaults=True)
+            for item in state.get("confirmed_checks", [])
+        ],
         "confirmed_checks_digest": state.get("confirmed_checks_digest"),
         "review": review.model_dump(mode="json") if review is not None else None,
-        "checklist_results": [item.model_dump(mode="json")
-                              for item in state.get("checklist_results", [])],
+        "checklist_results": [
+            item.model_dump(mode="json") for item in state.get("checklist_results", [])
+        ],
         "deadline_at": state.get("deadline_at"),
         "replan_reasons": state.get("replan_reasons", []),
         "recovery_decision": getattr(state.get("recovery_decision"), "value", None),
@@ -305,8 +327,9 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "progress_test_snapshots": state.get("progress_test_snapshots", {}),
         "diagnostic_signatures": state.get("diagnostic_signatures", []),
         "failure_history": [
-            (item if isinstance(item, FailureRecord) else FailureRecord.model_validate(item))
-            .model_dump(mode="json")
+            (
+                item if isinstance(item, FailureRecord) else FailureRecord.model_validate(item)
+            ).model_dump(mode="json")
             for item in state.get("failure_history", [])
         ],
         "failure_streaks": {
@@ -334,12 +357,16 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "last_success_tool_seq": state.get("last_success_tool_seq", 0),
         "digest_history": state.get("digest_history", []),
         "replan_snapshot": dict(replan_snapshot) if replan_snapshot is not None else None,
-        "recovery_trigger": (vars(state["recovery_trigger"])
-                             if state.get("recovery_trigger") else None),
-        "recovery_results": [result.model_dump(mode="json")
-                             for result in state.get("recovery_results", [])],
-        "recovery_cache": {key: {**item, "decision": item["decision"].value}
-                           for key, item in state.get("recovery_cache", {}).items()},
+        "recovery_trigger": (
+            vars(state["recovery_trigger"]) if state.get("recovery_trigger") else None
+        ),
+        "recovery_results": [
+            result.model_dump(mode="json") for result in state.get("recovery_results", [])
+        ],
+        "recovery_cache": {
+            key: {**item, "decision": item["decision"].value}
+            for key, item in state.get("recovery_cache", {}).items()
+        },
         "recovery_reason": state.get("recovery_reason", ""),
         "give_up_suggested": state.get("give_up_suggested", False),
         "no_progress_streak": state.get("no_progress_streak", 0),

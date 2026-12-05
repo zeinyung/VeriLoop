@@ -5,7 +5,7 @@ from agent.graph.nodes.common import ModelNode
 from agent.graph.state import AgentState, note
 from agent.memory.scope import run_scope
 from agent.observability.events import EventType
-from agent.types import RunStatus
+from agent.types import RetrievedChunk, RunStatus
 
 
 class GroundNode(ModelNode):
@@ -14,8 +14,11 @@ class GroundNode(ModelNode):
         memories_text = ""
         context_text = ""
         citations: list[str] = []
+        chunks: list[RetrievedChunk] = []
         memory_hits = 0
         memory_available = True
+        memory_fact_ids: list[str] = []
+        """根据task召回长期记忆"""
         if self.d.memory is not None:
             outcome = self.d.memory.recall_facts(
                 task,
@@ -25,9 +28,7 @@ class GroundNode(ModelNode):
             )
             if outcome.status == "unavailable":
                 memory_available = False
-                self.d.bus.emit(
-                    EventType.WARNING, message=f"memory_unavailable: {outcome.detail}"
-                )
+                self.d.bus.emit(EventType.WARNING, message=f"memory_unavailable: {outcome.detail}")
                 memories_text = (
                     "Long-term memory could not be read for this run "
                     f"(memory_unavailable: {outcome.detail}). "
@@ -35,13 +36,13 @@ class GroundNode(ModelNode):
                 )
             else:
                 memory_hits = len(outcome.facts)
+                memory_fact_ids = [fact.id for fact in outcome.facts]
                 memories_text = "\n".join(
-                    f"- [{fact.metadata.type}] {fact.description}: {fact.content}"
+                    f"- [{fact.id}; v{fact.metadata.version}; {fact.metadata.type}] "
+                    f"{fact.description}: {fact.content}"
                     for fact in outcome.facts
                 )
-                self.d.bus.emit(
-                    EventType.RETRIEVAL, kind="memory", query=task, hits=memory_hits
-                )
+                self.d.bus.emit(EventType.RETRIEVAL, kind="memory", query=task, hits=memory_hits)
                 for signal in outcome.review_signals:
                     self.d.bus.emit(
                         EventType.MEMORY_RECALL_REVIEW,
@@ -56,8 +57,7 @@ class GroundNode(ModelNode):
                 # Never give stale text to the planner; current files remain readable.
                 chunks = []
                 context_text = (
-                    "Indexed sources are stale. Reindex or read_file; "
-                    "no indexed text was used."
+                    "Indexed sources are stale. Reindex or read_file; no indexed text was used."
                 )
                 self.d.bus.emit(EventType.WARNING, message=str(exc))
             else:
@@ -72,7 +72,9 @@ class GroundNode(ModelNode):
             )
         return AgentState(
             context=context_text,
+            retrieved_chunks=chunks,
             memories=memories_text,
+            memory_fact_ids=memory_fact_ids,
             citations=citations,
             status=RunStatus.PLANNING,
             history=note(
