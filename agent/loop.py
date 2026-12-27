@@ -294,6 +294,13 @@ class Agent:
                     "checks": [check.model_dump(mode="json") for check in required_checks],
                     "protected_tests": capture_protected_tests(ws.root, required_checks),
                 }
+                # Frozen comparisons retain their original per-batch observer.
+                if (
+                    requested == "legacy"
+                    and self._evaluation_variant is None
+                    and self._evaluation_gate_override is None
+                ):
+                    trusted_run["observer_version"] = 2
             else:
                 saved = checkpointer.get_tuple({"configurable": {"thread_id": run_id}})
                 saved_values = (

@@ -45,7 +45,13 @@ def reopen_step(plan: Plan | None, step_id: str | None, *, rejected: bool) -> Pl
     return None
 
 
-def observed_plan(current: Plan, observation: Observation, results: list[ToolResult]) -> Plan:
+def observed_plan(
+    current: Plan,
+    observation: Observation,
+    results: list[ToolResult],
+    *,
+    legacy_adjacent: bool = False,
+) -> Plan:
     plan = current.model_copy(deep=True)
     step = plan.current
     all_ok = all(result.ok for result in results)
@@ -53,9 +59,9 @@ def observed_plan(current: Plan, observation: Observation, results: list[ToolRes
         if observation.step_satisfied:
             step.status = StepStatus.DONE
             step.notes = truncate(observation.summary, 160)
-            # Actor 可能在“创建”步骤中直接运行产物。若紧邻的下一步明确要求
-            # 同一种验证工具，这一份已被 Observer 接受的结果也覆盖该步骤，
-            # 不应强迫模型为了推进游标再重复执行一次。
+            # 仅旧快照和冻结实验保留原推断。同名工具可能针对完全不同的目标。
+            if not legacy_adjacent:
+                return plan
             successful_tools = {r.tool for r in results if r.ok}
             next_step = plan.current
             if (

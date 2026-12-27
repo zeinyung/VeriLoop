@@ -134,6 +134,15 @@ def cursor_plan(state: AgentState) -> Plan | None:
 
 
 def validate_strategy(snapshot: dict[str, Any], values: dict[str, Any]) -> None:
+    observer = snapshot.get("observer_version", 1)
+    if type(observer) is not int or observer not in (1, 2):
+        raise ValueError("unsupported observer version")
+    if observer == 2 and (
+        snapshot.get("requested_strategy", "legacy") != "legacy"
+        or snapshot.get("variant") != "legacy_v1"
+        or snapshot.get("fixed_evaluation")
+    ):
+        raise ValueError("inconsistent observer policy")
     if snapshot.get("acceptance_version", 0) not in (0, 1) or snapshot.get(
         "progress_version", 1
     ) not in (1, 2, 3):

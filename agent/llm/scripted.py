@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
 from langchain_core.tools import BaseTool
 
+from agent import prompts
 from agent.llm.base import LLMResponse, Message
 from agent.types import ToolCall, Usage
 
@@ -124,11 +126,16 @@ def _demo_responder() -> Responder:
             return LLMResponse(text=json.dumps(plan), usage=usage)
 
         if role == "observer":
+            evidence = ["exit code 0"]
+            if system == prompts.CITING_OBSERVER:
+                # The demo makes one call per turn. Only copy the current result header.
+                header = str(messages[0].content).partition("\nTOOL OUTPUT\n")[2].partition("\n")[0]
+                evidence = re.findall(r"\[evidence_id=(E[1-9]\d*)\]$", header)
             body = {
                 "summary": "Tool call returned cleanly; the step looks satisfied.",
-                "step_satisfied": True,
+                "step_satisfied": bool(evidence),
                 "verdict": "continue",
-                "evidence": ["exit code 0"],
+                "evidence": evidence,
                 "concerns": [],
             }
             return LLMResponse(text=json.dumps(body), usage=usage)

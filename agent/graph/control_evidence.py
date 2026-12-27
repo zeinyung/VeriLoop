@@ -15,6 +15,25 @@ if TYPE_CHECKING:
     from agent.graph.state import AgentState
 
 
+def current(state: AgentState, result: ToolResult) -> bool:
+    """文件按目标内容复核，执行结果按工作区版本和摘要复核。"""
+    meta = result.metadata
+    if result.ok and meta.get("source_path"):
+        digest = meta.get("source_file_digest")
+        return bool(digest and digest == state.get("workspace_files", {}).get(meta["source_path"]))
+    if result.ok and result.tool == "run_tests" and not meta.get("self_test"):
+        return False
+    return bool(
+        meta.get("workspace_digest")
+        and meta["workspace_digest"] == state.get("workspace_digest")
+        and meta.get("workspace_version") == state.get("workspace_version")
+        and (
+            result.tool not in ("run_tests", "run_command", "run_python")
+            or meta.get("workspace_before") == meta["workspace_digest"]
+        )
+    )
+
+
 @dataclass(frozen=True)
 class ControlEvidence:
     records: dict[str, ToolResult]
