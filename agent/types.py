@@ -220,6 +220,10 @@ class Usage(BaseModel):
 
 
 class RunResult(BaseModel):
+    requested_strategy: str = "legacy"
+    active_strategy: str | None = "legacy"
+    strategy_switch_count: int = 0
+    strategy_reason: str = "manual"
     run_id: str
     task: str
     status: RunStatus

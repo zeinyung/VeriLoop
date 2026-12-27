@@ -8,9 +8,7 @@ NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_lengt
 SummaryText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
 ]
-ReasonText = Annotated[
-    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)
-]
+ReasonText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
 
 
 class StructuredOutput(BaseModel):
@@ -29,6 +27,10 @@ class PlanOutput(StructuredOutput):
     steps: list[PlanStepOutput] = Field(min_length=1, max_length=8)
 
 
+class AcceptancePlanOutput(PlanOutput):
+    criteria: list[NonEmptyText] = Field(default_factory=list, max_length=16)
+
+
 class ObservationOutput(StructuredOutput):
     summary: SummaryText
     step_satisfied: bool
@@ -37,6 +39,24 @@ class ObservationOutput(StructuredOutput):
     concerns: list[str] = Field(default_factory=list, max_length=6)
 
 
+class PlanRequest(StructuredOutput):
+    reason: ReasonText
+    evidence_ids: list[NonEmptyText] = Field(max_length=16)
+
+
+class StepRequest(PlanRequest):
+    step_id: NonEmptyText
+
+
+class DecisionOutput(StructuredOutput):
+    decision: Literal["approved", "rejected"]
+    reason: ReasonText
+
+
 class RecoveryOutput(StructuredOutput):
     decision: Literal["continue", "retry", "adjust", "replan", "give_up"]
     reason: ReasonText
+
+
+class AdaptiveRecoveryOutput(RecoveryOutput):
+    plan_request: PlanRequest | None = None

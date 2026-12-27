@@ -11,7 +11,14 @@ import pytest
 from langgraph.graph import StateGraph
 from pydantic import ValidationError
 
-from agent.checks import ProposedCheck, ReviewItem, ReviewRecord, ReviewVerdict, checks_digest
+from agent.checks import (
+    ProposedCheck,
+    ReviewItem,
+    ReviewRecord,
+    ReviewVerdict,
+    TaskContract,
+    checks_digest,
+)
 from agent.errors import ToolError
 from agent.graph.nodes.completion import CompletionNodes
 from agent.graph.state import AgentState, as_dict, initial_state
@@ -113,7 +120,7 @@ def test_checklist_confirmation_resumes_once_and_preserves_execution_budget(
 
 
 def test_confirmed_requirement_without_command_cannot_pass_unreviewed(ctx):
-    gate = CompletionGate(ctx, [])
+    gate = CompletionGate(ctx, [], contract=TaskContract(delivery_kind="read_only"))
     proposed = [ProposedCheck(
         requirement="Explain the cause", command=None,
         coverage="Needs evidence from the submitted explanation",
@@ -190,7 +197,9 @@ def test_known_checklist_gap_runs_read_only_review_after_submission(ctx):
             reason="supported",
         ), Usage()
 
-    gate = CompletionGate(ctx, [], reviewer=review)
+    gate = CompletionGate(
+        ctx, [], reviewer=review, contract=TaskContract(delivery_kind="read_only"),
+    )
     gate.use_confirmed_checks(checks, checks_digest(ctx.run_id, checks))
     result = gate.evaluate(state, execute=True)
     assert result["completion"].allowed
@@ -326,7 +335,7 @@ def test_completed_confirmed_command_is_recovered_without_reexecution(ctx, monke
 
 
 def test_read_only_gate_requires_start_snapshot_and_completed_read(ctx):
-    gate = CompletionGate(ctx, [])
+    gate = CompletionGate(ctx, [], contract=TaskContract(delivery_kind="read_only"))
     state = initial_state(ctx.run_id, "read source")
     state["plan"] = Plan(goal="read source", verification_intent="read_only", steps=[
         Step(description="read source", expected_tool="read_file", status=StepStatus.DONE),
@@ -338,9 +347,9 @@ def test_read_only_gate_requires_start_snapshot_and_completed_read(ctx):
     decision = gate.decide(state)
     assert decision.allowed and decision.status == "unverified"
 
+    assert not CompletionGate(ctx, []).decide(state).allowed
     state["plan"].verification_intent = "execute"
-    assert not gate.decide(state).allowed
-    state["plan"].verification_intent = "read_only"
+    assert gate.decide(state).allowed
 
     state["successful_write_tool"] = True
     assert not gate.decide(state).allowed
@@ -348,9 +357,11 @@ def test_read_only_gate_requires_start_snapshot_and_completed_read(ctx):
     state["workspace_files"] = {"source.py": "changed"}
     assert not gate.decide(state).allowed
     state["workspace_files"] = {"source.py": "digest"}
-    state["plan"].steps[0].expected_tool = "write_file"
+    del state["plan"]
+    assert gate.decide(state).allowed
+    state["code_tool_used"] = True
     assert not gate.decide(state).allowed
-    state["plan"].steps[0].expected_tool = "read_file"
+    state["code_tool_used"] = False
     state["successful_reads"] = 0
     assert not gate.decide(state).allowed
     state["successful_reads"] = 1
@@ -723,11 +734,13 @@ def test_fake_all_invalid_checks_are_unverified_with_explicit_error_details(
     assert 'invalid_checks=["required_unit_tests"]' in updated["error"]
 
 
-def test_fake_gate_requires_complete_plan_and_successful_tool_batch(ctx: ToolContext) -> None:
+def test_fake_gate_requires_evidence_and_successful_batch_independent_of_plan(ctx: ToolContext):
     gate, state = fake_gate_state(ctx)
     state["plan"].steps[0].status = StepStatus.ACTIVE
-    assert not gate.decide(state).allowed
-    state["plan"].steps[0].status = StepStatus.DONE
+    assert gate.decide(state).allowed
+    del state["plan"]
+    assert gate.decide(state).allowed
+    assert not gate.decide({**state, "evidence": []}).allowed
     state["last_results"] = [registry.invoke(ToolCall(name="missing_tool"), ctx)]
     assert not gate.decide(state).allowed
 
@@ -911,7 +924,9 @@ def test_scripted_finish_needs_real_trusted_check_input(
         )
         # 第二条可信检查失败后，程序在两轮无工具调用时结束，模型不决定成功。
         queue.append(LLMResponse(text="still done"))
-    result = Agent(settings=settings, llm=ScriptedClient(queue=queue)).run(
+    result = Agent(
+        settings=settings, llm=ScriptedClient(queue=queue), _evaluation_gate_override=True
+    ).run(
         "deliver answer",
         workspace=tmp_path / "integration",
         task_checks=task_checks if expected_status != "unverified" else None,
@@ -957,7 +972,9 @@ def test_model_give_up_advice_does_not_terminate_program(settings, tmp_path) -> 
         ),
         LLMResponse(text="done"),
     ]
-    result = Agent(settings=settings, llm=ScriptedClient(queue=queue)).run(
+    result = Agent(
+        settings=settings, llm=ScriptedClient(queue=queue), _evaluation_gate_override=True
+    ).run(
         "deliver answer",
         workspace=tmp_path / "give-up",
         task_checks=[

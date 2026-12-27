@@ -195,7 +195,10 @@ def test_rejected_candidate_is_cleared_and_second_submission_is_accepted(ctx: To
     gate, state = prepare(ctx)
     ctx.workspace.write("answer.py", "VALUE = 0\n")
     state = submit(ctx, state)
-    first = gate.evaluate(state, execute=True)
+    deps = Deps(settings=ctx.settings, llm=ScriptedClient([]), registry=registry,
+                ctx=ctx, bus=EventBus(ctx.run_id))
+    node = CompletionNodes(deps, gate, memory_runtime=None, gate_enabled=True, replan_enabled=True)
+    first = node.completion(state)
     assert not first["completion"].allowed
     assert first["submission"] is None
     assert first["plan"].steps[-1].status is StepStatus.PENDING
@@ -782,7 +785,7 @@ def test_tool001_four_turn_reproduction_succeeds_with_trusted_input(
     bus = EventBus()
     result = Agent(
         settings=settings.model_copy(update={"max_iterations": 4, "max_replans": 0}),
-        llm=ScriptedClient(queue=script),
+        llm=ScriptedClient(queue=script), _evaluation_gate_override=True,
     ).run(
         "deliver ok.py", workspace=root, bus=bus,
         task_checks=[CheckSpec(

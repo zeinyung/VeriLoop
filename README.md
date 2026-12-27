@@ -12,6 +12,14 @@ than an impression.
 
 There is a CLI, an HTTP API, and a dashboard that streams a run as it happens.
 
+New runs default to `delivery_kind="execute"` and need trusted executable
+checks. For an answer based on reading an unchanged workspace, use
+`aca run "Explain this package" --read-only-delivery` or pass
+`delivery_kind="read_only"` to `Agent.run` or in the HTTP request body.
+This selects acceptance criteria, not a sandbox permission. A read without
+required commands can succeed as `unverified`. Plans cannot grant this exception.
+On resume omit the delivery kind. Older v1 checkpoints use the execute default.
+
 Here is `aca demo` — the offline scripted task, so you can see the shape of a run
 without spending a token:
 
@@ -54,7 +62,7 @@ This one is built around those three failure modes:
 
 | failure | what stops it |
 | --- | --- |
-| declaring success on broken work | a **separate observer call** that only sees the step and the raw tool output, and grades it on evidence |
+| declaring success on broken work | the **completion gate** checks the submitted snapshot against the task contract and trusted evidence |
 | looping on the same action | tool calls are **fingerprinted**; the third identical call is refused with an error the model can read |
 | inventing files, flags, APIs | retrieval has a **relevance floor** and returns nothing rather than something weak; the eval harness fails any run whose summary names a file that does not exist |
 
@@ -66,22 +74,148 @@ three things observable.
 ## The loop
 
 ```
-ground → plan → act → approval → execute_tools → collect_results → observe
-                ↑                                                 │
-                ├─────────────────────────────────────────────────┤ continue
-                └──── replan ←────────────────────────────────────┤ revise
-                                                                  └→ summarise → done
-budget reached → halt → summarise
+ground → [plan] → context_prepare → act
+act → approval → execute_tools → collect_results → [observe] → completion
+completion → summarise | completion (revalidate once) | context_prepare | recovery_judge
+recovery_judge → [plan on upgrade | replan] → context_prepare
+hard stop → halt → finalize → summarise
 ```
 
-Built on [LangGraph](https://github.com/langchain-ai/langgraph). Every edge out of
-`act` and `observe` runs through a router, and the routers are the only place that
-decides to stop — so there is always exactly one answer to "why did this run end".
+One [LangGraph](https://github.com/langchain-ai/langgraph) runtime handles
+context preparation, tool approval, recovery limits and acceptance for all strategies.
 
-`approval` only runs when the Actor asks for tools: risky calls (`approve` level)
-pause through `interrupt` and a SQLite checkpoint, are executed by `execute_tools`
-only after consent, and `deny` level calls become failed tool results. Plain text
-turns skip the approval node.
+| Strategy | Behavior |
+| --- | --- |
+| `legacy` (default) | Plan first and use the Observer to advance the step cursor. |
+| `react` | Choose actions from the task and tool results, without a plan or Observer. |
+| `plan_execute` | Show the Actor the complete route each turn. Revisions replace the route. |
+| `auto` | Start in ReAct. Allow one reviewed upgrade to planning. |
+
+New Auto runs use v2. The Actor can call `request_plan` by itself. Recovery
+can explicitly request planning on R1/R3/R4/R6 with a final ADJUST decision.
+Both paths require at least two actions left and an independent review.
+Only a valid plan activates the switch. It covers remaining work and retains
+the entire task's acceptance requirements. Recoverable review or planning
+failures leave the agent in ReAct. Existing counters, permissions, evidence
+and deadlines still apply. Review events use `control.review`. Checkpoints
+determine the active strategy. Auto v1 checkpoints and the original experiment
+retain their ordering heuristic and recovery rules.
+
+Use `aca run "Explain this package" --strategy react --read-only-delivery`,
+`Agent.run(..., strategy="plan_execute")`, the dashboard selector, or the
+`strategy` field in `POST /api/runs`. Results include `requested_strategy`,
+`active_strategy`, `strategy_reason` and `strategy_switch_count`.
+Omit strategy on resume. Trusted snapshot v3 stores the original selection
+and rule version. Earlier v1/v2 runs resume in legacy mode. Older binaries
+cannot read v3 checkpoints. Finish or retain new runs before a code rollback.
+
+Run paired scripted trials with Docker available and `ACA_SANDBOX=docker`.
+
+```bash
+python -m evals.runner --suite evals/tasks/strategies.yaml --scripted --compare-strategies legacy,react,plan_execute,auto
+```
+
+Each trial has a fresh workspace, runtime directory and role-specific responses.
+The JSON and Markdown reports separate expected outcomes (including refusals),
+independent judgments and model calls. Legacy also changes cursor handling, so a
+difference in outcomes cannot be attributed to the Observer alone. Scripted
+runs measure control flow. Use the legacy strategy for the existing ablations.
+
+### EVAL-003 · paired real-model experiments
+
+For phase 2 use `python -B -m evals.experiment --phase2 --dry-run --self-check`.
+It schedules 24 pilot and 432 formal trials across six variants. Legacy v2
+is an experiment arm. It uses exclusive `complete_step` requests, objective
+checks, semantic review when needed and fallback review on R2/R4.
+Keep `--phase2` on later invocations. Formal runs require pilot review and
+`--pilot-reviewed`. Each paid stage requires separate authorization, an
+existing ID and explicit cumulative cost and time limits. The offline command
+`python -B -m evals.analysis --experiment-id ID` writes
+`phase2-comparison.json`. A candidate still requires independent validation.
+
+The following commands apply to the original four-strategy design.
+
+Run the offline preflight from the repository root. It needs the installed official
+Flash tokenizer and a local Docker image. It does not require a model key.
+
+```bash
+python -B -m evals.experiment --stage pilot --dry-run --self-check
+```
+
+Keep the identifier printed after `eval_reports/eval-003-`. This freezes the
+actual source hashes (including untracked Python files), task fixtures, dependency
+versions, official tokenizer, local image ID, model, rates and schedule. Check
+`self-check/checks.json` for 12 tasks. Each seed fails public tests, the reference
+passes all checks, and a plausible incomplete repair fails a hidden assertion.
+Only the prompt and initial files enter the run. Never put reference or hidden
+code in the workspace. Running without `--self-check` only previews the schedule.
+
+**The next three commands spend API credit. Review the previous stage and obtain
+separate authorization before each one.** Replace ID with the same 12-digit hex
+identifier throughout. Set DEEPSEEK_API_KEY for paid runs only. Check local prices
+against the account before freezing. To override them, set ACA_INPUT_PRICE,
+ACA_OUTPUT_PRICE and ACA_CACHE_PRICE together in USD per million tokens.
+
+```bash
+python -B -m evals.experiment --experiment-id ID --live --stage pilot --max-usd 1 --max-minutes 60
+python -B -m evals.experiment --experiment-id ID --live --stage screening --max-usd 3 --max-minutes 180
+python -B -m evals.experiment --experiment-id ID --live --stage replication --max-usd 8 --max-minutes 480
+```
+
+The limits include previous stages. A run has a USD 0.06 allowance. A fresh
+four-strategy block requires USD 0.24 of headroom. Chat and Responses reserve
+uncached input and maximum output before transport. Metering is an estimate.
+No new model requests start after the time limit. In-flight operations and
+offline grading can finish later. After an unclean stop the clock conservatively
+includes downtime. If a request lacks usage, review the actual bill and use
+`python -B -m evals.experiment --experiment-id ID --settle-request REQUEST_ID --billed-usd AMOUNT`
+with the outstanding reservation ID from budget.jsonl. This records a correction
+offline. Never assume a missing charge was zero.
+
+To continue after review, replace `--stage STAGE --experiment-id ID` with
+`--resume ID` and keep the live flag and the same cumulative limits. Completed
+trials are skipped. Grader interruptions rerun grading on copies of the same
+final workspace. Add `--retry-infra` only for a reviewed infrastructure failure,
+at most once. Keep the original charge and record. Human approval requests
+stay paused and count as unsuccessful autonomous delivery. Do not change the
+frozen inputs, grant approvals, or retry ordinary task failures.
+
+Rebuild reports offline with `python -B -m evals.analysis --experiment-id ID`.
+Read comparison.md, comparison.json, comparison.svg, failures.md and decision.md
+in the experiment directory. Treat workspaces, runtime traces and checkpoints
+as private. The four pilot tasks are separate from the 12 formal Python tasks
+(four per level, three independent attempts per strategy). Analysis pairs complete
+blocks, resamples tasks within levels, and reports Holm-adjusted comparisons
+against legacy. Trusted delivery requires autonomous verified success and an
+independent pass with protected tests intact. Missing denominators are N/A.
+Thresholds live in manifest.json. Under `formal_per_strategy_v1`, review pilot
+disagreements and rule out shared faults before authorizing screening. A false
+success in formal trials excludes that strategy. Incomplete trials, missing
+judgments, unresolved charges and safety incidents block selection globally.
+Manifests without a candidate scope retain the original global veto on any
+false success. Candidates require separate holdout validation.
+The default remains legacy. Results apply only to this Flash configuration.
+
+The runtime tracks new file content read, new diagnostics, actual workspace
+changes and improved trusted test results. The first successful exploratory
+`run_tests` on an unchanged snapshot counts once per workspace version. The
+Actor can request acceptance via `submit_result` without a recovery decision.
+Only the gate issues trusted evidence. Fixed evaluations instruct the Actor
+to keep original tests intact, add tests separately and use the supplied
+checklist. New proposals still pause for human review. Recovery advice is
+reused only for matching workspace, failure, exploration and acceptance state.
+
+An observer can update plan steps
+and suggest replanning. Its verdict cannot reset the stall counter or authorize
+a retry. The trace records these facts in `progress.evaluated` for tool rounds.
+
+For new runs, changing a step or plan revision keeps the same repeat limits.
+Older checkpoints retain their original guard keys. Without a plan, a request
+to replan becomes an adjustment under the existing recovery limits.
+
+When the Actor requests tools, risky calls pause for approval through a SQLite
+checkpoint. Denied calls return paired failure messages. Plain text turns skip
+approval and still count toward the stall limit.
 
 Budgets limit Actor iterations, estimated cost, and plan revisions. API usage is
 known after a request returns, so cost can exceed the limit by one request.

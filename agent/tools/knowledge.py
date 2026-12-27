@@ -176,8 +176,8 @@ class SubmitArgs(BaseModel):
 def submit_result(ctx: ToolContext, args: SubmitArgs) -> str:
     """登记待验收的交付候选；完成与接受由程序验证门决定。
 
-    只有验证步骤真正通过后才能调用。需要说明运行了什么以及输出了什么；
-    “应该可以工作”不属于结果。
+    完成任务并通过相关自主验证后提交，说明实际操作和结果。提交后系统独立验收，
+    提交前无需等待系统检查通过。只读任务说明实际查阅的依据。
     """
     from agent.graph.verification import record_submission_candidate
 

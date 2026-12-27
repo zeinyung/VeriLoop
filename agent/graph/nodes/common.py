@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ValidationError
 
@@ -22,6 +22,7 @@ from agent.errors import (
     TokenizerError,
 )
 from agent.graph.state import AgentState
+from agent.graph.strategy import CONTROL_TOOLS, control_name
 from agent.llm.base import LLMClient, LLMResponse
 from agent.llm.deepseek_client import DeepSeekClient
 from agent.llm.requests import request_payload
@@ -30,7 +31,7 @@ from agent.memory.scope import run_scope
 from agent.observability.events import EventBus, EventType
 from agent.rag.retriever import Retriever, source_is_fresh
 from agent.tools.registry import ToolContext, ToolRegistry
-from agent.types import RetrievedChunk, Usage
+from agent.types import RetrievedChunk, ToolResult, Usage
 
 StructuredModel = TypeVar("StructuredModel", bound=BaseModel)
 STRUCTURED_OUTPUT_ATTEMPTS = 2
@@ -50,6 +51,15 @@ class Deps:
     tool_names: list[str] = field(default_factory=list)
     tools: list[BaseTool] = field(default_factory=list)
 
+    def actor_tools(self, state: AgentState) -> list[BaseTool]:
+        control = control_name(state, self.settings.max_iterations, before_act=True)
+        return [
+            t
+            for t in self.tools
+            if (t.name not in CONTROL_TOOLS or t.name == control)
+            and not (state.get("acceptance_criteria") and t.name == "propose_goal_checks")
+        ]
+
 
 def over_budget(state: AgentState, settings: Any, *, check_iterations: bool = True) -> str | None:
     """预算检查共用同一实现；最后一次 Act 仍可完成其工具执行和观察。"""
@@ -59,6 +69,32 @@ def over_budget(state: AgentState, settings: Any, *, check_iterations: bool = Tr
     if settings.usd_budget and usage.usd >= settings.usd_budget:
         return f"hit the cost ceiling (${settings.usd_budget:.2f})"
     return None
+
+
+def recent_tool_facts(state: AgentState, current_ids: set[str]) -> list[str]:
+    """Bounded prior tool outcomes, taken from recorded messages rather than model prose."""
+    calls = {
+        call["id"]: call
+        for message in state.get("messages", [])
+        if isinstance(message, AIMessage)
+        for call in message.tool_calls
+    }
+    facts: list[str] = []
+    for message in state.get("messages", []):
+        if not isinstance(message, ToolMessage) or message.tool_call_id in current_ids:
+            continue
+        artifact = message.artifact
+        if not isinstance(artifact, dict) or artifact.get("call_id") != message.tool_call_id:
+            continue
+        try:
+            result = ToolResult.model_validate(artifact)
+        except ValueError:
+            continue
+        call = calls.get(message.tool_call_id)
+        target = call["args"].get("path") if call and call["name"] == result.tool else None
+        label = f"{result.tool} {target}" if isinstance(target, str) else result.tool
+        facts.append(f"{label} ({'succeeded' if result.ok else 'failed'}): {result.truncated(500)}")
+    return facts[-8:]
 
 
 class ModelNode:
@@ -93,7 +129,10 @@ class ModelNode:
         return count
 
     def _source_updates(self, state: AgentState) -> AgentState:
-        """在注入前刷新来源视图；返回图状态增量，不修改传入状态。"""
+        """已有记忆和检索片段
+        → 核对记忆 ID、项目作用域和文件内容
+        → 去掉无法确认的旧资料
+        → 重建本轮可用的记忆、片段、context 和 citations"""
         updates = AgentState()
         if state.get("memories") and "memory_fact_ids" not in state:
             updates["memory_fact_ids"] = []
@@ -228,6 +267,12 @@ class ModelNode:
                 model=model or self.d.settings.model,
             )
             raise
+        if (
+            label == "act"
+            and len(response.tool_calls) == 1
+            and response.tool_calls[0].name in CONTROL_TOOLS
+        ):
+            label = "act_" + response.tool_calls[0].name
         self._emit_llm_call(label, model, response, plan.as_dict())
         return response
 
@@ -241,6 +286,7 @@ class ModelNode:
         schema_name: str,
         model: str | None = None,
         input_segments: dict[str, list[BaseMessage]] | None = None,
+        control_state: AgentState | None = None,
     ) -> tuple[StructuredModel, Usage]:
         messages: list[BaseMessage] = (
             [] if input_segments is not None else [HumanMessage(content=user)]
@@ -279,6 +325,31 @@ class ModelNode:
                 manifest={**prepared.manifest, "protocol": "responses"},
                 **plan.as_dict(),
             )
+            ledger = self.d.ctx.scratch.get("usage_ledger")
+            if control_state is not None and ledger is not None:
+                import time
+
+                deadline = control_state.get("deadline_at")
+                if (deadline and time.time() >= deadline) or (
+                    self.d.settings.usd_budget and ledger.total.usd >= self.d.settings.usd_budget
+                ):
+                    raise ConfigError("control call budget exhausted")
+                scope = f"{label}/{control_state['iterations']}"
+                if ledger.starts.get(scope, 0) >= STRUCTURED_OUTPUT_ATTEMPTS:
+                    raise StructuredOutputError(
+                        schema_name, STRUCTURED_OUTPUT_ATTEMPTS, ["attempts exhausted"]
+                    )
+                attempt_id = ledger.begin(scope, STRUCTURED_OUTPUT_ATTEMPTS)
+                request = (
+                    control_state.get("upgrade_request") or control_state.get("step_request") or {}
+                )
+                self.d.bus.emit(
+                    EventType.CONTROL_REVIEW,
+                    phase=label,
+                    attempt_id=attempt_id,
+                    request_id=request.get("id"),
+                    iteration=control_state["iterations"],
+                )
             try:
                 response = self.d.llm.complete_structured(
                     system=system,

@@ -1,49 +1,20 @@
 """独立观察本轮全部结果。工具失败、无有效判断时都不能推进步骤。"""
 
-from langchain_core.messages import AIMessage, ToolMessage
-
 from agent import prompts
 from agent.context.archive import OutputArchive
-from agent.graph.nodes.common import ModelNode
+from agent.graph.nodes.common import ModelNode, recent_tool_facts
+from agent.graph.plan_progress import observed_plan
 from agent.graph.state import (
     AgentState,
     merge_usage,
     note,
     step_requires_submission,
 )
-from agent.graph.verification_progress import progress_from_observation
+from agent.graph.verification_types import ProgressSignal
 from agent.llm.structured import ObservationOutput
 from agent.observability.events import EventType
 from agent.types import Observation, Plan, RunStatus, StepStatus, ToolResult, Verdict
 from agent.utils import build_failure_brief, evidence_context_status, truncate
-
-VERIFICATION_TOOLS = {"run_tests", "run_python", "run_command"}
-
-
-def recent_tool_facts(state: AgentState, current_ids: set[str]) -> list[str]:
-    """Bounded prior tool outcomes, taken from recorded messages rather than model prose."""
-    calls = {
-        call["id"]: call
-        for message in state.get("messages", [])
-        if isinstance(message, AIMessage)
-        for call in message.tool_calls
-    }
-    facts: list[str] = []
-    for message in state.get("messages", []):
-        if not isinstance(message, ToolMessage) or message.tool_call_id in current_ids:
-            continue
-        artifact = message.artifact
-        if not isinstance(artifact, dict) or artifact.get("call_id") != message.tool_call_id:
-            continue
-        try:
-            result = ToolResult.model_validate(artifact)
-        except ValueError:
-            continue
-        call = calls.get(message.tool_call_id)
-        target = call["args"].get("path") if call and call["name"] == result.tool else None
-        label = f"{result.tool} {target}" if isinstance(target, str) else result.tool
-        facts.append(f"{label} ({'succeeded' if result.ok else 'failed'}): {result.truncated(500)}")
-    return facts[-8:]
 
 
 class ObserveNode(ModelNode):
@@ -52,9 +23,9 @@ class ObserveNode(ModelNode):
             OutputArchive(self.d.settings, self.d.ctx.run_id).hydrate(r)
             for r in state.get("last_results", [])
         ]
-        if not results:
-            return AgentState(status=RunStatus.ACTING)
-        plan = state["plan"].model_copy(deep=True)
+        if not results or not state.get("plan"):
+            return AgentState(status=RunStatus.ACTING, last_observation=None)
+        plan = state["plan"]
         step = plan.current
         all_ok = all(result.ok for result in results)
         submitted = any(r.tool == "submit_result" and r.ok for r in results)
@@ -104,25 +75,7 @@ class ObserveNode(ModelNode):
             # 最终步骤明确要求提交时，额外测试再成功也不能冒充提交动作。
             observation.step_satisfied = False
             observation.verdict = Verdict.CONTINUE
-        if step is not None:
-            if observation.step_satisfied:
-                step.status = StepStatus.DONE
-                step.notes = truncate(observation.summary, 160)
-                # Actor 可能在“创建”步骤中直接运行产物。若紧邻的下一步明确要求
-                # 同一种验证工具，这一份已被 Observer 接受的结果也覆盖该步骤，
-                # 不应强迫模型为了推进游标再重复执行一次。
-                successful_tools = {r.tool for r in results if r.ok}
-                next_step = plan.current
-                if (
-                    next_step is not None
-                    and next_step.expected_tool in VERIFICATION_TOOLS
-                    and next_step.expected_tool in successful_tools
-                ):
-                    next_step.status = StepStatus.DONE
-                    next_step.notes = "covered by the preceding verified tool result"
-            elif not all_ok and step.attempts >= 3:
-                step.status = StepStatus.FAILED
-                step.notes = "failed three times"
+        plan = observed_plan(plan, observation, results)
         self.d.bus.emit(
             EventType.OBSERVATION,
             summary=observation.summary,
@@ -137,7 +90,9 @@ class ObserveNode(ModelNode):
             status=RunStatus.OBSERVING,
             history=note(state, f"observed: {truncate(observation.summary, 160)}"),
         )
-        updates.update(progress_from_observation(state, observation, results))
+        updates["progress"] = state.get("progress", ProgressSignal()).model_copy(
+            update={"completed_step": step is not None and observation.step_satisfied}
+        )
         return updates
 
     @staticmethod

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
+import tempfile
 from pathlib import Path
 
 from agent.errors import SandboxViolation
@@ -90,21 +92,61 @@ class Workspace:
             raise SandboxViolation(f"no such file: {relative}")
         if path.is_dir():
             raise SandboxViolation(f"{relative} is a directory")
-        if path.suffix.lower() in BINARY_SUFFIXES:
-            raise SandboxViolation(f"{relative} looks binary; refusing to read it as text")
         size = path.stat().st_size
         if size > self.max_file_bytes:
             raise SandboxViolation(
                 f"{relative} is {size} bytes, over the {self.max_file_bytes} byte read limit"
             )
-        return path.read_text(encoding="utf-8", errors="replace")
+        return self.decode_text(path, path.read_bytes())
+
+    def decode_text(self, path: Path, data: bytes) -> str:
+        """Decode the exact bytes used by the file precondition, with universal newlines."""
+        if path.suffix.lower() in BINARY_SUFFIXES:
+            raise SandboxViolation(
+                f"{self.relative(path)} looks binary; refusing to read it as text"
+            )
+        return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
     def write(self, relative: str, content: str) -> Path:
-        if len(content.encode("utf-8")) > self.max_file_bytes:
+        return self.publish(relative, content.replace("\n", os.linesep).encode("utf-8"))
+
+    def publish(
+        self,
+        relative: str,
+        data: bytes,
+        *,
+        original: bytes | None = None,
+        check_original: bool = False,
+    ) -> Path:
+        """Publish complete bytes within one directory. Cooperating writers hold the lease."""
+        if len(data) > self.max_file_bytes:
             raise SandboxViolation("refusing to write a file over the size limit")
-        path = self.resolve(relative)
+        path = ProtectedPaths(self.root).resolve(relative.strip())
+        mode = None
+        if path.exists():
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise SandboxViolation("atomic write requires a regular single-link file")
+            mode = stat.S_IMODE(info.st_mode)
+            if not mode & 0o222 or mode & 0o7000:
+                raise SandboxViolation("cannot replace read-only or special mode file")
+            # Check the file's ACL even if its parent permits replacement.
+            os.close(os.open(path, os.O_WRONLY))
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        fd, name = tempfile.mkstemp(dir=path.parent, prefix=".aca-write-", suffix=".log")
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if mode is not None:
+                temp.chmod(mode)
+            if check_original and (path.read_bytes() if path.exists() else None) != original:
+                raise SandboxViolation("file changed during atomic write")
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
         return path
 
     def exists(self, relative: str) -> bool:

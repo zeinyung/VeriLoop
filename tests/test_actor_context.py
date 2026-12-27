@@ -112,3 +112,18 @@ def test_run_reports_budget_error_before_model_request(settings, tmp_path):
     assert "Context budget exceeded" in result.summary
     assert "available=" in (result.error or "")
     assert llm.calls == []
+
+
+@pytest.mark.parametrize("empty_plan", [False, True])
+def test_actor_without_steps(ctx, settings, empty_plan):
+    llm = ScriptedClient(queue=[])
+    deps = Deps(settings=settings, llm=llm, registry=registry, ctx=ctx, bus=EventBus(ctx.run_id))
+    state = initial_state(ctx.run_id, "inspect files")
+    if empty_plan:
+        state["plan"] = Plan(goal=state["task"], steps=[])
+    result = ActorNode(deps)(state)
+    assert ("plan" in result) == empty_plan
+    assert "one plan step" not in llm.calls[0]["system"]
+    assert "unfinished step" not in str(llm.calls[0]["messages"])
+    assert "inspect files" in str(llm.calls[0]["messages"])
+    assert result["iterations"] == 1

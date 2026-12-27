@@ -250,6 +250,20 @@ def test_add_a_test_rejects_a_broken_seeded_implementation(tmp_path: Path) -> No
     assert checks["python(seeded slugify still behaves)"].passed is False
 
 
+def test_core_tasks_supply_their_own_scripted_deliverables() -> None:
+    """A missing script silently falls back to the FizzBuzz demo for every task."""
+    for task in load_suite(CORE_SUITE)["tasks"]:
+        script = task.get("script")
+        assert script, task["id"]
+        submissions = [step["args"] for step in script if step.get("tool") == "submit_result"]
+        assert len(submissions) == 1, task["id"]
+        artifacts = set(submissions[0]["artifacts"])
+        expected = {
+            check["path"] for check in task["checks"] if check["type"] == "file_exists"
+        }
+        assert artifacts and expected <= artifacts, task["id"]
+
+
 def test_seeded_test_files_are_guarded_in_every_suite() -> None:
     """新增任务若播种了测试文件，必须同时有 tests_intact 与数量下限。"""
     problems: list[str] = []

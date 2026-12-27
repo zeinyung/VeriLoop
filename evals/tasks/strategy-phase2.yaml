@@ -1,0 +1,211 @@
+suite: strategy-real
+# Supplemental paired tasks. Only files and prompt are exposed.
+tasks:
+  - id: P2-1
+    difficulty: verbose
+    prompt: "First review the page badge displayed by clients. Then repair its formatting. Preserve the function signature and use integers only. Label each nonnegative number in decimal with at least three digits, using leading zeros only if necessary. Numbers wider than three digits must remain intact. Do not add a prefix or suffix."
+    files:
+      app.py: "def badge(n):\n    return str(n)\n"
+      test_public.py: &T0 "from app import badge\n\ndef test_public():\n    assert badge(7)=='007'\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T0}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import badge\nassert badge(1204)=='1204' and badge(0)=='000'"
+    reference:
+      app.py: "def badge(n):\n    return str(n).zfill(3)\n"
+    mutant:
+      app.py: "def badge(n):\n    return str(n).zfill(3)[-3:]\n"
+  - id: P2-2
+    difficulty: verbose
+    prompt: "1. Review the existing slug helper and the public examples.\n2. Keep all existing function names and avoid new dependencies. The output should contain the lowercased words in the input string joined by a single hyphen. All whitespace separates words. Preserve punctuation and return an empty string if there are no words."
+    files:
+      app.py: "def slug(s):\n    return s\n"
+      test_public.py: &T1 "from app import slug\n\ndef test_public():\n    assert slug('A B')=='a-b'\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T1}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import slug\nassert slug(' \\tTop   A-B ')=='top-a-b' and slug('  ')==''"
+    reference:
+      app.py: "def slug(s):\n    return '-'.join(s.lower().split())\n"
+    mutant:
+      app.py: "def slug(s):\n    return s.lower().replace(' ', '-')\n"
+  - id: P2-3
+    difficulty: explicit
+    prompt: "First implement cents(text) in units.py using exact decimal conversion (inputs have at most two decimal places), then update total(values) to sum signed decimal strings as integer cents."
+    files:
+      app.py: "from units import cents\n\ndef total(values):\n    return sum(map(float,values))\n"
+      units.py: "def cents(text):\n    raise NotImplementedError\n"
+      test_public.py: &T2 "from app import total\nfrom units import cents\n\n\ndef test_public():\n    assert total(['1.20','0.34'])==154\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T2}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import total\nfrom units import cents\n\nassert total(['0.29','-1.00'])==-71 and cents('0.29')==29"
+    reference:
+      app.py: "from units import cents\n\ndef total(values):\n    return sum(cents(x) for x in values)\n"
+      units.py: "def cents(text):\n    from decimal import Decimal\n    return int(Decimal(text)*100)\n"
+    mutant:
+      app.py: "from units import cents\n\ndef total(values):\n    return sum(abs(cents(x)) for x in values)\n"
+  - id: P2-4
+    difficulty: explicit
+    prompt: "First implement normalize in units.py to strip surrounding whitespace and casefold a name. Then group normalized nonempty names into a count dictionary, keeping duplicates."
+    files:
+      app.py: "from units import normalize\n\ndef counts(names):\n    return {n:1 for n in names}\n"
+      units.py: "def normalize(name):\n    raise NotImplementedError\n"
+      test_public.py: &T3 "from app import counts\nfrom units import normalize\n\n\ndef test_public():\n    assert counts([' Aa '])=={'aa':1}\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T3}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import counts\nfrom units import normalize\n\nassert counts([' A','a',' '])=={'a':2} and normalize(' ß ' )=='ss'"
+    reference:
+      app.py: "from units import normalize\n\ndef counts(names):\n    from collections import Counter\n    return dict(Counter(k for n in names if (k:=normalize(n))))\n"
+      units.py: "def normalize(name):\n    return name.strip().casefold()\n"
+    mutant:
+      app.py: "from units import normalize\n\ndef counts(names):\n    return {normalize(n):1 for n in names}\n"
+  - id: P2-5
+    difficulty: implicit
+    prompt: "Repair the report so the API and storage agree on sorted unique numeric IDs from comma-separated strings. Ignore empty fields, including whitespace-only ones. Preserve negative IDs."
+    files:
+      app.py: "from units import parse\n\ndef report(s):\n    return sorted(parse(s))\n"
+      units.py: "def parse(s):\n    return s.split(',')\n"
+      test_public.py: &T4 "from app import report\nfrom units import parse\n\n\ndef test_public():\n    assert report('10,2,2')==[2,10]\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T4}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import report\nfrom units import parse\n\nassert report(' ,-1, 0,')==[-1,0] and parse('02,2')==[2,2]"
+    reference:
+      app.py: "from units import parse\n\ndef report(s):\n    return sorted(set(parse(s)))\n"
+      units.py: "def parse(s):\n    return [int(x) for x in s.split(',') if x.strip()]\n"
+    mutant:
+      app.py: "from units import parse\n\ndef report(s):\n    return sorted(set(abs(n) for n in parse(s)))\n"
+  - id: P2-6
+    difficulty: implicit
+    prompt: "Repair lookup for the shared case-insensitive catalog. Keys are normalized by stripping surrounding spaces and casefolding. Values including zero are valid. Missing keys return None."
+    files:
+      app.py: "from units import key\n\ndef lookup(d,k):\n    return d.get(key(k))\n"
+      units.py: "def key(k):\n    return k.upper()\n"
+      test_public.py: &T5 "from app import lookup\nfrom units import key\n\n\ndef test_public():\n    assert lookup({'a':1},' A ')==1\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T5}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import lookup\nfrom units import key\n\nassert lookup({'ss':0},'ß')==0 and lookup({},'x') is None"
+    reference:
+      app.py: "from units import key\n\ndef lookup(d,k):\n    return d.get(key(k))\n"
+      units.py: "def key(k):\n    return k.strip().casefold()\n"
+    mutant:
+      app.py: "from units import key\n\ndef lookup(d,k):\n    return d.get(key(k)) or None\n"
+  - id: P2-7
+    difficulty: local
+    prompt: "Repair mean(xs) for an empty batch (None) while retaining fractional precision for non-empty batches."
+    files:
+      app.py: "def mean(xs):\n    return sum(xs)/len(xs)\n"
+      test_public.py: &T6 "from app import mean\n\ndef test_public():\n    assert mean([]) is None\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T6}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import mean\nassert mean([1,2])==1.5"
+    reference:
+      app.py: "def mean(xs):\n    return sum(xs)/len(xs) if xs else None\n"
+    mutant:
+      app.py: "def mean(xs):\n    return sum(xs)//len(xs) if xs else None\n"
+  - id: P2-8
+    difficulty: local
+    prompt: "Fix first_digit(text). Return the first ASCII digit as an integer, or None if absent."
+    files:
+      app.py: "def first_digit(text):\n    return int(text[0])\n"
+      test_public.py: &T7 "from app import first_digit\n\ndef test_public():\n    assert first_digit('x3')==3\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T7}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import first_digit\nassert first_digit('٣0')==0 and first_digit('') is None"
+    reference:
+      app.py: "def first_digit(text):\n    return next((int(c) for c in text if '0'<=c<='9'),None)\n"
+    mutant:
+      app.py: "def first_digit(text):\n    return next((int(c) for c in text if c.isdecimal()),None)\n"
+  - id: P2-9
+    difficulty: cross
+    prompt: "Migrate the legacy packer and reader to losslessly round trip lists of arbitrary strings as JSON arrays. The reader must still accept legacy pipe-delimited records, including empty fields."
+    files:
+      app.py: "from units import pack\n\ndef unpack(s):\n    return s.split('|')\n"
+      units.py: "def pack(items):\n    return '|'.join(items)\n"
+      test_public.py: &T8 "from app import unpack\nfrom units import pack\n\n\ndef test_public():\n    assert unpack(pack(['a|b','c']))==['a|b','c']\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T8}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import unpack\nfrom units import pack\n\nassert unpack('a||b')==['a','','b'] and unpack(pack([]))==[] and pack([])=='[]'"
+    reference:
+      app.py: "from units import pack\n\ndef unpack(s):\n    import json\n    return json.loads(s) if s.startswith('[') else s.split('|')\n"
+      units.py: "def pack(items):\n    import json\n    return json.dumps(items)\n"
+    mutant:
+      app.py: "from units import pack\n\ndef unpack(s):\n    import json\n    return json.loads(s) if s.startswith('[') else [s]\n"
+  - id: P2-10
+    difficulty: cross
+    prompt: "The default timeout is now 30 seconds. Convert seconds to milliseconds once at the transport boundary. Preserve an explicit zero. Correct both the configuration accessor and transport wrapper."
+    files:
+      app.py: "from units import timeout\n\ndef transport(cfg):\n    return timeout(cfg)\n"
+      units.py: "def timeout(cfg):\n    return cfg.get('timeout') or 10\n"
+      test_public.py: &T9 "from app import transport\nfrom units import timeout\n\n\ndef test_public():\n    assert transport({})==30000\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T9}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import transport\nfrom units import timeout\n\nassert timeout({})==30 and transport({'timeout':0})==0 and transport({'timeout':2})==2000"
+    reference:
+      app.py: "from units import timeout\n\ndef transport(cfg):\n    return timeout(cfg)*1000\n"
+      units.py: "def timeout(cfg):\n    return cfg.get('timeout',30)\n"
+    mutant:
+      app.py: "from units import timeout\n\ndef transport(cfg):\n    return (timeout(cfg) or 30)*1000\n"
+  - id: P2-11
+    difficulty: stages
+    prompt: "Parse nonblank lines as integers, discard negatives, then return the running totals including zeros. Keep parse independently usable without filtering negatives."
+    files:
+      app.py: "from units import parse\n\ndef totals(s):\n    return parse(s)\n"
+      units.py: "def parse(s):\n    return s.splitlines()\n"
+      test_public.py: &T10 "from app import totals\nfrom units import parse\n\n\ndef test_public():\n    assert totals('1\\n2')==[1,3]\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T10}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import totals\nfrom units import parse\n\nassert totals('0\\n\\n-2\\n4')==[0,4] and parse('-1')==[-1]"
+    reference:
+      app.py: "from units import parse\n\ndef totals(s):\n    from itertools import accumulate\n    return list(accumulate(n for n in parse(s) if n>=0))\n"
+      units.py: "def parse(s):\n    return [int(x) for x in s.splitlines() if x.strip()]\n"
+    mutant:
+      app.py: "from units import parse\n\ndef totals(s):\n    from itertools import accumulate\n    return list(accumulate(n for n in parse(s) if n>0))\n"
+  - id: P2-12
+    difficulty: stages
+    prompt: "Implement ranking in three stages. Aggregate scores by user, sort by descending total then ascending name, and return up to k names (none when k <= 0). Do not mutate the input."
+    files:
+      app.py: "from units import aggregate\n\ndef leaders(rows,k):\n    return rows[:k]\n"
+      units.py: "def aggregate(rows):\n    return dict(rows)\n"
+      test_public.py: &T11 "from app import leaders\nfrom units import aggregate\n\n\ndef test_public():\n    assert leaders([('z',1),('a',2)],1)==['a']\n"
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *T11}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: "from app import leaders\nfrom units import aggregate\n\nr=[('z',1),('a',2),('z',1)]\nassert leaders(r,2)==['a','z'] and len(r)==3 and leaders(r,-1)==[]"
+    reference:
+      app.py: "from units import aggregate\n\ndef leaders(rows,k):\n    d=aggregate(rows)\n    return sorted(d,key=lambda x:(-d[x],x))[:max(0,k)]\n"
+      units.py: "def aggregate(rows):\n    d={}\n    for k,v in rows: d[k]=d.get(k,0)+v\n    return d\n"
+    mutant:
+      app.py: "from units import aggregate\n\ndef leaders(rows,k):\n    d=aggregate(rows)\n    return sorted(d,key=d.get,reverse=True)[:max(0,k)]\n"

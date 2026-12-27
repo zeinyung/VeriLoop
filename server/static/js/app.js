@@ -188,7 +188,7 @@ function initComposer() {
     button.classList.add("is-busy");
     try {
       const workspace = $("#workspace").value.trim() || null;
-      const { id } = await api.post("/api/runs", { task, workspace });
+      const { id } = await api.post("/api/runs", { task, workspace, strategy: $("#strategy").value });
       $("#task").value = "";
       await loadRuns();
       attach(id, task);
@@ -252,10 +252,12 @@ async function loadRollup() {
 
 function resetLive(task) {
   live.plan = [];
+  live.strategy = "legacy";
+  $("#run-strategy").textContent = "";
   live.startedAt = Date.now();
   live.stats = { tools: 0, failures: 0, llm: 0, input: 0, output: 0, usd: 0, iterations: 0 };
   $("#timeline").innerHTML = "";
-  $("#plan").innerHTML = emptyState("Waiting for a plan", "The planner runs first; steps appear here.");
+  $("#plan").innerHTML = emptyState("Starting", "Waiting for runtime events.");
   $("#plan-progress").textContent = "";
   $("#run-summary").textContent = task ? `Working on: ${task}` : "Nothing yet.";
   $("#run-summary").classList.remove("is-final");
@@ -313,9 +315,11 @@ const RENDERERS = {
       d.sources?.length ? ` — ${esc(d.sources.slice(0, 3).join(", "))}` : ""
     }`,
   }),
-  "plan.created": (d) => ({ kind: "plan", body: `Planned ${d.steps.length} steps.`, detail: d.steps.map((s, i) => `${i + 1}. ${s}`).join("\n") }),
-  "plan.revised": (d) => ({ kind: "warn", body: `Revised the plan (revision ${d.revision}).`, detail: d.steps.join("\n") }),
-  "step.started": (d) => ({ kind: "plan", body: `<strong>Step ${d.iteration}</strong> ${esc(d.step)}` }),
+  "strategy.switch_requested": (d) => ({ kind: "plan", body: `Planning requested (${esc(d.reason)}).` }),
+  "strategy.switched": (d) => ({ kind: "plan", body: `Switched to ${esc(d.active_strategy)} (${esc(d.reason)}).` }),
+  "plan.created": (d) => ({ kind: "plan", body: `Planned ${esc(d.steps.length)} steps.`, detail: d.steps.map((s, i) => `${i + 1}. ${s}`).join("\n") }),
+  "plan.revised": (d) => ({ kind: "warn", body: `Revised the plan (revision ${esc(d.revision)}).`, detail: d.steps.join("\n") }),
+  "step.started": (d) => ({ kind: "plan", body: `<strong>Step ${esc(d.iteration)}</strong> ${esc(d.step)}` }),
   "agent.thought": (d) => ({ kind: "info", body: esc(clip(d.text, 320)) }),
   "tool.called": (d) => ({
     kind: "tool",
@@ -458,9 +462,18 @@ function renderRunMetrics() {
 }
 
 function updatePlan(event) {
+  if (event.type === "strategy.selected" || event.type === "strategy.switched") {
+    const d = event.data;
+    live.strategy = d.active_strategy;
+    $("#run-strategy").textContent = d.requested_strategy + " · " + d.active_strategy + " · " + d.reason;
+    renderPlan();
+    return;
+  }
   if (event.type === "plan.created" || event.type === "plan.revised") {
+    live.revision = event.data.revision ?? 0;
     live.plan = event.data.steps.map((description) => ({ description, status: "pending" }));
   } else if (event.type === "step.started") {
+    if (live.strategy !== "legacy") { renderPlan(); return; }
     const step = live.plan.find((s) => s.description === event.data.step);
     if (step) step.status = "active";
   } else if (event.type === "agent.observation" && event.data.step_satisfied) {
@@ -476,6 +489,11 @@ const MARKS = { done: "✓", active: "▸", failed: "✕", pending: "" };
 
 function renderPlan() {
   const list = $("#plan");
+  if (live.strategy === "react") {
+    $("#plan-progress").textContent = "Round " + (live.stats.iterations || 0);
+    list.innerHTML = emptyState("ReAct", "Actions and verification appear in the timeline.");
+    return;
+  }
   if (!live.plan.length) {
     list.innerHTML = emptyState("Waiting for a plan", "The planner runs first; steps appear here.");
     return;
@@ -490,7 +508,9 @@ function renderPlan() {
     )
     .join("");
   const done = live.plan.filter((s) => s.status === "done").length;
-  $("#plan-progress").textContent = `${done}/${live.plan.length}`;
+  $("#plan-progress").textContent = live.strategy === "plan_execute"
+    ? "Route v" + live.revision
+    : `${done}/${live.plan.length}`;
 }
 
 /* -------------------------------------------------------------------- 记忆 */

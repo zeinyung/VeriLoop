@@ -16,6 +16,7 @@ from agent.observability.events import EventBus
 from agent.tool_failures import attempt_digest, make_failure
 from agent.tools import registry
 from agent.types import Plan, RecoveryWindow, Step, ToolCall, ToolResult
+from agent.workspace.watcher import WorkspaceWatcher
 
 
 def _state() -> AgentState:
@@ -141,6 +142,13 @@ def test_window_separates_correction_and_execution_budgets() -> None:
     assert window.corrections_remaining == 0
     assert window.executions_remaining == 2
     assert window.exhausted
+
+    # A later unrelated success in the batch cannot replenish correction credits.
+    write = ToolCall(name="write_file", arguments={"path": "x.py", "content": "x"})
+    _record(state, write, ToolResult(call_id=write.id, tool=write.name, ok=True))
+    assert state["recovery_window"].executions_remaining == 1
+    assert state["recovery_window"].exhausted
+    assert evaluate(state).trigger_key == "R1:window:1"
 
 
 def test_successful_unrelated_execution_consumes_budget_but_intent_replay_does_not() -> None:
@@ -288,3 +296,65 @@ def test_adjust_rejects_baseline_but_allows_a_changed_call(ctx, settings, monkey
     assert update["last_results"][0].failure.error_type == "recovery_constraint"
     assert update["last_results"][1].ok
     assert invoked == ["changed"]
+
+
+def test_adjust_retest_tracks_content_not_call_or_version(ctx, settings, monkeypatch):
+    watcher = WorkspaceWatcher(ctx.workspace.root, record_path=settings.trace_dir / "watcher.jsonl")
+    ctx.scratch["workspace_watcher"] = watcher
+    node = Nodes(Deps(settings=settings, llm=ScriptedClient.demo(), registry=registry,
+                      ctx=ctx, bus=EventBus(), tool_names=registry.names())).tools
+    invoked = []
+    target = ctx.workspace.root / "target.py"
+    state = _state()
+    state["trusted_run"] = {"progress_version": 3}
+    call = ToolCall(id="failed", name="run_tests", arguments={})
+    digest = attempt_digest(call.name, call.arguments)
+
+    def change(content):
+        target.write_text(content, encoding="utf-8")
+        watcher.scan(full=True)
+        state.update(workspace_version=watcher.workspace_version,
+                     workspace_digest=watcher.workspace_digest)
+
+    def invoke(payload, *, runtime):
+        request = payload["messages"][0].tool_calls[0]
+        invoked.append(request["id"])
+        failure = _failure(call, "different failure")
+        return {"messages": [ToolMessage(content="failed", tool_call_id=request["id"],
+                                         artifact=failure.model_dump())]}
+
+    def run(*ids):
+        state["messages"] = [AIMessage(content="", tool_calls=[
+            {"id": i, "name": "run_tests", "args": {}} for i in ids
+        ])]
+        return node(state)["last_results"]
+
+    monkeypatch.setattr(node.node, "invoke", invoke)
+    change("original")
+    failed = _failure(call, "original failure")
+    failed.metadata.update(workspace_before=watcher.workspace_digest,
+                           workspace_digest=watcher.workspace_digest)
+    _record(state, call, failed)
+    state["recovery_window"] = RecoveryWindow(
+        trigger_key="R2", decision="adjust", recovery_epoch=1,
+        baseline_tool_family="test_execution", baseline_attempt_digest=digest,
+        baseline_failure_digest=failed.failure.failure_digest, allow_same_attempt=False,
+        corrections_remaining=2, executions_remaining=2, opened_iteration=1,
+    )
+    change("edited")
+    change("original")
+    assert run("rollback")[0].failure.error_type == "recovery_constraint"
+    change("fixed")
+    state["trusted_run"]["progress_version"] = 2
+    assert run("old")[0].failure.error_type == "recovery_constraint"
+    state["trusted_run"]["progress_version"] = 3
+    state["recovery_window"].exhausted = True
+    assert run("exhausted")[0].failure.error_type == "recovery_constraint"
+    state["recovery_window"].exhausted = False
+    retest, duplicate = run("retest", "duplicate")
+    assert invoked == ["retest"]
+    assert duplicate.failure.error_type == "recovery_constraint"
+    _record(state, call.model_copy(update={"id": "retest"}), retest)
+    assert state["recovery_window"].executions_remaining == 1
+    assert run("unchanged")[0].failure.error_type == "recovery_constraint"
+    assert invoked == ["retest"]

@@ -23,6 +23,7 @@ from agent import __version__
 from agent.config import get_settings
 from agent.context.storage import app as context_app
 from agent.errors import StaleIndexError
+from agent.graph.strategy import Strategy
 from agent.observability.events import Event, EventBus, EventType
 from agent.observability.tracing import read_trace
 from agent.types import RunStatus
@@ -118,6 +119,10 @@ def run(
     task: str = typer.Argument(..., help="What the agent should do"),
     workspace: str = typer.Option(None, "--workspace", "-w", help="Directory to work in"),
     project: str = typer.Option(None, "--project", help="Stable memory project ID"),
+    strategy: Strategy = typer.Option("legacy", "--strategy", help="Execution strategy"),
+    read_delivery: bool = typer.Option(
+        False, "--read-only-delivery", help="Accept an unchanged, read-only answer without checks"
+    ),
     no_memory: bool = typer.Option(False, "--no-memory", help="Run without long-term memory"),
     no_retrieval: bool = typer.Option(False, "--no-retrieval", help="Run without the RAG index"),
     as_json: bool = typer.Option(False, "--json", help="Print the result as JSON"),
@@ -153,7 +158,11 @@ def run(
         console.print(Panel(task, title="task", border_style="blue"))
 
     agent = Agent(settings=settings, memory=memory, retriever=retriever)
-    result = agent.run(task, workspace=workspace, project=project, bus=bus)
+    result = agent.run(
+        task, workspace=workspace, project=project, bus=bus,
+        strategy=strategy,
+        delivery_kind="read_only" if read_delivery else "execute",
+    )
 
     if as_json:
         console.print_json(result.model_dump_json())
@@ -164,6 +173,7 @@ def run(
         Panel(
             result.summary or "(no summary)",
             title=f"[{style}]{result.status.value}[/] in {result.duration_s}s "
+            f"({result.requested_strategy} → {result.active_strategy}) "
             f"across {result.iterations} iteration(s) - ${result.usage.usd:.4f}",
             border_style="green" if result.status is RunStatus.SUCCEEDED else "red",
         )
@@ -184,7 +194,9 @@ def demo(
 
     bus = EventBus()
     bus.subscribe(_printer(False))
-    agent = Agent(llm=ScriptedClient.demo(), memory=None, retriever=None)
+    agent = Agent(
+        _evaluation_gate_override=True, llm=ScriptedClient.demo(), memory=None, retriever=None
+    )
     result = agent.run(
         "Write a fizzbuzz helper in solution.py and verify it runs", workspace=workspace, bus=bus
     )

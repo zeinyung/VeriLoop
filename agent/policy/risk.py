@@ -39,7 +39,8 @@ _FILE_TOOLS = {"read_file", "list_dir", "write_file", "edit_file", "append_file"
 _WRITE_TOOLS = {"write_file", "edit_file", "append_file"}
 _SHELL_TOOLS = {"run_command", "run_python", "run_tests"}
 _AUTO_TOOLS = {
-    "read_context_source",
+    "find_files", "grep",
+    "read_context_source", "request_plan", "complete_step",
     "search_knowledge", "recall", "submit_result", "remember", "propose_goal_checks",
 }
 _MANIFESTS = {

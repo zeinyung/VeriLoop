@@ -65,11 +65,15 @@ class ProgressSignal(BaseModel):
     """进展观测数据；不在模型中计算指纹、无进展或振荡。"""
 
     new_diagnostic_evidence: bool = False
-    completed_step: bool = False
+    completed_step: bool = False  # Semantic display only.
+    workspace_progress: bool = False
+    first_self_test_pass: bool = False
     newly_passing_tests: int = Field(default=0, ge=0)
     repeated_failure_signature: bool = False
     oscillating_changes: bool = False
     read_only_progress: bool = False
+    exploration: Literal["new","repeat","unknown","unrelated","none"] = "none"
+    buffered: bool = False
 
 
 class RecoveryDecision(str, Enum):
@@ -88,5 +92,6 @@ class CompletionDecision(BaseModel):
     reasons: list[str]
     evidence_ids: list[str]
     missing_checks: list[str] = Field(default_factory=list)
+    unexecuted_submission_checks: list[str] = Field(default_factory=list)
     planner_only_checks: list[str] = Field(default_factory=list)
     invalid_checks: list[str] = Field(default_factory=list)

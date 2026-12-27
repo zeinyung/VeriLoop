@@ -46,4 +46,20 @@ assert.equal(risk.kind, "warn");
 assert.match(risk.body, /write_file.*approve/);
 assert.equal(renderers["approval.resolved"]({ decision: "approved" }).kind, "ok");
 assert.equal(renderers["sandbox.exec"]({ backend: "docker", exit_code: 137, oom: true }).kind, "warn");
+const ui = {};
+const live = { plan: [], stats: {iterations: 3} };
+const update = vm.runInNewContext(
+  source.slice(source.indexOf("function updatePlan("), source.indexOf("\n}", source.indexOf("function renderPlan(")) + 2)
+    + "\nupdatePlan",
+  { live, esc, $: (id) => (ui[id] ||= {}), emptyState: title => title },
+);
+update({type: "strategy.selected", data: {requested_strategy: "react", active_strategy: "react", reason: "manual"}});
+assert.equal(ui["#plan"].innerHTML, "ReAct");
+assert.equal(ui["#plan-progress"].textContent, "Round 3");
+update({type: "strategy.selected", data: {requested_strategy: "plan_execute", active_strategy: "plan_execute", reason: "manual"}});
+update({type: "plan.revised", data: {steps: ["Inspect", "Change"], revision: 2}});
+assert.equal(ui["#plan-progress"].textContent, "Route v2");
+assert.match(ui["#plan"].innerHTML, /Inspect.*Change/s);
+update({type: "strategy.switched", data: {requested_strategy: "auto", active_strategy: "plan_execute", reason: "R1"}});
+assert.equal(ui["#run-strategy"].textContent, "auto · plan_execute · R1");
 console.log("dashboard audit renderers passed");

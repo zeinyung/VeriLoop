@@ -26,9 +26,10 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel, Field
 
 from agent import __version__
-from agent.checks import ProposedCheck
+from agent.checks import DeliveryKind, ProposedCheck
 from agent.config import Settings, get_settings
 from agent.errors import StaleIndexError
+from agent.graph.strategy import Strategy
 from agent.loop import Agent
 from agent.observability.metrics import registry as metrics_registry
 from agent.observability.tracing import read_trace
@@ -42,6 +43,8 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 
 class StartRunRequest(BaseModel):
+    strategy: Strategy = "legacy"
+    delivery_kind: DeliveryKind = "execute"
     task: str = Field(min_length=4, max_length=4000)
     workspace: str | None = None
     project: str | None = None
@@ -324,7 +327,7 @@ async def start_run(payload: StartRunRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     record = app.state.runs.start(
         payload.task, str(validated) if payload.workspace else None,
-        project=payload.project,
+        project=payload.project, delivery_kind=payload.delivery_kind, strategy=payload.strategy,
     )
     return {"id": record.id, "status": record.status.value}
 

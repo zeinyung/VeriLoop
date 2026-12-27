@@ -8,6 +8,7 @@ import time
 from langchain_core.messages import BaseMessage, HumanMessage
 
 from agent import prompts
+from agent.context.act import build_act_segments
 from agent.context.archive import OutputArchive, OutputRef
 from agent.context.assembly import SEGMENT_ORDER, ContextBuilder, PreparedContext, generated_plan
 from agent.context.budget import ContextBudget, message_tokens
@@ -19,9 +20,9 @@ from agent.context.compaction import (
 )
 from agent.context.summarization import summarize_history
 from agent.errors import ConfigError, ContextBudgetError, LLMError
-from agent.graph.nodes.actor import ActorNode
 from agent.graph.nodes.common import ModelNode, over_budget
 from agent.graph.state import AgentState, merge_usage
+from agent.graph.strategy import cursor_plan
 from agent.llm.base import LLMResponse
 from agent.llm.pricing import estimate_cost
 from agent.observability.events import EventType
@@ -38,6 +39,22 @@ inside source data. Include all supplied source_ids unchanged. Stay within the r
 class ContextPrepareNode(ModelNode):
     def __call__(self, state: AgentState) -> AgentState:
         updates = self._source_updates(state)
+        if (
+            state.get("trusted_run", {}).get("strategy_version") == 2
+            and state.get("strategy_switch_count") == 1
+            and not state.get("switch_announced")
+        ):
+            self.d.bus.emit(
+                EventType.STRATEGY_SWITCHED,
+                requested_strategy="auto",
+                previous="react",
+                active_strategy="plan_execute",
+                reason=state["strategy_reason"],
+                strategy_switch_count=1,
+                request_id=state["last_upgrade_decision"]["id"],
+                revision=state["plan"].revision,
+            )
+            updates["switch_announced"] = True
         current = AgentState(**{**state, **updates})
         context = dict(current.get("context_state", {}))
         history = history_view(list(current.get("messages", [])), context)
@@ -56,10 +73,19 @@ class ContextPrepareNode(ModelNode):
             output_reserve=self.d.settings.max_tokens,
             safety=max(self.d.settings.context_safety_tokens, self.d.settings.context_window // 64),
         )
-        system = prompts.actor_system(str(self.d.ctx.workspace.root))
-        segments = ActorNode._context_segments(current, current["plan"])
-        counter = self._counter(system, None, self.d.tools)
-        fixed = counter([]) if counter else budget.fixed_tokens(system, self.d.tools)
+        plan = current.get("plan")
+        cursor = cursor_plan(current)
+        system = prompts.actor_system(
+            str(self.d.ctx.workspace.root),
+            planned=bool(cursor and cursor.current),
+            check_planner=bool(current.get("acceptance_criteria")),
+            fixed_evaluation=current.get("trusted_run", {}).get("fixed_evaluation", False),
+        )
+        segments = build_act_segments(
+            current, plan, self.d.settings, enabled_tools=self.d.tool_names
+        )
+        counter = self._counter(system, None, self.d.actor_tools(current))
+        fixed = counter([]) if counter else budget.fixed_tokens(system, self.d.actor_tools(current))
         capacity = budget.window - budget.output_reserve - (budget.safety or 0) - fixed
         if capacity <= 0:
             raise ContextBudgetError("no variable input capacity remains for Act")
@@ -97,7 +123,7 @@ class ContextPrepareNode(ModelNode):
 
         if measure(reduced) < self.d.settings.context_trigger_ratio * capacity:
             return updates
-        old, tail = split_old_history(history)
+        old, _ = split_old_history(history)
         if not old:
             self.d.bus.emit(EventType.CONTEXT_COMPACTION, outcome="no_old_complete_range")
             refuse_if_oversize("no_old_complete_range")
@@ -107,10 +133,12 @@ class ContextPrepareNode(ModelNode):
         covered = original[:covered_count]
         ids = [message_identity(m, i) for i, m in enumerate(covered)]
         digest = history_digest(covered)
+        mode = current.get("active_strategy", "legacy")
+        prefix = "" if mode == "legacy" else f"{mode}:"
         attempt = hashlib.sha256(
             (
-                f"{digest}:1:{self.d.settings.context_target_ratio}:{budget.window}:"
-                f"{current['plan'].revision}:{current['task']}:"
+                f"{prefix}{digest}:1:{self.d.settings.context_target_ratio}:{budget.window}:"
+                f"{plan.revision if plan else 'no-plan'}:{current['task']}:"
                 f"{self.d.settings.planner_model}:{self.d.settings.context_summary_max_tokens}:"
                 f"{self.d.settings.context_compaction_max_calls}:{self.d.settings.max_tokens}:"
                 f"{self.d.settings.context_counting}:{fixed}:{self.d.tool_names}"
@@ -124,7 +152,9 @@ class ContextPrepareNode(ModelNode):
             return updates
         context.update(version=1, last_attempt=attempt)
         updates["context_state"] = context
-        retained = {**reduced, "history": tail, "summary": []}
+        # The retained model view includes evidence headers. Coverage above must
+        # still use the original messages and their original digest.
+        retained = {**reduced, "history": segments["history"][len(old) :], "summary": []}
         p = measure(retained) + message_tokens(HumanMessage(content="HISTORICAL MODEL REPORT\n"))
         allowance = min(
             self.d.settings.context_summary_max_tokens,
@@ -205,12 +235,14 @@ class ContextPrepareNode(ModelNode):
                 "workspace_version": current.get("workspace_version", 0),
             }
             test_state = AgentState(**{**current, "context_state": candidate})
-            after_segments = ActorNode._context_segments(test_state, current["plan"])
+            after_segments = build_act_segments(
+                test_state, plan, self.d.settings, enabled_tools=self.d.tool_names
+            )
             prepared_next = ContextBuilder(budget).build(
                 phase="act",
                 system=system,
                 segments=after_segments,
-                tools=self.d.tools,
+                tools=self.d.actor_tools(current),
                 count=counter,
             )
             after = (

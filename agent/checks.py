@@ -8,6 +8,14 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+DeliveryKind = Literal["execute", "read_only"]
+
+
+class TaskContract(BaseModel, frozen=True, extra="forbid"):
+    """Trusted delivery floor. The run snapshot owns checks and the graph owns the task."""
+
+    delivery_kind: DeliveryKind
+
 
 class ProposedCheck(BaseModel):
     """Untrusted suggestion; never executable until separately confirmed."""
@@ -36,6 +44,7 @@ class ReviewItem(BaseModel):
     requirement: str
     passed: bool
     evidence: str
+    gap: Literal["violation","insufficient_evidence","missing_test"] | None = None
 
 
 class ReviewVerdict(BaseModel):

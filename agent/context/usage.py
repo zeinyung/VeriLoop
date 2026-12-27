@@ -21,6 +21,8 @@ class UsageLedger:
         self.total = Usage()
         self.receipts: list[Usage] = []
         self.compaction_attempts: set[str] = set()
+        self.starts: dict[str, int] = {}
+        self.pending: str | None = None
         if self.path.exists():
             lines = self.path.read_text("utf-8").splitlines()
             try:
@@ -30,11 +32,23 @@ class UsageLedger:
                 self.total = Usage.model_validate(header["baseline"])
                 for line in lines[1:]:
                     record = json.loads(line)
+                    if "started" in record:
+                        scope = record["started"]
+                        if self.pending:
+                            raise ValueError("overlapping attempts")
+                        self.starts[scope] = self.starts.get(scope, 0) + 1
+                        self.pending = f"{scope}/{self.starts[scope]}"
+                        continue
+                    if self.pending != record.get("settled"):
+                        raise ValueError("mismatched billing receipt")
+                    self.pending = None
                     receipt = Usage.model_validate(record["usage"])
                     self.total += receipt
                     self.receipts.append(receipt)
                     if record.get("attempt"):
                         self.compaction_attempts.add(record["attempt"])
+                if self.pending:
+                    raise ConfigError("unknown charge for pending call; reconcile before resuming")
             except (ValueError, KeyError, IndexError) as exc:
                 raise ConfigError(
                     "usage ledger incomplete; reconcile before resuming paid calls"
@@ -50,8 +64,25 @@ class UsageLedger:
             stream.flush()
             os.fsync(stream.fileno())
 
+    def begin(self, scope: str, limit: int) -> str:
+        n = self.starts.get(scope, 0) + 1
+        if self.pending or n > limit:
+            raise ConfigError("unsettled or exhausted model attempts")
+        self._append({"started": scope})
+        self.starts[scope] = n
+        self.pending = f"{scope}/{n}"
+        return self.pending
+
     def record(self, phase: str, usage: Usage, attempt: str | None = None) -> None:
-        self._append({"phase": phase, "usage": usage.model_dump(), "attempt": attempt})
+        self._append(
+            {
+                "phase": phase,
+                "usage": usage.model_dump(),
+                "attempt": attempt,
+                "settled": self.pending,
+            }
+        )
+        self.pending = None
         self.total += usage
         self.receipts.append(usage)
         if attempt:

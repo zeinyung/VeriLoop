@@ -69,6 +69,25 @@ def test_report_separates_completion_from_external_resolution() -> None:
     assert sum(report.completion_cells.values()) == 3
 
 
+def test_false_success_requires_a_failed_independent_verdict() -> None:
+    report = Report(suite="fake", started_at="offline", model="fake")
+    report.outcomes = [
+        _outcome("read", passed=True, external=True, completion="unverified"),
+        _outcome("bad", passed=True, external=False, completion="verified"),
+        _outcome("unknown", passed=True, external=None, completion="unverified"),
+        _outcome("rejected", passed=False, external=False, completion="unverified"),
+    ]
+    assert report.false_success_rate == 0.5
+    assert report.as_dict()["judged_successes"] == 2
+    assert report.as_dict()["false_successes"] == 1
+    report.outcomes = report.outcomes[2:]
+    assert report.false_success_rate is None
+    assert "false success rate: **n/a**" in report.as_markdown()
+    assert _external_resolution(
+        [{"type": "python"}], [CheckResult("python", False, unavailable=True)]
+    ) is None
+
+
 def test_no_external_grader_is_not_reported_as_zero_success() -> None:
     report = Report(suite="fake-offline", started_at="2026-10-24T00:00:00Z", model="fake")
     report.outcomes.append(

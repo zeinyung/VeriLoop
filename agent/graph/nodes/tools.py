@@ -16,7 +16,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
-from agent.context.archive import OutputArchive, sanitize_output
+from agent.context.archive import OutputArchive, OutputRef, sanitize_output
 from agent.context.budget import estimate_tokens
 from agent.context.tokenizer import official_counter
 from agent.errors import ToolError
@@ -27,12 +27,17 @@ from agent.graph.nodes.approval import (
 )
 from agent.graph.nodes.common import Deps
 from agent.graph.nodes.recovery import record_tool_batch, terminal_reason
+from agent.graph.replan_policy import recovery_scope
 from agent.graph.state import AgentState, note
+from agent.graph.strategy import CONTROL_TOOLS, control_name
 from agent.graph.verification import (
     READ_EVIDENCE_TOOLS,
     collect_submission_candidate,
+    exclusive_workspace,
     workspace_locked_tools,
 )
+from agent.graph.verification_progress import FILE_WRITES as _FILE_WRITES
+from agent.graph.verification_progress import progress_from_tools
 from agent.llm.deepseek_client import DeepSeekClient
 from agent.observability.events import EventType
 from agent.observability.tracing import redact
@@ -41,15 +46,12 @@ from agent.tool_failures import (
     guard_key,
     legacy_failure,
     make_failure,
-    strategy_scope,
 )
-from agent.tools.filesystem import file_intent
-from agent.tools.knowledge import submission_already_recorded
+from agent.tools.knowledge import SubmitArgs, submission_already_recorded
 from agent.types import Recoverability, RecoveryWindow, ToolFailure, ToolResult
 from agent.utils import fingerprint, truncate
 
 MAX_REPEATED_CALL = 2
-_FILE_WRITES = {"write_file", "edit_file", "append_file"}
 _INTENT_TOOLS = _FILE_WRITES | {
     "submit_result",
     "remember",
@@ -71,36 +73,122 @@ class ToolExecutionNode:
         suffix = hashlib.sha256(identity.encode("utf-8")).hexdigest()
         return self.d.settings.trace_dir / f"tool-intents-{suffix}.jsonl"
 
+    def _records(self) -> tuple[list[dict], int]:
+        """Only LF-terminated records are committed. Keep a torn tail until next append."""
+        path = self._intent_path()
+        if not path.exists():
+            return [], 0
+        records = []
+        offset = 0
+        with path.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                try:
+                    record = json.loads(line)
+                    if (
+                        not isinstance(record, dict)
+                        or record.get("run_id") != self.d.ctx.run_id
+                        or not all(record.get(k) for k in ("call_id", "key", "tool"))
+                        or record.get("phase") not in ("pre", "post")
+                    ):
+                        raise ValueError
+                    if record["phase"] == "post":
+                        result = ToolResult.model_validate(record.get("result"))
+                        if result.tool != record["tool"] or result.call_id != record["call_id"]:
+                            raise ValueError
+                    elif record["tool"] in _FILE_WRITES:
+                        effect = record.get("effect")
+                        if (
+                            not isinstance(effect, dict)
+                            or not {
+                                "path",
+                                "before_digest",
+                                "before_length",
+                                "expected_after_digest",
+                                "expected_after_length",
+                            }
+                            <= effect.keys()
+                        ):
+                            raise ValueError
+                except ValueError as exc:
+                    raise OSError(f"corrupt tool intent at offset {offset}") from exc
+                records.append(record)
+                offset += len(line)
+        return records, offset
+
     def _append_intent(self, record: dict[str, Any]) -> None:
         path = self._intent_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        _, offset = self._records()
+        with path.open("ab") as stream:
+            if stream.tell() != offset:
+                stream.truncate(offset)
+            stream.write((json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode())
             stream.flush()
             os.fsync(stream.fileno())
 
-    def _intent_history(
+    def _intent_history(self, call: MessageToolCall) -> tuple[dict | None, dict | None]:
+        base = self._intent_base(call)
+        pre = post = None
+        for record in self._records()[0]:
+            if record["call_id"] != base["call_id"]:
+                continue
+            if any(record[k] != value for k, value in base.items()):
+                raise OSError("call ID conflicts with a recorded operation")
+            if record["phase"] == "pre" and pre is None:
+                pre = record
+            elif record["phase"] == "post" and pre is not None and post is None:
+                post = record
+            else:
+                raise OSError("contradictory tool intent sequence")
+        return pre, post
+
+    def _chain_matches(
         self,
         call: MessageToolCall,
-    ) -> tuple[dict | None, dict | None]:
-        path = self._intent_path()
-        if not path.exists():
-            return None, None
-        key = hashlib.sha256(fingerprint(call["name"], call["args"]).encode()).hexdigest()
-        pre = post = None
-        with path.open(encoding="utf-8") as stream:
-            for line in stream:
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue  # an interrupted final append is not a committed intent
-                if record.get("call_id") != required_tool_call_id(call) or record.get("key") != key:
-                    continue
-                if record.get("phase") == "pre":
-                    pre, post = record, None
-                elif record.get("phase") == "post":
-                    post = record
-        return pre, post
+        state: AgentState,
+        effect: dict,
+        current: tuple[str | None, int | None],
+    ) -> bool:
+        # A later successful write may legitimately supersede this intermediate result.
+        expected = (effect["expected_after_digest"], effect["expected_after_length"])
+        message = state["messages"][-1]
+        if not isinstance(message, AIMessage):
+            return False
+        target = self.d.ctx.workspace.resolve(effect["path"])
+        for later in message.tool_calls[message.tool_calls.index(call) + 1 :]:
+            if later["name"] not in _FILE_WRITES:
+                if later["name"] in {"run_tests", "run_command", "run_python"}:
+                    break
+                continue
+            pre, post = self._intent_history(later)
+            if pre is None:
+                continue
+            change = pre["effect"]
+            if self.d.ctx.workspace.resolve(change["path"]) != target:
+                continue
+            if post and not post["result"]["ok"]:
+                continue
+            if expected != (change["before_digest"], change["before_length"]):
+                return False
+            if not post and current == expected:
+                return True
+            expected = (change["expected_after_digest"], change["expected_after_length"])
+        return expected == current
+
+    def _before_write(self, call: MessageToolCall, effect: dict) -> None:
+        # Called only after registry validation, inside the worker's workspace lease.
+        pre, post = self._intent_history(call)
+        if pre:
+            previous = pre["effect"]
+            previous["path"] = self.d.ctx.workspace.relative(
+                self.d.ctx.workspace.resolve(previous["path"])
+            )
+        if post or (pre and pre["effect"] != effect):
+            raise ToolError("file intent changed before publication", recoverability="stop")
+        if not pre:
+            self._append_intent({**self._intent_base(call), "phase": "pre", "effect": effect})
 
     def _can_replay_submission(self, message: AIMessage, state: AgentState) -> bool:
         if (
@@ -130,20 +218,28 @@ class ToolExecutionNode:
         }
 
     def _intent_phase(self, call: MessageToolCall) -> str:
-        path = self._intent_path()
-        if not path.exists():
-            return "none"
-        key = hashlib.sha256(fingerprint(call["name"], call["args"]).encode()).hexdigest()
-        phase = "none"
-        with path.open(encoding="utf-8") as stream:
-            for line in stream:
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if record.get("key") == key and record.get("phase") in {"pre", "post"}:
-                    phase = record["phase"]
-        return phase
+        key = self._intent_base(call)["key"]
+        return next((r["phase"] for r in reversed(self._records()[0]) if r["key"] == key), "none")
+
+    def _can_retest(
+        self, state: AgentState, window: RecoveryWindow, tool: str, results: list[ToolResult]
+    ) -> bool:
+        if (
+            tool != "run_tests"
+            or state.get("trusted_run", {}).get("progress_version") != 3
+            or window.decision != "adjust"
+            or window.exhausted
+            or window.executions_remaining <= 0
+            or any(r.tool == "run_tests" for r in results)
+        ):
+            return False
+        # The watcher includes earlier writes in this batch. A version bump alone
+        # cannot distinguish a real fix from restoring the failed snapshot.
+        failure = state.get("open_failures", {}).get(window.baseline_attempt_digest, {})
+        tested = failure.get("tested_digest")
+        watcher = self.d.ctx.scratch.get("workspace_watcher")
+        current = watcher.workspace_digest if watcher is not None else None
+        return bool(tested and current and current != tested)
 
     def _context_token(self, call: MessageToolCall, state: AgentState) -> str:
         tool = call["name"]
@@ -169,16 +265,6 @@ class ToolExecutionNode:
         if tool in {"search_knowledge", "recall"}:
             return "knowledge"
         return "intent" if tool in {"remember", "submit_result"} else "default"
-
-    @staticmethod
-    def _strategy_scope(state: AgentState) -> str:
-        plan = state.get("plan")
-        step = plan.current if plan else None
-        return strategy_scope(
-            plan.revision if plan else 0,
-            step.id if step else None,
-            state.get("recovery_epoch", 0),
-        )
 
     @staticmethod
     def _file_state(target: Path) -> tuple[str | None, int | None]:
@@ -211,6 +297,14 @@ class ToolExecutionNode:
             )
         return legacy_failure(message, tool=call["name"])
 
+    def _submission_snapshot(self) -> dict[str, Any]:
+        # The checkpointed call owns the arguments. Only log the original target.
+        candidate = self.d.ctx.scratch["submitted"]
+        return {
+            "snapshot_digest": candidate["snapshot_digest"],
+            "snapshot_version": candidate["snapshot_version"],
+        }
+
     def _recover_intent(
         self,
         call: MessageToolCall,
@@ -224,12 +318,11 @@ class ToolExecutionNode:
         base = self._intent_base(call)
         pre, post = self._intent_history(call)
         if post is not None:
-            if tool in _FILE_WRITES and pre is not None:
+            if tool in _FILE_WRITES and pre is not None and post["result"]["ok"]:
                 effect = pre["effect"]
                 target = self.d.ctx.workspace.resolve(effect["path"])
                 current = self._file_state(target)
-                after = (effect["expected_after_digest"], effect["expected_after_length"])
-                if current != after:
+                if not self._chain_matches(call, state, effect, current):
                     confirmation = interrupt(
                         {
                             "kind": "unknown_side_effect",
@@ -244,9 +337,25 @@ class ToolExecutionNode:
                         and confirmation.get("acknowledged") is True
                         else "unknown_side_effect requires human confirmation"
                     )
-                    return self._refused(call, reason), False
+                    return self._refused(
+                        call, reason, error_type="unknown_side_effect", recoverability="stop"
+                    ), False
             result = ToolResult.model_validate(post["result"])
-            result.metadata = {**result.metadata, "execution_attempted": False}
+            if ref := result.metadata.get("context_output"):
+                OutputArchive(self.d.settings, self.d.ctx.run_id, estimate_tokens).read(
+                    OutputRef.model_validate(ref)
+                )
+            if tool == "submit_result" and result.ok and "submitted" not in self.d.ctx.scratch:
+                digest = post.get("snapshot_digest")
+                version = post.get("snapshot_version")
+                if not isinstance(digest, str) or not digest or type(version) is not int:
+                    return self._refused(call, "original submission snapshot unavailable"), False
+                self.d.ctx.scratch["submitted"] = {
+                    **SubmitArgs.model_validate(call["args"]).model_dump(),
+                    "snapshot_digest": digest,
+                    "snapshot_version": version,
+                }
+            result.metadata = {**result.metadata, "execution_attempted": False, "replayed": True}
             return result, False
         if pre is not None:
             if tool in _FILE_WRITES:
@@ -261,7 +370,7 @@ class ToolExecutionNode:
                         tool=tool,
                         ok=True,
                         content=f"{tool} already applied; recovered from intent log",
-                        metadata={"execution_attempted": False},
+                        metadata={"execution_attempted": False, "replayed": True},
                     )
                     self._append_intent({**base, "phase": "post", "result": result.model_dump()})
                     return result, False
@@ -277,9 +386,16 @@ class ToolExecutionNode:
                     tool=tool,
                     ok=True,
                     content="candidate already recorded; recovered from intent log",
-                    metadata={"execution_attempted": False},
+                    metadata={"execution_attempted": False, "replayed": True},
                 )
-                self._append_intent({**base, "phase": "post", "result": result.model_dump()})
+                self._append_intent(
+                    {
+                        **base,
+                        "phase": "post",
+                        "result": result.model_dump(),
+                        **self._submission_snapshot(),
+                    }
+                )
                 return result, False
             elif tool == "submit_result":
                 return None, True  # only replaces a graph/scratch candidate
@@ -296,16 +412,14 @@ class ToolExecutionNode:
                 if isinstance(confirmation, dict) and confirmation.get("acknowledged") is True
                 else "unknown_side_effect requires human confirmation"
             )
-            result = self._refused(call, reason)
+            result = self._refused(
+                call, reason, error_type="unknown_side_effect", recoverability="stop"
+            )
             self._append_intent({**base, "phase": "post", "result": result.model_dump()})
             return result, False
-        effect = None
         if tool in _FILE_WRITES:
-            try:
-                effect = file_intent(self.d.ctx, tool, call["args"])
-            except (KeyError, OSError, ToolError, ValueError):
-                return None, False  # ordinary tool validation reports the error
-        self._append_intent({**base, "phase": "pre", "effect": effect})
+            return None, False  # pre is written in the worker after validation
+        self._append_intent({**base, "phase": "pre", "effect": None})
         return None, True
 
     def __call__(self, state: AgentState, runtime: Runtime | None = None) -> AgentState:
@@ -342,7 +456,9 @@ class ToolExecutionNode:
                     error_type="submission_closed",
                     reason_code="submitted_result",
                 )
-        batch_error = submission_batch_error(message.tool_calls)
+        batch_error = submission_batch_error(
+            message.tool_calls, planned_checks=bool(state.get("acceptance_criteria"))
+        )
         if batch_error is not None:
             return self._batch_refusal(
                 message,
@@ -350,6 +466,16 @@ class ToolExecutionNode:
                 error_type="invalid_tool_batch",
                 reason_code="submission_order",
             )
+        try:
+            for item in message.tool_calls:
+                self._intent_history(item)
+        except OSError as exc:
+            refused = self._batch_refusal(
+                message, str(exc), error_type="intent_log_unavailable", reason_code="invalid_intent"
+            )
+            refused["program_stop_reason"] = str(exc)
+            return refused
+        blocked = ""
         attempts = dict(state.get("call_attempts", {}))
         messages: list[AnyMessage] = []
         results: list[ToolResult] = []
@@ -364,7 +490,7 @@ class ToolExecutionNode:
         window = state.get("recovery_window")
         if window is not None and not isinstance(window, RecoveryWindow):
             window = RecoveryWindow.model_validate(window)
-        scope = self._strategy_scope(state)
+        scope = recovery_scope(state)
         for call in message.tool_calls:
             call_id = required_tool_call_id(call)
             started = time.perf_counter()
@@ -379,17 +505,34 @@ class ToolExecutionNode:
                 tool=call["name"],
                 attempt_digest=digest,
             )
-            if call_id in refusals:
+            if blocked:
+                result = self._refused(call, blocked, recoverability="stop")
+            elif call_id in refusals:
                 result = self._refused(
                     call,
                     refusals[call_id],
                     error_type="approval_denied",
                     recoverability="stop",
                 )
+            elif call["name"] in CONTROL_TOOLS and (
+                call["name"] not in self.d.tool_names
+                or control_name(state, self.d.settings.max_iterations, before_act=False)
+                != call["name"]
+            ):
+                self.d.bus.emit(
+                    EventType.CONTROL_REVIEW,
+                    phase=call["name"],
+                    source="actor",
+                    request_id=call_id,
+                    decision="ineligible",
+                    iteration=state["iterations"],
+                )
+                result = self._refused(call, "Request unavailable for this policy, step or budget")
             elif (
                 window is not None
                 and digest == window.baseline_attempt_digest
                 and not window.allow_same_attempt
+                and not self._can_retest(state, window, call["name"], results)
             ):
                 result = self._refused(
                     call,
@@ -412,15 +555,20 @@ class ToolExecutionNode:
                 )
             else:
                 try:
-                    recovered, logged = self._recover_intent(call, state)
-                except OSError as exc:
+                    if call["name"] in _FILE_WRITES:
+                        with exclusive_workspace(self.d.ctx):
+                            recovered, logged = self._recover_intent(call, state)
+                    else:
+                        recovered, logged = self._recover_intent(call, state)
+                except (OSError, ValueError) as exc:
+                    blocked = "Cannot reconcile tool intent: " + str(exc)
                     recovered, logged = (
                         self._refused(
                             call,
                             f"intent log unavailable: {exc}",
                             error_type="intent_log_unavailable",
-                            recoverability="retry_same",
-                            counts_toward_streak=True,
+                            recoverability="stop",
+                            counts_toward_streak=False,
                         ),
                         False,
                     )
@@ -428,12 +576,23 @@ class ToolExecutionNode:
                     result = recovered
                 else:
                     # 每个调用独立交给 ToolNode，绝不截掉模型返回的其余调用。
+                    watcher = self.d.ctx.scratch.get("workspace_watcher")
+                    before_digest = watcher.workspace_digest if watcher is not None else None
+                    if call["name"] in _FILE_WRITES:
+
+                        def before_write(effect: dict, active: MessageToolCall = call) -> None:
+                            nonlocal logged
+                            self._before_write(active, effect)
+                            logged = True
+
+                        self.d.ctx.before_file_write = before_write
                     try:
                         output = self.node.invoke(
                             {"messages": [AIMessage(content="", tool_calls=[call])]},
                             runtime=runtime if runtime is not None else Runtime(),
                         )
                     finally:
+                        self.d.ctx.before_file_write = None
                         watcher = self.d.ctx.scratch.get("workspace_watcher")
                         if watcher is not None:
                             change = watcher.scan(full=True)
@@ -463,33 +622,75 @@ class ToolExecutionNode:
                                 else None
                             ),
                         )
-                    watcher = self.d.ctx.scratch.get("workspace_watcher")
+                    if result.ok and result.tool == "run_tests":
+                        # pytest options such as --help can exit without running tests.
+                        target = call["args"].get("target", "")
+                        if isinstance(target, str) and not target.lstrip().startswith(("-", "@")):
+                            result.metadata["self_test"] = True
+                    if result.ok and result.tool in _FILE_WRITES | {"read_file"}:
+                        ws = self.d.ctx.workspace
+                        result.metadata["source_path"] = ws.relative(
+                            ws.resolve(call["args"]["path"])
+                        )
+                    if result.ok and result.tool == "read_file":
+                        # Ignore the display header and EOF notices. Hash actual numbered
+                        # lines before archival, so page aliases and call IDs are immaterial.
+                        _, _, body = result.content.partition("\n")
+                        if any(line.partition("| ")[2].strip() for line in body.splitlines()):
+                            ws = self.d.ctx.workspace
+                            path = ws.relative(ws.resolve(call["args"]["path"]))
+                            key = os.path.normcase(path) + "\0" + body
+                            result.metadata["read_fingerprint"] = hashlib.sha256(
+                                key.encode()
+                            ).hexdigest()
                     if watcher is not None:
+                        if result.ok and (
+                            result.tool in _FILE_WRITES
+                            or (
+                                result.tool == "read_file"
+                                and before_digest == watcher.workspace_digest
+                            )
+                        ):
+                            result.metadata["source_file_digest"] = watcher.snapshot.digests.get(
+                                result.metadata["source_path"]
+                            )
                         result.metadata = {
+                            "workspace_before": before_digest,
                             **result.metadata,
                             "workspace_version": watcher.workspace_version,
                             "workspace_digest": watcher.workspace_digest,
                         }
                     if logged:
                         try:
+                            target = (
+                                self._submission_snapshot()
+                                if result.ok and call["name"] == "submit_result"
+                                else {}
+                            )
                             result = archive.store(result)
                             self._append_intent(
                                 {
                                     **self._intent_base(call),
+                                    **target,
                                     "phase": "post",
                                     "result": result.model_dump(mode="json")
                                     if result.metadata.get("context_output")
                                     else sanitize_output(result.model_dump(mode="json")),
                                 }
                             )
-                        except OSError as exc:
+                        except (OSError, ToolError) as exc:
+                            blocked = f"Persistence failed after execution. Reconcile: {exc}"
                             result = self._refused(
                                 call,
-                                f"intent log unavailable after execution: {exc}",
+                                blocked,
                                 error_type="intent_log_unavailable",
-                                recoverability="retry_same",
-                                counts_toward_streak=True,
+                                recoverability="stop",
                             )
+                            result.metadata["execution_attempted"] = True
+                            if result.failure:
+                                result.failure.execution_attempted = True
+            if result.failure and result.failure.error_type == "unknown_side_effect":
+                blocked = "Unknown side effect; further tools are blocked"
             result = archive.store(result)
             result.duration_ms = int((time.perf_counter() - started) * 1000)
             if result.metadata.get("context_output"):
@@ -519,21 +720,41 @@ class ToolExecutionNode:
                 error_type=result.failure.error_type if result.failure else None,
                 failure_digest=result.failure.failure_digest if result.failure else None,
                 recoverability=result.failure.recoverability if result.failure else None,
-                execution_attempted=(
-                    result.failure.execution_attempted if result.failure else None
+                replayed=result.metadata.get("replayed", False),
+                execution_attempted=result.metadata.get(
+                    "execution_attempted",
+                    result.failure.execution_attempted if result.failure else None,
                 ),
                 counts_toward_streak=(
                     result.failure.counts_toward_streak if result.failure else None
                 ),
                 preview=truncate(redact(result.content), 600) if result.ok else "",
             )
-        return AgentState(
+        updates = AgentState(
             messages=messages,
             last_results=results,
             context_sources=dict(self.d.ctx.scratch.get("context_sources", {})),
             call_attempts=attempts,
             seen_calls=state.get("seen_calls", {}),
         )
+        if len(results) == 1 and results[0].ok and results[0].tool in CONTROL_TOOLS:
+            call = message.tool_calls[0]
+            request = {**call["args"], "source": "actor", "id": required_tool_call_id(call)}
+            if results[0].tool == "request_plan":
+                updates["upgrade_request"] = request
+            else:
+                updates["step_request"] = request
+        if blocked:
+            updates["program_stop_reason"] = blocked
+        # The next node may start in a new process. Checkpoint effects with their results.
+        if any(r.ok and r.tool == "submit_result" for r in results):
+            updates.update(collect_submission_candidate(self.d.ctx, state, consume=False))
+        proposed = self.d.ctx.scratch.pop("proposed_checks", None)
+        if proposed is not None:
+            from agent.checks import ProposedCheck
+
+            updates["proposed_checks"] = [ProposedCheck.model_validate(item) for item in proposed]
+        return updates
 
     def _batch_refusal(
         self,
@@ -627,9 +848,14 @@ class ToolExecutionNode:
 
     def collect_results(self, state: AgentState) -> AgentState:
         results = state.get("last_results", [])
-        candidate = collect_submission_candidate(self.d.ctx, state)
+        self.d.ctx.scratch.pop("submitted", None)
+        if 0 < state.get("iterations", 0) <= state.get("tool_outcome_round", 0):
+            return AgentState()
+        if len(results) == 1 and results[0].tool in CONTROL_TOOLS:
+            return AgentState(last_observation=None, tool_outcome_round=state["iterations"])
         updates = AgentState(
-            **candidate,
+            **progress_from_tools(state, results),
+            last_observation=None,
             history=note(
                 state,
                 "; ".join(
@@ -648,13 +874,6 @@ class ToolExecutionNode:
             result.tool in {"run_command", "run_python", "run_tests", "remember"}
             for result in results
         )
-        proposed = self.d.ctx.scratch.pop("proposed_checks", None)
-        if proposed is not None:
-            from agent.checks import ProposedCheck
-
-            updates["proposed_checks"] = [ProposedCheck.model_validate(item) for item in proposed]
-            updates["confirmed_checks"] = []
-            updates["confirmed_checks_digest"] = None
         tracking = record_tool_batch(state, history_limit=self.d.settings.failure_history_limit)
         before = state.get("recovery_window")
         if before is not None and not isinstance(before, RecoveryWindow):

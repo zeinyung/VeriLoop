@@ -13,6 +13,7 @@ import statistics
 import threading
 import time
 from collections import Counter, deque
+from collections.abc import Callable
 from typing import Any
 
 from agent.observability.events import Event, EventBus, EventType
@@ -52,8 +53,8 @@ class RunMetrics:
         self.memories_written = 0
         self.warnings: list[str] = []
 
-    def attach(self, bus: EventBus) -> None:
-        bus.subscribe(self.handle)
+    def attach(self, bus: EventBus) -> Callable[[], None]:
+        return bus.subscribe(self.handle)
 
     def handle(self, event: Event) -> None:
         data = event.data

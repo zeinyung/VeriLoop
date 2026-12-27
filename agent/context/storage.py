@@ -18,6 +18,7 @@ from agent.config import Settings, get_settings
 from agent.context.compaction import validate_context_state
 from agent.context.ownership import run_lock
 from agent.errors import ConfigError
+from agent.runtime_state import terminal
 
 app = typer.Typer(
     no_args_is_help=True, help="Inspect context storage; cleanup is preview-only by default."
@@ -103,14 +104,7 @@ def cleanup_run(settings: Settings, run_id: str, *, execute: bool = False) -> di
                     validate_context_state(values.get("context_state", {}))
                 except ConfigError:
                     return {"run_id": run_id, "eligible": False, "reason": "unknown_context_format"}
-                status = getattr(values.get("status"), "value", values.get("status"))
-                pending = any(k.startswith("branch:to:") for k in values)
-                if (
-                    status not in {"succeeded", "failed", "aborted"}
-                    or not (values.get("run_ended") or values.get("finished"))
-                    or pending
-                    or saved.pending_writes
-                ):
+                if not terminal(values, bool(saved.pending_writes)):
                     return {"run_id": run_id, "eligible": False, "reason": "active_or_resumable"}
                 trusted = values.get("trusted_run", {})
                 workspace = trusted.get("workspace")

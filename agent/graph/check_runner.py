@@ -40,7 +40,7 @@ def run_check(
             actual = spec.model_copy(update={"command_template": protected.command})
             result = _run_check(
                 actual, protected.context or ctx, workspace_version=workspace_version,
-                files_digest=files_digest, timeout=timeout,
+                files_digest=files_digest, timeout=timeout, snapshot_name=protected.snapshot_name,
             )
         result.isolation = protected.isolation
         result.protection_issues = protected.issues
@@ -77,7 +77,7 @@ def run_check(
 
 def _run_check(
     spec: CheckSpec, ctx: ToolContext, *, workspace_version: int, files_digest: str,
-    timeout: float | None = None,
+    timeout: float | None = None, snapshot_name: str = "",
 ) -> VerificationResult:
     """执行程序提供的检查模板；不注册为 Agent 工具，也不接收自拼命令结果。
 
@@ -126,7 +126,7 @@ def _run_check(
                     report_text = fetched.stdout
                 else:
                     report_text = report.read_text(encoding="utf-8")
-                passed, failed, skipped = _parse_pytest_report(report_text)
+                passed, failed, skipped = _parse_pytest_report(report_text, snapshot_name)
             except (OSError, ET.ParseError, ValueError) as exc:
                 log.warning("check %s has no usable pytest report: %s", spec.check_id, exc)
 
@@ -138,6 +138,10 @@ def _run_check(
         status = "passed"
     else:
         status = "invalid" if is_pytest else "failed"
+    diagnostic = "\n".join([execution.stdout, execution.stderr, report_text])
+    if snapshot_name:
+        # Windows tracebacks may include a relative path to the temporary test copy.
+        diagnostic = diagnostic.replace(snapshot_name, "<snapshot>")
     result = VerificationResult(
         id=new_id("evidence"),
         check_id=spec.check_id,
@@ -152,8 +156,7 @@ def _run_check(
         skipped_count=len(skipped),
         failure_signature=(
             normalize_failure_signature(
-                "\n".join([execution.stdout, execution.stderr, report_text]),
-                failed_tests=sorted(failed),
+                diagnostic, failed_tests=sorted(failed),
             )
             if status != "passed"
             else ""
@@ -178,7 +181,9 @@ def _run_check(
     return result
 
 
-def _parse_pytest_report(report_text: str) -> tuple[set[str], set[str], set[str]]:
+def _parse_pytest_report(
+    report_text: str, snapshot_name: str = "",
+) -> tuple[set[str], set[str], set[str]]:
     """按 testcase 事实计数；跳过/xfail 不算执行，收集错误不冒充已收集用例。"""
     root = ET.fromstring(report_text)
     if root.tag not in {"testsuites", "testsuite"}:
@@ -196,6 +201,12 @@ def _parse_pytest_report(report_text: str) -> tuple[set[str], set[str], set[str]
         classname = case.get("classname", "")
         module = filename.removesuffix(".py").replace("/", ".").replace("\\", ".")
         classes = classname.removeprefix(module).strip(".") if filename else classname
+        # JUnit may report the temporary copy relative to pytest's root or by absolute path.
+        # Only strip this execution's snapshot, keeping package paths and test selectors.
+        if snapshot_name:
+            parts = filename.split("/")
+            if snapshot_name in parts:
+                filename = "/".join(parts[parts.index(snapshot_name) + 1 :])
         node_id = "::".join(part for part in [filename, *classes.split("."), name] if part)
         outcome = (
             2

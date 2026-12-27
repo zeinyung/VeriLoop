@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from agent.errors import ToolError
+from agent.llm.structured import PlanRequest, StepRequest
 from agent.tool_failures import make_failure, normalized_error_root
 from agent.types import ToolCall, ToolResult
 
@@ -42,6 +43,7 @@ class ToolContext:
     events: EventBus | None = None
     scratch: dict[str, Any] = field(default_factory=dict)
     on_files_changed: Callable[[WorkspaceChange], None] | None = None
+    before_file_write: Callable[[dict[str, Any]], None] | None = None
 
 
 @dataclass
@@ -200,3 +202,25 @@ def _explain(exc: ValidationError) -> str:
 
 
 registry = ToolRegistry()
+
+
+# These are control messages. Only the graph may accept a request or change policy.
+@registry.register(PlanRequest)
+def request_plan(ctx: ToolContext, args: PlanRequest) -> str:
+    """Ask for planning when coordinating dependent work prevents concrete rework.
+    Copy evidence_ids from relevant result headers only: [evidence_id=E3] means ["E3"].
+    Never invent IDs from names or paths. For explicit task dependencies use [].
+    Explore first if uncertain. Call alone. Do not repeat without new evidence.
+    """
+    return "Planning request received for review. Strategy has not changed."
+
+
+@registry.register(StepRequest)
+def complete_step(ctx: ToolContext, args: StepRequest) -> str:
+    """Request completion of the current step alone, citing successful tool results.
+    Copy evidence_ids from relevant result headers only: [evidence_id=E3] means ["E3"].
+    Use current results. Recheck changed files instead of citing outdated reads.
+    Never invent IDs from tool names or paths.
+    Call when the step goal is met. Never substitute this for submit_result.
+    """
+    return "Step request received for verification."

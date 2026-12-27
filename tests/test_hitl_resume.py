@@ -474,3 +474,94 @@ def test_fake_approval_checkpoint_survives_killed_process(tmp_path):
     assert resumed["interrupt"] is None
     assert resumed["results"][0]["ok"]
     assert (root / "requirements.txt").read_text(encoding="utf-8") == args["content"]
+
+
+def test_replay_same_file_chain(ctx, settings):
+    node = _execution_node(ctx, settings)
+    state = _tool_state("write_file", {"path": "a.txt", "content": "one"})
+    state["messages"][0].tool_calls.append(
+        {"id": "second", "name": "append_file", "args": {"path": "a.txt", "content": "two"}}
+    )
+    assert all(r.ok for r in node(state)["last_results"])
+    stamp = ctx.workspace.resolve("a.txt").stat().st_mtime_ns
+    results = node(state)["last_results"]
+    assert len(results) == 2 and all(
+        r.ok and not r.metadata["execution_attempted"] for r in results
+    )
+    assert ctx.workspace.read("a.txt") == "one\ntwo"
+    assert ctx.workspace.resolve("a.txt").stat().st_mtime_ns == stamp
+
+
+def test_torn_tail_and_corruption(ctx, settings):
+    node = _execution_node(ctx, settings)
+    a = _tool_state("write_file", {"path": "a.txt", "content": "a"})
+    assert node(a)["last_results"][0].ok
+    path = node._intent_path()
+    with path.open("ab") as log:
+        log.write(b'{"partial":"\xe4')
+    b = _tool_state("append_file", {"path": "a.txt", "content": "b"}, "b")
+    assert node(b)["last_results"][0].ok
+    assert len([json.loads(line) for line in path.read_bytes().splitlines()]) == 4
+    path.write_bytes(b"broken\n" + path.read_bytes())
+    assert node(b)["program_stop_reason"]
+    assert ctx.workspace.read("a.txt") == "a\nb"
+
+
+def test_intent_conflict_and_new_append(ctx, settings):
+    node = _execution_node(ctx, settings)
+    args = {"path": "target", "content": "x"}
+    assert node(_tool_state("append_file", args))["last_results"][0].ok
+    assert node(_tool_state("append_file", {**args, "content": "y"}))["program_stop_reason"]
+    assert node(_tool_state("append_file", args, "next"))["last_results"][0].ok
+    assert ctx.workspace.read("target") == "x\nx"
+
+
+@pytest.mark.parametrize("failure", ["pre", "replace", "post"])
+def test_publish_faults(ctx, settings, monkeypatch, failure):
+    import os
+
+    ctx.workspace.write("file", "old")
+    node = _execution_node(ctx, settings)
+    state = _tool_state("append_file", {"path": "file", "content": "new"})
+    append = node._append_intent
+
+    def injected(record):
+        if record["phase"] == failure:
+            raise OSError("disk full")
+        append(record)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(node, "_append_intent", injected)
+        if failure == "replace":
+
+            def denied(*args):
+                raise PermissionError("busy")
+
+            patch.setattr(os, "replace", denied)
+        failed = node(state)
+    assert not failed["last_results"][0].ok
+    assert not list(ctx.workspace.root.glob(".aca-write-*"))
+    assert ctx.workspace.read("file") == ("old\nnew" if failure == "post" else "old")
+    if failure == "post":
+        assert failed["program_stop_reason"]
+    replay = node(state)["last_results"][0]
+    assert replay.ok == (failure != "replace")
+    assert ctx.workspace.read("file") == ("old" if failure == "replace" else "old\nnew")
+
+
+def test_atomic_write_rechecks_original_and_mode(ctx):
+    from agent.errors import SandboxViolation
+
+    file = ctx.workspace.write("a.txt", "initial")
+    with pytest.raises(SandboxViolation, match="changed"):
+        ctx.workspace.publish("a.txt", b"replaced", original=b"stale", check_original=True)
+    assert ctx.workspace.read("a.txt") == "initial"
+    mode = file.stat().st_mode
+    try:
+        file.chmod(0o444)
+        with pytest.raises(SandboxViolation):
+            ctx.workspace.write("a.txt", "bad")
+    finally:
+        file.chmod(mode)
+    assert ctx.workspace.read("a.txt") == "initial"
+    assert not list(ctx.workspace.root.glob(".aca-write-*"))

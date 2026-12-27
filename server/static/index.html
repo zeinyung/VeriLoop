@@ -83,6 +83,15 @@
           <span class="field-label">Workspace <span class="hint">optional</span></span>
           <input id="workspace" name="workspace" type="text" placeholder="./workspaces/scratch" />
         </label>
+        <label class="field field-narrow">
+          <span class="field-label">Strategy</span>
+          <select id="strategy" name="strategy">
+            <option value="legacy">Legacy</option>
+            <option value="react">ReAct</option>
+            <option value="plan_execute">Plan and Execute</option>
+            <option value="auto">Auto</option>
+          </select>
+        </label>
         <button class="primary-btn" type="submit" id="run-btn">
           <span class="btn-label">Start run</span>
         </button>
@@ -111,6 +120,7 @@
             <h2 class="panel-title">Plan</h2>
             <span class="muted small" id="plan-progress"></span>
           </div>
+          <p class="muted small" id="run-strategy"></p>
           <ol class="plan" id="plan"></ol>
 
           <h2 class="panel-title mt">This run</h2>

@@ -7,7 +7,7 @@ import json
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
@@ -22,6 +22,13 @@ from agent.llm.requests import request_payload
 from agent.types import ToolCall, Usage
 
 
+class RequestBudget(Protocol):
+    """Optional paid-request boundary, after final counting and before transport."""
+
+    def reserve(self, inputs: int, outputs: int) -> float: ...
+    def settle(self, usage: Usage) -> None: ...
+
+
 class DeepSeekClient:
     """复用聊天模型；API 重试交给集成包，避免叠加重试。"""
 
@@ -30,7 +37,10 @@ class DeepSeekClient:
         settings: Settings,
         client: Any | None = None,
         responses_client: httpx.Client | None = None,
+        *,
+        budget: RequestBudget | None = None,
     ) -> None:
+        self._budget = budget
         self.settings = settings
         self._injected = client
         self._responses_client = responses_client
@@ -87,14 +97,24 @@ class DeepSeekClient:
         )
         if tools:
             chat = chat.bind_tools(tools)
+        options = {}
+        if self._budget:
+            limit = self.settings.max_tokens if max_tokens is None else max_tokens
+            options["timeout"] = self._budget.reserve(measure["counted_input"], limit)
         try:
-            message = chat.invoke([SystemMessage(content=system), *messages])
+            message = chat.invoke([SystemMessage(content=system), *messages], **options)
         except Exception as exc:
             if _is_context_overflow(exc):
                 raise ProviderContextOverflow("provider rejected context capacity") from exc
             raise LLMError(f"{type(exc).__name__}: {exc}") from exc
         if not isinstance(message, AIMessage):
             raise LLMError("DeepSeek did not return an AIMessage")
+        usage = _usage_from(message, name, self.settings)
+        if self._budget:
+            raw = message.response_metadata.get("token_usage") or {}
+            if not message.usage_metadata and raw.get("completion_tokens") is None:
+                raise LLMError("missing Chat usage")
+            self._budget.settle(usage)
         if message.invalid_tool_calls:
             raise LLMError("DeepSeek returned malformed tool arguments; expected JSON objects")
         if any(not c.get("id") for c in message.tool_calls):
@@ -106,7 +126,7 @@ class DeepSeekClient:
                 for c in message.tool_calls
             ],
             stop_reason=str(message.response_metadata.get("finish_reason") or "stop"),
-            usage=_usage_from(message, name, self.settings),
+            usage=usage,
             message=message,
             context_measure=measure,
             duration_ms=int((time.perf_counter() - started) * 1000),
@@ -140,8 +160,11 @@ class DeepSeekClient:
                 self.settings.temperature if temperature is None else temperature
             )
         measure = self._verify_context(payload)
+        timeout = float(self.settings.llm_timeout)
+        if self._budget:
+            timeout = self._budget.reserve(measure["counted_input"], payload["max_output_tokens"])
         try:
-            body = self._post_response(payload)
+            body = self._post_response(payload, timeout)
         except httpx.HTTPStatusError as exc:
             if _is_context_overflow(exc):
                 raise ProviderContextOverflow("provider rejected context capacity") from exc
@@ -151,6 +174,11 @@ class DeepSeekClient:
         except (httpx.RequestError, ValueError, TypeError) as exc:
             raise LLMError(f"DeepSeek Responses API failed: {type(exc).__name__}: {exc}") from exc
 
+        usage = _usage_from_response(body, name, self.settings)
+        if self._budget:
+            if (body.get("usage") or {}).get("output_tokens") is None:
+                raise LLMError("missing Responses usage")
+            self._budget.settle(usage)
         status = str(body.get("status") or "")
         if status == "failed":
             error = body.get("error") or {}
@@ -165,12 +193,12 @@ class DeepSeekClient:
         return LLMResponse(
             text=_response_text(body),
             stop_reason=stop_reason,
-            usage=_usage_from_response(body, name, self.settings),
+            usage=usage,
             context_measure=measure,
             duration_ms=int((time.perf_counter() - started) * 1000),
         )
 
-    def _post_response(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post_response(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         url = self.settings.deepseek_base_url.rstrip("/") + "/responses"
         headers = {
             "Authorization": f"Bearer {self.settings.deepseek_api_key}",
@@ -180,7 +208,7 @@ class DeepSeekClient:
             response = self._responses_client.post(url, headers=headers, json=payload)
         else:
             transport = httpx.HTTPTransport(retries=self.settings.llm_max_retries)
-            with httpx.Client(timeout=self.settings.llm_timeout, transport=transport) as client:
+            with httpx.Client(timeout=timeout, transport=transport) as client:
                 response = client.post(url, headers=headers, json=payload)
         response.raise_for_status()
         body = response.json()

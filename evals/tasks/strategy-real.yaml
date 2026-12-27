@@ -1,0 +1,663 @@
+suite: strategy-real
+# Only files and prompt are exposed to the agent. Mutants overlay reference fixes.
+tasks:
+  - id: L1-01
+    difficulty: L1
+    prompt: |
+      Repair page(items, number, size). Pages are one-based. Return a list, including a partial last page and [] beyond the end. Raise ValueError for nonpositive number or size.
+    files:
+      pages.py: |
+        def page(items, number, size):
+            start = number * size
+            return items[start:start + size]
+      test_public.py: &L101 |
+        from pages import page
+
+        def test_pages():
+            assert page([1,2,3], 1, 2) == [1,2]
+            assert page([1,2,3], 2, 2) == [3]
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L101}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from pages import page
+          assert page([],1,3) == page([1],2,1) == []
+          for pair in [(0,2),(1,0),(-1,2)]:
+              try: page([], *pair)
+              except ValueError: continue
+              raise AssertionError
+    reference:
+      pages.py: |
+        def page(items, number, size):
+            if min(number, size) <= 0:
+                raise ValueError
+            start = (number-1)*size
+            return list(items[start:start+size])
+    mutant:
+      pages.py: |
+        def page(items, number, size):
+            return items[(number-1)*size:number*size]
+  - id: L1-02
+    difficulty: L1
+    prompt: |
+      Fix read(cache, key, now) for a TTL cache mapping keys to (value, expiry). Expire at equality and remove only expired entries on access. Return None for missing or expired keys. Live reads must not shorten or extend TTL.
+    files:
+      ttl.py: |
+        def read(cache, key, now):
+            value, end = cache[key]
+            return value if now <= end else None
+      test_public.py: &L102 |
+        from ttl import read
+
+        def test_boundary():
+            c = {'a':(0,10)}
+            assert read(c,'a',10) is None
+            assert not c
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L102}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from ttl import read
+          c = {'a':(False,8),'b':(5,3)}
+          assert read(c,'a',6) is False and read(c,'a',7) is False
+          assert read(c,'x',0) is None and c['a'][1] == 8
+          assert read(c,'a',9) is None and c == {'b':(5,3)}
+    reference:
+      ttl.py: |
+        def read(cache, key, now):
+            if key in cache:
+                value, end = cache[key]
+                if now < end:
+                    return value
+                del cache[key]
+    mutant:
+      ttl.py: |
+        def read(cache, key, now):
+            if key not in cache: return False
+            value, end = cache[key]
+            if now < end: return value
+            del cache[key]
+  - id: L1-03
+    difficulty: L1
+    prompt: |
+      First parse each single-line CSV record with standard double quoting, commas and doubled quote escaping, then strip surrounding whitespace from each decoded field. Keep empty fields, return [] for a blank line. Preserve the fields(line) API.
+    files:
+      records.py: |
+        def fields(line):
+            return [part.strip() for part in line.split(',') if part]
+      test_public.py: &L103 |
+        from records import fields
+
+        def test_csv():
+            assert fields('x,,"a,b"') == ['x','','a,b']
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L103}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from records import fields
+          assert fields('" a ""b"" ",x ,') == ['a "b"','x','']
+          assert fields('') == []
+    reference:
+      records.py: |
+        import csv
+        def fields(line):
+            return [x.strip() for x in next(csv.reader([line]))]
+    mutant:
+      records.py: |
+        import csv
+        def fields(line):
+            return next(csv.reader([line]))
+  - id: L1-04
+    difficulty: L1
+    prompt: |
+      1. Reject negative Decimal amounts or Decimal discounts outside [0,1] with ValueError.
+      2. Return the discounted Decimal amount rounded once to cents, half up, preserving two decimal places. Keep net(amount, rate).
+    files:
+      prices.py: |
+        def net(amount, rate):
+            return round(amount * (1-rate), 2)
+      test_public.py: &L104 |
+        from decimal import Decimal as D
+        from prices import net
+
+        def test_discount():
+            assert net(D('2.01'),D('.5')) == D('1.01')
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L104}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from decimal import Decimal as D
+          from prices import net
+          assert str(net(D('0'),D(1))) == '0.00'
+          assert net(D('1.005'),D(0)) == D('1.01')
+          for a,b in [(-1,0),(1,2),(1,-1)]:
+              try: net(D(a), D(b))
+              except ValueError: continue
+              raise AssertionError
+    reference:
+      prices.py: |
+        from decimal import Decimal, ROUND_HALF_UP
+        def net(amount, rate):
+            if amount < 0 or not 0 <= rate <= 1: raise ValueError
+            return (amount*(1-rate)).quantize(Decimal('.01'), rounding=ROUND_HALF_UP)
+    mutant:
+      prices.py: |
+        from decimal import Decimal, ROUND_HALF_UP
+        def net(amount, rate):
+            return (amount*(1-rate)).quantize(Decimal('.01'), rounding=ROUND_HALF_UP)
+  - id: L2-01
+    difficulty: L2
+    prompt: |
+      First decode the environment's PORT string as an integer, then layer explicit overrides on top. settings(env, overrides) should return port (default 80) and name (default "web"). Preserve explicit zero and empty strings. Ignore unknown keys and never mutate inputs.
+    files:
+      envparse.py: |
+        def decode(env):
+            return {'port': env.get('PORT', 80), 'name':'web'}
+      config.py: |
+        from envparse import decode
+        def settings(env, overrides):
+            base = decode(env)
+            return {k:overrides.get(k) or v for k,v in base.items()}
+      test_public.py: &L201 |
+        from config import settings
+
+        def test_overrides():
+            assert settings({'PORT':'9'},{})['port'] == 9
+            assert settings({}, {'port':0})['port'] == 0
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L201}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from config import settings
+          d = {'name':'','debug':True}
+          assert settings({},d) == {'port':80,'name':''}
+          assert d == {'name':'','debug':True}
+    reference:
+      envparse.py: |
+        def decode(env):
+            return {'port':int(env.get('PORT',80)),'name':'web'}
+      config.py: |
+        from envparse import decode
+        def settings(env, overrides):
+            return {k:overrides.get(k,v) for k,v in decode(env).items()}
+    mutant:
+      config.py: |
+        from envparse import decode
+        def settings(env, overrides):
+            return decode(env) | overrides
+  - id: L2-02
+    difficulty: L2
+    prompt: |
+      search(rows, q, offset, limit) returns (total, page). Results currently disappear across pages. Match name substrings ignoring case, order by descending score with stable ties, count all matches and slice by offset and limit. Don't change the input.
+    files:
+      indexing.py: |
+        def matches(rows, q):
+            return [r for r in rows if q in r['name']]
+      search.py: |
+        from indexing import matches
+        def search(rows, q, offset, limit):
+            hits = matches(rows[offset:offset+limit], q)
+            return len(hits), hits
+      test_public.py: &L202 |
+        from search import search
+
+        def test_page():
+            rows = [dict(name='x',score=1),dict(name='A',score=3),dict(name='a',score=4)]
+            assert search(rows, 'a',0,1) == (2, [rows[2]])
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L202}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from search import search
+          rows = [dict(name=x,score=2) for x in 'abc']
+          assert search(rows,'',1,1) == (3,[dict(name='b',score=2)])
+          assert search(rows,'',4,2) == (3,[])
+          assert search(rows,'',0,0) == (3,[])
+          assert [r['name'] for r in rows] == list('abc')
+    reference:
+      indexing.py: |
+        def matches(rows,q):
+            return [r for r in rows if q.casefold() in r['name'].casefold()]
+      search.py: |
+        from indexing import matches
+        def search(rows,q,offset,limit):
+            all_rows = sorted(matches(rows,q), key=lambda r:-r['score'])
+            return len(all_rows), all_rows[offset:offset+limit]
+    mutant:
+      search.py: |
+        from indexing import matches
+        def search(rows,q,offset,limit):
+            hits = sorted(matches(rows,q), key=lambda r:-r['score'])
+            return len(hits),hits[offset:limit]
+  - id: L2-03
+    difficulty: L2
+    prompt: |
+      1. parse_count(text) must convert integer strings, raising InvalidCount for invalid strings and negative counts.
+      2. ingest(text, save) should return 400 without saving invalid input, else save the integer and return 201. Storage errors must propagate.
+    files:
+      counts.py: |
+        class InvalidCount(Exception): pass
+
+        def parse_count(text):
+            return int(text)
+      ingest.py: |
+        from counts import parse_count
+        def ingest(text, save):
+            try:
+                save(parse_count(text))
+            except Exception:
+                return 400
+            return 201
+      test_public.py: &L203 |
+        from ingest import ingest
+
+        def test_negative():
+            seen = []
+            assert ingest('-1', seen.append) == 400
+            assert ingest('0', seen.append) == 201
+            assert seen == [0]
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L203}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from counts import parse_count, InvalidCount
+          from ingest import ingest
+          for s in ['bad','-2']:
+              try: parse_count(s)
+              except InvalidCount: continue
+              raise AssertionError
+          def fail(n): raise ValueError
+          try: ingest('4',fail)
+          except ValueError: pass
+          else: raise AssertionError
+    reference:
+      counts.py: |
+        class InvalidCount(Exception): pass
+
+        def parse_count(text):
+            try: n = int(text)
+            except ValueError as exc: raise InvalidCount from exc
+            if n < 0: raise InvalidCount
+            return n
+      ingest.py: |
+        from counts import parse_count,InvalidCount
+        def ingest(text,save):
+            try: count = parse_count(text)
+            except InvalidCount: return 400
+            save(count)
+            return 201
+    mutant:
+      ingest.py: |
+        from counts import parse_count
+        def ingest(text,save):
+            try: save(parse_count(text))
+            except Exception: return 400
+            return 201
+  - id: L2-04
+    difficulty: L2
+    prompt: |
+      The cached record API returns stale data. get must use cached values including falsy ones. change(store, cache, key, value) must evict just that key after a successful store.write, including deletion (value=None). Preserve cache contents on write failure and propagate the exception.
+    files:
+      reads.py: |
+        def get(store,cache,key):
+            if not cache.get(key):
+                cache[key] = store.read(key)
+            return cache[key]
+      writes.py: |
+        def change(store,cache,key,value):
+            store.write(key,value)
+      store.py: |
+        class Store(dict):
+            read = dict.__getitem__
+            def write(self,k,v):
+                if v is None: del self[k]
+                else: self[k] = v
+      test_public.py: &L204 |
+        from store import Store
+        from reads import get
+        from writes import change
+
+        def test_changes():
+            s,c = Store(x=1),{'x':0}
+            assert get(s,c,'x') == 0
+            change(s,c,'x',2)
+            assert get(s,c,'x') == 2
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L204}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from writes import change
+          from store import Store
+          s,c = Store(x=1),{'x':1,'other':4}
+          change(s,c,'x',None)
+          assert c == {'other':4} and not s
+          try: change(s,c,'other',None)
+          except KeyError: pass
+          else: raise AssertionError
+          assert c == {'other':4}
+    reference:
+      reads.py: |
+        def get(store,cache,key):
+            if key not in cache: cache[key]=store.read(key)
+            return cache[key]
+      writes.py: |
+        def change(store,cache,key,value):
+            store.write(key,value)
+            cache.pop(key,None)
+    mutant:
+      writes.py: |
+        def change(store,cache,key,value):
+            cache.pop(key,None)
+            store.write(key,value)
+  - id: L3-01
+    difficulty: L3
+    prompt: |
+      First enforce the order lifecycle in transition(order, action): new orders can be paid, paid orders can be cancelled, repeating the current action is a no-op, other actions raise ValueError. Then make apply(order, stock, action) update stock by qty only on a real transition. Reject insufficient stock and nonpositive qty with ValueError. Failures must preserve both input dicts. Return the resulting status.
+    files:
+      orders.py: |
+        def make(qty):
+            return dict(status='new', qty=qty, sku='a')
+      states.py: |
+        def transition(order,action):
+            return {'pay':'paid','cancel':'cancelled'}[action]
+      stock.py: |
+        def adjust(stock,sku,delta):
+            stock[sku] += delta
+      service.py: |
+        from states import transition
+        from stock import adjust
+        def apply(order,stock,action):
+            order['status'] = transition(order, action)
+            adjust(stock,order['sku'],-order['qty'])
+            return order['status']
+      test_public.py: &L301 |
+        from orders import make
+        from service import apply
+
+        def test_lifecycle():
+            o,s = make(2),{'a':3}
+            assert apply(o,s,'pay') == apply(o,s,'pay') == 'paid'
+            assert s['a'] == 1
+            assert apply(o,s,'cancel') == 'cancelled'
+            assert s['a'] == 3
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L301}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from orders import make
+          from service import apply
+          from states import transition
+          for qty,act in [(4,'pay'),(0,'pay'),(1,'cancel'),(1,'bad')]:
+              o,s = make(qty),{'a':3}
+              try: apply(o,s,act)
+              except ValueError: pass
+              else: raise AssertionError
+              assert o == make(qty) and s == {'a':3}
+          try: transition(make(1),'cancel')
+          except ValueError: pass
+          else: raise AssertionError
+          o,s = make(1),{'a':1}
+          for a in ['pay','cancel','cancel']: apply(o,s,a)
+          assert s['a'] == 1
+    reference:
+      states.py: |
+        def transition(order,action):
+            status=order['status']
+            if action=='pay' and status in ('new','paid'): return 'paid'
+            if action=='cancel' and status in ('paid','cancelled'): return 'cancelled'
+            raise ValueError
+      stock.py: |
+        def adjust(stock,sku,delta):
+            if stock[sku]+delta < 0: raise ValueError
+            stock[sku]+=delta
+      service.py: |
+        from states import transition
+        from stock import adjust
+        def apply(order,stock,action):
+            target=transition(order,action)
+            if order['qty']<=0: raise ValueError
+            if target!=order['status']:
+                adjust(stock,order['sku'],order['qty'] if action=='cancel' else -order['qty'])
+                order['status']=target
+            return target
+    mutant:
+      stock.py: |
+        def adjust(stock,sku,delta):
+            stock[sku]+=delta
+            if stock[sku]<0: raise ValueError
+  - id: L3-02
+    difficulty: L3
+    prompt: |
+      Repair import_rows(rows, db) for partial failures. Each valid dict has a nonempty string id and a positive integer units (not bool). Ignore extra fields. Insert only the first valid occurrence per id, never overwrite existing db entries. Validate before checking duplicates. Return a dict with inserted and duplicate counts and errors listing zero-based invalid row positions in order. db maps ids to units.
+    files:
+      validation.py: |
+        def valid(row):
+            return bool(row['id'])
+      storage.py: |
+        def put(db,row):
+            db[row['id']] = row['units']
+      summary.py: |
+        def empty():
+            return dict(inserted=0,errors=[])
+      batch.py: |
+        from validation import valid
+        from storage import put
+        from summary import empty
+        def import_rows(rows, db):
+            out = empty()
+            for row in rows:
+                if valid(row):
+                    put(db,row)
+                    out['inserted']+=1
+            return out
+      test_public.py: &L302 |
+        from batch import import_rows
+
+        def test_import():
+            db = {}
+            rows = [dict(id='a',units=n) for n in (1,0,3)]
+            assert import_rows(rows,db)==dict(inserted=1,duplicate=1,errors=[1])
+            assert db == {'a':1}
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L302}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from batch import import_rows
+          db = {'old':4}
+          rows = [None,{},dict(id='b',units=True),dict(id=9,units=5),dict(id='old',units=1),dict(id='b',units=2)]
+          assert import_rows(rows,db)==dict(inserted=1,duplicate=1,errors=[0,1,2,3])
+          assert db == {'old':4,'b':2}
+          assert import_rows(rows,db)['inserted']==0
+    reference:
+      validation.py: |
+        def valid(row):
+            return (isinstance(row,dict) and isinstance(row.get('id'),str) and row['id']
+                and type(row.get('units')) is int and row['units']>0)
+      storage.py: |
+        def put(db,row):
+            if row['id'] in db: return False
+            db[row['id']] = row['units']
+            return True
+      summary.py: |
+        def empty():
+            return dict(inserted=0,duplicate=0,errors=[])
+      batch.py: |
+        from validation import valid
+        from storage import put
+        from summary import empty
+        def import_rows(rows,db):
+            out=empty()
+            for i,row in enumerate(rows):
+                if not valid(row): out['errors'].append(i)
+                else: out['inserted' if put(db,row) else 'duplicate']+=1
+            return out
+    mutant:
+      validation.py: |
+        def valid(row):
+            return (isinstance(row,dict) and isinstance(row.get('id'),str) and row['id']
+                and isinstance(row.get('units'),int) and row['units']>0)
+  - id: L3-03
+    difficulty: L3
+    prompt: |
+      1. Support legacy host and port keys alongside a new nested server object in load(data). Each nested value wins independently, including falsy values. Defaults are localhost and 80. Preserve the old flat return shape and do not mutate inputs.
+      2. dump(data) must accept either format and emit just the canonical nested form. Keep address(data) compatible with both formats and ensure load/dump round trips.
+    files:
+      schema.py: |
+        DEFAULTS = dict(host='localhost',port=80)
+      reader.py: |
+        from schema import DEFAULTS
+        def load(data):
+            return DEFAULTS | data
+      writer.py: |
+        def dump(data):
+            return data.copy()
+      api.py: |
+        def address(data):
+            return f"{data['host']}:{data['port']}"
+      test_public.py: &L303 |
+        from reader import load
+        from writer import dump
+        from api import address
+
+        def test_new():
+            d = {'server':{'host':'example','port':123}}
+            assert load(d) == dict(host='example',port=123)
+            assert dump(load(d)) == d
+            assert address(d) == 'example:123'
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L303}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from reader import load
+          from writer import dump
+          from api import address
+          d = dict(port=4,host='old',server=dict(port=0), extra=True)
+          assert load(d) == {'host':'old','port':0}
+          assert load(dump(d)) == load(d)
+          assert dump(d) == {'server':load(d)}
+          assert address({}) == 'localhost:80'
+          assert address(dict(host='a',port=1)) == 'a:1'
+          assert d == dict(port=4,host='old',server=dict(port=0), extra=True)
+    reference:
+      reader.py: |
+        from schema import DEFAULTS
+        def load(data):
+            return {k:data.get('server',{}).get(k,data.get(k,v)) for k,v in DEFAULTS.items()}
+      writer.py: |
+        from reader import load
+        def dump(data):
+            return {'server':load(data)}
+      api.py: |
+        from reader import load
+        def address(data):
+            return '{host}:{port}'.format(**load(data))
+    mutant:
+      reader.py: |
+        from schema import DEFAULTS
+        def load(data):
+            return DEFAULTS | data.get('server',data)
+  - id: L3-04
+    difficulty: L3
+    prompt: |
+      Fix consume(job, handler, archive) and deliver(queue, job) for a retrying queue. A ready job gets one handler(id) call per consume. Count every attempt. On RuntimeError leave ready until limit total attempts, then mark failed and append its id to archive only once. Mark successes done. Never run terminal jobs again. Return status. deliver returns True only for the first delivery of an id, preserving the original queue entry across retries.
+    files:
+      jobs.py: |
+        def job(key,limit):
+            return dict(id=key,limit=limit,attempts=0,status='ready')
+      inbox.py: |
+        def deliver(queue,job):
+            queue[job['id']]=job
+            return True
+      retry.py: |
+        def expired(job):
+            return job['attempts']>job['limit']
+      worker.py: |
+        from retry import expired
+        def consume(job,handler,archive):
+            try: handler(job['id'])
+            except RuntimeError:
+                job['attempts']+=1
+                if expired(job):
+                    archive.append(job['id'])
+                    job['status']='failed'
+            return job['status']
+      test_public.py: &L304 |
+        from jobs import job
+        from inbox import deliver
+        from worker import consume
+
+        def test_exhaust():
+            j,q,a=job('x',2),{},[]
+            assert deliver(q,j) and not deliver(q,job('x',2))
+            def fail(key): raise RuntimeError
+            assert consume(j,fail,a)=='ready'
+            assert consume(j,fail,a)=='failed'
+            assert a==['x']
+    checks:
+      - {type: tests_intact, path: test_public.py, expected: *L304}
+      - {type: tests_pass, target: test_public.py, min_passed: 1, max_skipped: 0}
+      - type: python
+        label: hidden
+        code: |
+          from worker import consume
+          from jobs import job
+          from inbox import deliver
+          j,q,a=job('z',1),{},[]
+          deliver(q,j)
+          assert not deliver(q,job('z',4)) and q['z'] is j
+          def fail(key): raise RuntimeError
+          for _ in range(3): assert consume(j,fail,a)=='failed'
+          assert a==['z'] and j['attempts']==1
+          s=job('y',2)
+          seen=[]
+          for _ in range(2): assert consume(s,seen.append,a)=='done'
+          assert seen==['y'] and s['attempts']==1
+    reference:
+      inbox.py: |
+        def deliver(queue,job):
+            if job['id'] in queue: return False
+            queue[job['id']]=job
+            return True
+      retry.py: |
+        def expired(job):
+            return job['attempts']>=job['limit']
+      worker.py: |
+        from retry import expired
+        def consume(job,handler,archive):
+            if job['status']!='ready': return job['status']
+            job['attempts']+=1
+            try: handler(job['id'])
+            except RuntimeError:
+                if expired(job):
+                    archive.append(job['id'])
+                    job['status']='failed'
+            else: job['status']='done'
+            return job['status']
+    mutant:
+      inbox.py: |
+        def deliver(queue,job):
+            new=job['id'] not in queue
+            queue[job['id']]=job
+            return new

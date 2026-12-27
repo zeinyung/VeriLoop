@@ -184,7 +184,12 @@ def test_workspace_and_index_paths_are_confined(client, tmp_path, monkeypatch):
 
     started: list[tuple[str, str | None, str | None]] = []
 
-    def fake_start(task: str, workspace: str | None, project: str | None = None):
+    def fake_start(
+        task: str, workspace: str | None, project: str | None = None, *, delivery_kind: str,
+        strategy: str,
+    ):
+        assert delivery_kind == "read_only"
+        assert strategy == "react"
         started.append((task, workspace, project))
         return type(
             "Record", (), {"id": "run_test", "status": type("Status", (), {"value": "queued"})()}
@@ -192,7 +197,8 @@ def test_workspace_and_index_paths_are_confined(client, tmp_path, monkeypatch):
 
     monkeypatch.setattr(app.state.runs, "start", fake_start)
     valid = client.post("/api/runs", json={**payload, "workspace": str(root),
-                                           "project": "aca"},
+                                           "project": "aca", "delivery_kind": "read_only",
+                                           "strategy": "react"},
                         headers=_auth())
     assert valid.status_code == 202
     assert started == [(payload["task"], str(root.resolve()), "aca")]

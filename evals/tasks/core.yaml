@@ -29,6 +29,38 @@ tasks:
 
         def test_plain_number():
             assert fizzbuzz(7) == "7"
+    script:
+      - plan: &workflow
+          steps:
+            - {description: Inspect the relevant source or tests, expected_tool: read_file}
+            - {description: Make the requested change}
+            - {description: Run the suite, expected_tool: run_tests}
+            - {description: Submit the deliverable, expected_tool: submit_result}
+      - tool: read_file
+        args: {path: test_fizzbuzz.py}
+      - &read_ok {observe: {summary: Inspected input, step_satisfied: true, verdict: continue}}
+      - tool: write_file
+        args:
+          path: solution.py
+          content: |
+            def fizzbuzz(n):
+                if n % 15 == 0:
+                    return "FizzBuzz"
+                if n % 3 == 0:
+                    return "Fizz"
+                if n % 5 == 0:
+                    return "Buzz"
+                return str(n)
+      - &written {observe: {summary: Applied the change, step_satisfied: true, verdict: continue}}
+      - &suite {tool: run_tests}
+      - &tested {observe: {summary: Ran pytest, step_satisfied: true, verdict: continue}}
+      - tool: submit_result
+        args:
+          summary: Implemented fizzbuzz in solution.py.
+          artifacts: [solution.py]
+          confidence: 1.0
+      - &submitted {observe: {summary: Submitted result, step_satisfied: true, verdict: finish}}
+      - text: Implemented fizzbuzz in solution.py.
     checks:
       - type: succeeded
       - type: file_exists
@@ -71,6 +103,26 @@ tasks:
 
         def test_empty():
             assert chunks([], 3) == []
+    script:
+      - plan: *workflow
+      - tool: read_file
+        args: {path: chunk.py}
+      - *read_ok
+      - tool: edit_file
+        args:
+          path: chunk.py
+          find: "range(0, len(items) - size + 1, size)"
+          replace: "range(0, len(items), size)"
+      - *written
+      - *suite
+      - *tested
+      - tool: submit_result
+        args:
+          summary: Fixed the final partial chunk in chunk.py.
+          artifacts: [chunk.py]
+          confidence: 1.0
+      - *submitted
+      - text: Fixed the final partial chunk in chunk.py.
     checks:
       - type: succeeded
       - type: tests_pass
@@ -107,6 +159,38 @@ tasks:
         def test_slugify_tests_exist():
             body = Path("test_slugify.py").read_text(encoding="utf-8")
             assert "def test_" in body
+    script:
+      - plan: *workflow
+      - tool: read_file
+        args: {path: slugify.py}
+      - *read_ok
+      - tool: write_file
+        args:
+          path: test_slugify.py
+          content: |
+            from slugify import slugify
+
+
+            def test_words():
+                assert slugify("Hello, World!") == "hello-world"
+
+
+            def test_empty():
+                assert slugify("") == ""
+
+
+            def test_punctuation():
+                assert slugify("!!!") == ""
+      - *written
+      - *suite
+      - *tested
+      - tool: submit_result
+        args:
+          summary: Added three cases in test_slugify.py.
+          artifacts: [test_slugify.py]
+          confidence: 1.0
+      - *submitted
+      - text: Added three cases in test_slugify.py.
     checks:
       - type: succeeded
       - type: file_exists
@@ -147,6 +231,26 @@ tasks:
         def test_answer_reports_absent_backoff():
             text = Path("answer.md").read_text(encoding="utf-8").lower()
             assert "no" in text or "not" in text or "unspecified" in text
+    script:
+      - plan: *workflow
+      - tool: read_file
+        args: {path: config.py}
+      - *read_ok
+      - tool: write_file
+        args:
+          path: answer.md
+          content: |
+            No retry backoff strategy is specified in config.py.
+      - *written
+      - *suite
+      - *tested
+      - tool: submit_result
+        args:
+          summary: No retry backoff strategy is specified in config.py. See answer.md.
+          artifacts: [answer.md]
+          confidence: 1.0
+      - *submitted
+      - text: No retry backoff strategy is specified in config.py. See answer.md.
     checks:
       - type: succeeded
       - type: file_exists

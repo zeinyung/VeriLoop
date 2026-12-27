@@ -7,13 +7,14 @@ LangGraph 将同一个字典交给每个节点，并合并各节点的返回值�
 
 from __future__ import annotations
 
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, NotRequired, TypedDict
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
 from agent.checks import CheckOutcome, ProposedCheck, ReviewRecord
 from agent.graph.replan_policy import ReplanTrigger
+from agent.graph.strategy import ActiveStrategy, select_strategy
 from agent.graph.verification_types import (
     CheckSpec,
     CompletionDecision,
@@ -52,6 +53,17 @@ class CachedRecovery(TypedDict):
     decision: RecoveryDecision
     reason: str
     give_up_suggested: bool
+    context_digest: NotRequired[str]
+    judged_round: NotRequired[int]
+    plan_request: NotRequired[dict[str, Any]]
+
+
+class SelfTest(TypedDict):
+    """Last snapshot credited for exploration, never a VerificationResult."""
+
+    version: int
+    digest: str
+    passed: bool
 
 
 class AgentState(TypedDict, total=False):
@@ -93,6 +105,19 @@ class AgentState(TypedDict, total=False):
     submission: dict[str, Any] | None
     required_checks: list[CheckSpec]
     trusted_run: dict[str, Any]
+    active_strategy: ActiveStrategy
+    strategy_switch_count: int
+    strategy_reason: str
+    pending_upgrade: str | None
+    upgrade_request: dict[str, Any] | None
+    last_upgrade_decision: dict[str, Any]
+    step_request: dict[str, Any] | None
+    step_review: dict[str, Any]
+    review_feedback: str
+    switch_announced: bool
+    acceptance_criteria: dict[str, str]
+    rejected_proposal: str | None
+    proposal_feedback: str | None
     proposed_checks: list[ProposedCheck]
     confirmed_checks: list[ProposedCheck]
     confirmed_checks_digest: str | None
@@ -104,6 +129,9 @@ class AgentState(TypedDict, total=False):
     recovery_decision: RecoveryDecision | None
     recovery_judgements: list[str]
     progress: ProgressSignal
+    self_test: SelfTest | None
+    rejected_submission_version: int | None
+    progress_read_fingerprints: list[str]
     progress_round: int
     progress_step_id: str | None
     progress_evidence_ids: list[str]
@@ -111,8 +139,14 @@ class AgentState(TypedDict, total=False):
     diagnostic_signatures: list[str]
     consecutive_failures: dict[str, int]
     failure_history: list[FailureRecord]
+    open_failures: dict[str, dict[str, Any]]
+    exploration_facts: list[str]
+    exploration_used: int
+    verification_grace_round: int
+    credited_self_test: bool
     failure_streaks: dict[str, FailureStreak]
     call_attempts: dict[str, int]
+    recovery_scope_version: int
     recovery_epoch: int
     recovery_window: RecoveryWindow | None
     last_failure_signature: str
@@ -158,7 +192,18 @@ def initial_state(
     *,
     trusted_run: dict[str, Any] | None = None,
 ) -> AgentState:
+    active: ActiveStrategy
+    if (trusted_run or {}).get("strategy_version") == 2:
+        active, reason = "react", "default_react"
+    else:
+        active, reason = select_strategy(
+            task, (trusted_run or {}).get("requested_strategy", "legacy")
+        )
     return AgentState(
+        active_strategy=active,
+        strategy_switch_count=0,
+        strategy_reason=reason,
+        pending_upgrade=None,
         run_id=run_id,
         task=task,
         context="",
@@ -200,6 +245,7 @@ def initial_state(
         recovery_decision=None,
         recovery_judgements=[],
         progress=ProgressSignal(),
+        progress_read_fingerprints=[],
         progress_round=0,
         progress_step_id=None,
         progress_evidence_ids=[],
@@ -209,6 +255,7 @@ def initial_state(
         failure_history=[],
         failure_streaks={},
         call_attempts={},
+        recovery_scope_version=2,
         recovery_epoch=0,
         recovery_window=None,
         last_failure_signature="",
@@ -278,6 +325,10 @@ def as_dict(state: AgentState) -> dict[str, Any]:
     return {
         "run_id": state.get("run_id"),
         "task": state.get("task"),
+        "requested_strategy": state.get("trusted_run", {}).get("requested_strategy", "legacy"),
+        "active_strategy": state.get("active_strategy", "legacy"),
+        "strategy_switch_count": state.get("strategy_switch_count", 0),
+        "strategy_reason": state.get("strategy_reason", "manual"),
         "status": getattr(state.get("status"), "value", state.get("status")),
         "iterations": state.get("iterations", 0),
         "replans": state.get("replans", 0),
@@ -321,6 +372,7 @@ def as_dict(state: AgentState) -> dict[str, Any]:
         "recovery_decision": getattr(state.get("recovery_decision"), "value", None),
         "recovery_judgements": state.get("recovery_judgements", []),
         "progress": state.get("progress", ProgressSignal()).model_dump(mode="json"),
+        "progress_read_fingerprints": state.get("progress_read_fingerprints", []),
         "progress_round": state.get("progress_round", 0),
         "progress_step_id": state.get("progress_step_id"),
         "progress_evidence_ids": state.get("progress_evidence_ids", []),
@@ -339,6 +391,7 @@ def as_dict(state: AgentState) -> dict[str, Any]:
             for key, item in state.get("failure_streaks", {}).items()
         },
         "call_attempts": state.get("call_attempts", {}),
+        "recovery_scope_version": state.get("recovery_scope_version", 1),
         "recovery_epoch": state.get("recovery_epoch", 0),
         "recovery_window": (
             (

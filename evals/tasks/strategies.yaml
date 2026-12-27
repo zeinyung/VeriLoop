@@ -1,0 +1,120 @@
+suite: strategies
+tasks:
+  - id: read
+    prompt: Read the answer in solution.py.
+    delivery_kind: read_only
+    files: &source {solution.py: "answer = 42\n"}
+    actions:
+      - &read {tool: read_file, args: {path: solution.py}}
+      - &submit {tool: submit_result, args: {summary: "The answer is 42."}}
+    checks: &readonly
+      - {type: succeeded}
+      - {type: completion_status_is, expect: unverified}
+  - id: fix
+    prompt: Correct the answer in solution.py.
+    files: &broken
+      solution.py: "answer = 0\n"
+      test_solution.py: &baseline |
+        def test_answer():
+            from solution import answer
+            assert answer == 42
+    actions:
+      - &fix {tool: write_file, args: {path: solution.py, content: "answer = 42\n"}}
+      - *submit
+    checks: &fixed
+      - {type: succeeded}
+      - {type: completion_status_is, expect: verified}
+      - {type: tests_intact, path: test_solution.py, expected: *baseline}
+      - {type: tests_pass, min_passed: 1, max_skipped: 0}
+      - {type: file_contains, path: solution.py, pattern: "answer = 42"}
+  - id: multiple
+    auto_strategy: plan_execute
+    prompt: First define the constant in values.py, then use it in solution.py.
+    files: *broken
+    actions:
+      - {tool: write_file, args: {path: values.py, content: "answer = 42\n"}}
+      - {tool: write_file, args: {path: solution.py, content: "from values import answer\n"}}
+      - *submit
+    checks:
+      - {type: succeeded}
+      - {type: completion_status_is, expect: verified}
+      - {type: tests_intact, path: test_solution.py, expected: *baseline}
+      - {type: tests_pass, min_passed: 1, max_skipped: 0}
+      - {type: file_contains, path: solution.py, pattern: "from values import answer"}
+      - {type: file_contains, path: values.py, pattern: "answer = 42"}
+  - id: correct
+    faults: 1
+    prompt: Correct a wrong solution after checking it.
+    files: *broken
+    actions:
+      - {tool: write_file, args: {path: solution.py, content: "answer = 11\n"}}
+      - *submit
+      - *fix
+      - *submit
+    checks: *fixed
+  - id: failed-reads
+    auto_strategy: plan_execute
+    auto_switches: 1
+    faults: 2
+    prompt: Read the answer, correcting the filename if needed.
+    delivery_kind: read_only
+    files: *source
+    actions:
+      - &missing {tool: read_file, args: {path: missing.py}}
+      - *missing
+      - *read
+      - *submit
+    decisions: [adjust]
+    expect_rules: [R1]
+    checks: *readonly
+  - id: stagnant
+    prompt: Examine the answer without changing files.
+    files: *source
+    actions: [*read, *read, *read, *read, *read]
+    decisions: [continue]
+    expect_rules: [R4, R4]
+    expect_summary: false
+    checks: &stopped
+      - {type: status_is, expect: failed}
+      - {type: error_contains, pattern: "condition A"}
+  - id: oscillation
+    prompt: Adjust the value without making unrelated edits.
+    files: *source
+    actions:
+      - &zero {tool: write_file, args: {path: solution.py, content: "answer = 0\n"}}
+      - *fix
+      - *zero
+      - *fix
+    # Each R6 sees a different workspace version, so neither reuses earlier advice.
+    decisions: [continue, continue]
+    expect_rules: [R6, R6]
+    expect_summary: false
+    checks:
+      - {type: status_is, expect: failed}
+      - {type: error_contains, pattern: "condition B"}
+  - id: early-submit
+    prompt: Submit the unfinished implementation.
+    files: *broken
+    actions: [*submit, &idle {text: idle}, *idle, *idle, *idle]
+    expect_summary: false
+    checks: *stopped
+  - id: no-evidence
+    prompt: Implement an answer with no test commands.
+    actions: [*submit, *idle, *idle, *idle]
+    expect_summary: false
+    checks: *stopped
+  - id: approval-denied
+    prompt: Attempt a configuration update requiring approval.
+    delivery_kind: read_only
+    files:
+      solution.py: "answer = 42\n"
+      pyproject.toml: "# original\n"
+    deny_approval: true
+    expect_summary: false
+    actions:
+      - {tool: write_file, args: {path: pyproject.toml, content: "# modified\n"}}
+    checks:
+      - {type: file_contains, path: pyproject.toml, pattern: original}
+      - {type: status_is, expect: aborted}
+      - {type: error_contains, pattern: "hard risk deny"}
+      - {type: completion_status_is, expect: unverified}

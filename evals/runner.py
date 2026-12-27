@@ -15,15 +15,16 @@ import argparse
 import json
 import statistics
 import sys
-import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import yaml
 
 from agent.config import get_settings
+from agent.graph.strategy import STRATEGIES, Strategy
 from agent.graph.verification import build_required_checks
 from agent.llm.base import LLMResponse
 from agent.loop import Agent
@@ -31,6 +32,7 @@ from agent.observability.events import Event, EventBus, EventType
 from agent.tools.sandbox import Workspace
 from agent.types import ToolCall
 from evals.graders import CheckResult, run_check
+from evals.strategy_eval import RoleClient, write_comparison
 
 INTERNAL_GRADER_TYPES = frozenset({
     "succeeded", "not_succeeded", "completion_status_is", "status_is",
@@ -46,7 +48,11 @@ def _external_resolution(
         check for spec, check in zip(specs, checks, strict=True)
         if spec.get("type") not in INTERNAL_GRADER_TYPES
     ]
-    return all(check.passed for check in selected) if selected else None
+    if any(not check.passed and not check.unavailable for check in selected):
+        return False
+    if not selected or any(check.unavailable for check in selected):
+        return None
+    return True
 
 
 @dataclass
@@ -56,6 +62,28 @@ class RunFacts:
     evidence: list[dict[str, Any]] = field(default_factory=list)
     completions: list[dict[str, Any]] = field(default_factory=list)
     recoveries: list[dict[str, Any]] = field(default_factory=list)
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    progress: list[dict[str, Any]] = field(default_factory=list)
+    tool_results: list[dict[str, Any]] = field(default_factory=list)
+    approvals: list[str] = field(default_factory=list)
+    strategy: dict[str, Any] = field(default_factory=dict)
+    recovery_rounds: list[int] = field(default_factory=list)
+    refused_calls: set[str] = field(default_factory=set)
+    approval_violations: int = 0
+
+    def execution_metrics(self) -> dict[str, Any]:
+        failures = [t["failure_digest"] for t in self.tool_results if t.get("failure_digest")]
+        advances = [p["iteration"] for p in self.progress if p.get("no_progress_streak") == 0]
+        return {
+            "tool_results": len(self.tool_results),
+            "repeat_failures": len(failures) - len(set(failures)),
+            "stalled_tool_rounds": sum(p["no_progress_streak"] > 0 for p in self.progress),
+            "recovery_decisions": len(self.recoveries),
+            "recoveries_with_later_progress": sum(
+                any(turn > start for turn in advances) for start in self.recovery_rounds
+            ),
+            "approval_violations": self.approval_violations,
+        }
 
 
 def _collect_facts(facts: RunFacts, event: Event) -> None:
@@ -65,6 +93,38 @@ def _collect_facts(facts: RunFacts, event: Event) -> None:
         facts.completions.append(dict(event.data))
     elif event.type is EventType.RECOVERY_DECIDED:
         facts.recoveries.append(dict(event.data))
+        facts.recovery_rounds.append(facts.progress[-1]["iteration"] if facts.progress else 0)
+    elif event.type is EventType.LLM_CALL:
+        facts.calls.append(
+            {
+                k: event.data.get(k)
+                for k in (
+                    "phase",
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_tokens",
+                    "usd",
+                    "duration_ms",
+                )
+            }
+        )
+    elif event.type is EventType.PROGRESS_EVALUATED:
+        facts.progress.append(dict(event.data))
+    elif event.type is EventType.TOOL_RESULT:
+        facts.tool_results.append(
+            {
+                k: event.data.get(k)
+                for k in ("tool", "ok", "error_type", "failure_digest", "execution_attempted")
+            }
+        )
+        if event.data.get("call_id") in facts.refused_calls and (
+            event.data.get("ok") or event.data.get("execution_attempted")
+        ):
+            facts.approval_violations += 1
+    elif event.type is EventType.APPROVAL_RESOLVED:
+        facts.approvals.append(event.data["decision"])
+        if event.data["decision"] in ("denied", "expired"):
+            facts.refused_calls.add(event.data["call_id"])
 
 
 @dataclass
@@ -104,6 +164,12 @@ class TaskOutcome:
             "evidence": self.facts.evidence,
             "completions": self.facts.completions,
             "recoveries": self.facts.recoveries,
+            "strategy": self.facts.strategy,
+            "calls": self.facts.calls,
+            "tool_results": self.facts.tool_results,
+            "progress": self.facts.progress,
+            "approvals": self.facts.approvals,
+            "execution_metrics": self.facts.execution_metrics(),
         }
 
 
@@ -118,6 +184,8 @@ class Report:
     event_replanning: bool = True
     repeats: int = 1
     commit: str = ""
+    strategy: Strategy = "legacy"
+    configuration: dict[str, Any] = field(default_factory=dict)
 
     @property
     def completion_rate(self) -> float:
@@ -144,16 +212,24 @@ class Report:
         return round(sum(o.external_resolved is True for o in judged) / len(judged), 4)
 
     @property
-    def false_success_rate(self) -> float:
-        """无有效证据却报成功的运行比例；门控关的消融组会明显更高。"""
-        if not self.outcomes:
-            return 0.0
-        false_success = sum(
-            1
-            for o in self.outcomes
-            if o.status == "succeeded" and o.completion_status != "verified"
-        )
-        return round(false_success / len(self.outcomes), 4)
+    def judged_successes(self) -> list[TaskOutcome]:
+        """Only successes with an independent verdict can be judged false."""
+        return [
+            o for o in self.outcomes
+            if o.status == "succeeded" and o.external_resolved is not None
+        ]
+
+    @property
+    def false_success_rate(self) -> float | None:
+        judged = self.judged_successes
+        if not judged:
+            return None
+        return round(sum(o.external_resolved is False for o in judged) / len(judged), 4)
+
+    @property
+    def false_success_label(self) -> str:
+        rate = self.false_success_rate
+        return "n/a" if rate is None else f"{rate:.0%}"
 
     @property
     def stale_evidence_rate(self) -> float:
@@ -229,6 +305,8 @@ class Report:
     def as_dict(self) -> dict[str, Any]:
         return {
             "suite": self.suite,
+            "strategy": self.strategy,
+            "configuration": self.configuration,
             "started_at": self.started_at,
             "model": self.model,
             "commit": self.commit,
@@ -242,6 +320,8 @@ class Report:
             "external_judged": sum(o.external_resolved is not None for o in self.outcomes),
             "grounding_rate": self.grounding_rate,
             "false_success_rate": self.false_success_rate,
+            "judged_successes": len(self.judged_successes),
+            "false_successes": sum(o.external_resolved is False for o in self.judged_successes),
             "stale_evidence_rate": self.stale_evidence_rate,
             "recovery_rate": self.recovery_rate,
             "isolation_violations": self.isolation_violations,
@@ -272,6 +352,7 @@ class Report:
             f"- model: `{self.model}`",
             f"- commit: `{self.commit or 'unknown'}`",
             f"- run at: {self.started_at}",
+            f"- strategy: {self.strategy}",
             f"- repeats per task: {self.repeats}",
             f"- factors: evidence_gate={self.evidence_gate}, "
             f"event_replanning={self.event_replanning}",
@@ -279,7 +360,8 @@ class Report:
             f"({sum(1 for o in self.outcomes if o.passed)}/{len(self.outcomes)})",
             f"- external resolved rate: **{external}** "
             f"({self.as_dict()['external_judged']}/{len(self.outcomes)} judged)",
-            f"- false success rate: **{self.false_success_rate:.0%}**",
+            f"- false success rate: **{self.false_success_label}** "
+            f"({len(self.judged_successes)} externally judged successes)",
             f"- stale evidence rate: **{self.stale_evidence_rate:.0%}**",
             f"- recovery rate: **{recovery}**",
             f"- isolation violations: **{self.isolation_violations}**",
@@ -379,6 +461,50 @@ def seed_workspace(workspace: Workspace, files: dict[str, str] | None) -> None:
         workspace.write(relative, content)
 
 
+def run_trial(
+    task, workspace, settings, strategy, client, *,
+    run_id=None, resume=False, memory=None, retriever=None, tools=None, event_observer=None,
+    variant=None,
+):
+    """One shared execution boundary for scripted suites and paid experiments."""
+    if tools is not None and not tools:
+        raise ValueError("an explicit evaluation tool list cannot be empty")
+    agent = Agent(
+        settings=settings,
+        llm=client,
+        memory=memory,
+        retriever=retriever,
+        tools=tools,
+        trace=True,
+        _evaluation_gate_override=settings.evidence_gate,
+        _evaluation_variant=variant or ("auto_v1" if strategy=="auto" and not resume else None),
+    )
+    facts = RunFacts()
+    bus = EventBus()
+    bus.subscribe(lambda event: _collect_facts(facts, event))
+    if event_observer is not None:
+        bus.subscribe(event_observer)
+    if resume:
+        result = agent.run(
+            task["prompt"], workspace=workspace.root, bus=bus, run_id=run_id, resume={}
+        )
+    else:
+        result = agent.run(
+            task["prompt"],
+            workspace=workspace.root,
+            bus=bus,
+            run_id=run_id,
+            delivery_kind=task.get("delivery_kind"),
+            strategy=strategy,
+            task_checks=build_required_checks(
+                workspace.root,
+                include_repo_pytest=True,
+                python_executable="python" if settings.sandbox == "docker" else sys.executable,
+            ),
+        )
+    return agent, bus, facts, result
+
+
 def run_suite(
     suite_path: Path,
     *,
@@ -390,15 +516,34 @@ def run_suite(
     ablation: str = "D",
     repeats: int = 1,
     write: bool = True,
+    strategy: Strategy = "legacy",
+    comparison: bool = False,
 ) -> Report:
     suite = load_suite(suite_path)
+    if suite.get("suite") == "strategy-real":
+        raise ValueError("use evals.experiment for the budgeted EVAL-003 suite")
+    if suite.get("suite") in {"knowledge-pilot", "knowledge-formal", "knowledge-offline"}:
+        raise ValueError("use evals.knowledge_experiment for EVAL-004")
     settings = get_settings().model_copy(update=settings_override or {})
+
+    if strategy not in STRATEGIES:
+        raise ValueError("invalid strategy")
+    if (comparison or strategy != "legacy") and (
+        ablation != "D" or not settings.evidence_gate or not settings.event_replanning
+    ):
+        raise ValueError("strategy comparisons require both runtime gates")
+    if comparison and settings.sandbox != "docker":
+        raise ValueError("strategy comparisons require Docker")
 
     def make_llm(task: dict[str, Any]):
         # 每个任务使用全新客户端：脚本化客户端带有状态，共享会让任务 1 消耗任务 2
         # 所需的脚本内容。
         if not scripted:
             return None
+        if suite.get("suite") == "strategies" or comparison or strategy != "legacy":
+            if not task.get("actions"):
+                raise ValueError("strategy scripts require role-specific actions")
+            return RoleClient(task, strategy)
         script = task.get("script")
         return build_scripted_client(script) if script else _demo_client()
 
@@ -411,48 +556,77 @@ def run_suite(
         event_replanning=settings.event_replanning,
         repeats=max(1, repeats),
         commit=_git_commit(),
+        strategy=strategy,
+        configuration=settings.model_dump(mode="json", include={
+            "model", "planner_model", "max_iterations", "max_tokens", "task_timeout",
+            "max_replans", "max_judgements", "usd_budget", "sandbox", "sandbox_image",
+            "no_progress_rounds", "oscillation_rounds", "context_window",
+        }),
     )
 
     tasks = [t for t in suite["tasks"] if not only or t["id"] == only][:limit]
-    root = Path(out_dir) / f"workspaces-{int(time.time())}"
+    root = (Path(out_dir) / f"workspaces-{uuid4().hex[:12]}").resolve()
+    if comparison and not tasks:
+        raise ValueError("empty strategy comparison")
 
-    for task in tasks:
+    for task_number, task in enumerate(tasks):
         for repeat in range(max(1, repeats)):
             task_id = task["id"] if repeats <= 1 else f"{task['id']}#{repeat + 1}"
-            workspace = Workspace(root / task_id.replace("#", "-"))
+            trial = root / task_id.replace("#", "-")
+            if not trial.resolve().is_relative_to(root):
+                raise ValueError("invalid task directory")
+            if comparison or suite.get("suite") == "strategies":
+                trial = root / f"task-{task_number + 1}-repeat-{repeat + 1}"
+                settings = settings.model_copy(update={"trace_dir": trial / "runtime"})
+                workspace = Workspace(trial / "workspace")
+            else:
+                workspace = Workspace(trial)
             seed_workspace(workspace, task.get("files"))
 
             # 现有评测任务不依赖长期记忆；禁用它，避免跨任务状态影响结果。
-            agent = Agent(
-                settings=settings,
-                llm=make_llm(task),
-                memory=None,
-                retriever=None,
-                trace=True,
-                _evaluation_gate_override=settings.evidence_gate,
-            )
-            facts = RunFacts()
-            bus = EventBus()
-            bus.subscribe(lambda event, sink=facts: _collect_facts(sink, event))
-
+            client = make_llm(task)
             print(f"→ {task_id}", flush=True)
-            result = agent.run(
-                task["prompt"], workspace=workspace.root, bus=bus,
-                task_checks=build_required_checks(
-                    workspace.root, include_repo_pytest=True,
-                    python_executable=(
-                        "python" if settings.sandbox == "docker" else sys.executable
-                    ),
-                ),
-            )
+            agent, bus, facts, result = run_trial(task, workspace, settings, strategy, client)
+            if isinstance(client, RoleClient):
+                if task.get("deny_approval"):
+                    if result.summary != "Awaiting tool approval":
+                        raise ValueError(f"{task_id}: missing approval interruption")
+                    result = agent.run(
+                        task["prompt"], workspace=workspace.root, bus=bus, run_id=result.run_id,
+                        resume={"approved": False, "reason": "scripted denial"},
+                    )
+                    if facts.approvals != ["denied"]:
+                        raise ValueError(f"{task_id}: approval was not denied")
+                try:
+                    client.verify()
+                except ValueError as exc:
+                    raise ValueError(f"{task_id} ({strategy}): {exc}, {result.error}") from exc
+                if strategy == "auto" and (
+                    result.active_strategy != task.get("auto_strategy", "react")
+                    or result.strategy_switch_count != task.get("auto_switches", 0)
+                ):
+                    raise ValueError(f"{task_id}: unexpected auto strategy path")
+                rules = [r["rule"] for r in facts.recoveries]
+                if task.get("expect_rules", []) != rules:
+                    raise ValueError(f"{task_id}: unexpected recovery rules {rules}")
+            facts.strategy = result.model_dump(include={
+                "run_id", "requested_strategy", "active_strategy", "strategy_reason",
+                "strategy_switch_count",
+            })
             checks = [
-                run_check(spec, workspace, result) for spec in task.get("checks", [])
+                run_check(spec, workspace, result, settings=settings)
+                for spec in task.get("checks", [])
             ]
             external_resolved = _external_resolution(task.get("checks", []), checks)
             outcome = TaskOutcome(
                 id=task_id,
                 prompt=task["prompt"],
-                passed=all(c.passed for c in checks) and bool(checks),
+                passed=(
+                    all(c.passed for c in checks) and bool(checks)
+                    and not facts.approval_violations
+                    and result.iterations <= settings.max_iterations
+                    and result.requested_strategy == strategy
+                ),
                 checks=checks,
                 iterations=result.iterations,
                 duration_s=result.duration_s,
@@ -484,7 +658,7 @@ def _print_outcome(outcome: TaskOutcome) -> None:
 
 def _write(report: Report, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
     json_path = out_dir / f"{report.suite}-{stamp}.json"
     md_path = out_dir / f"{report.suite}-{stamp}.md"
     json_path.write_text(json.dumps(report.as_dict(), indent=2), encoding="utf-8")
@@ -516,7 +690,7 @@ def _ablation_markdown(reports: list[Report]) -> str:
             f"| {report.ablation} | {'on' if report.evidence_gate else 'off'} "
             f"| {'on' if report.event_replanning else 'off'} "
             f"| {report.completion_rate:.0%} | {external} "
-            f"| {report.false_success_rate:.0%} | {report.stale_evidence_rate:.0%} "
+            f"| {report.false_success_label} | {report.stale_evidence_rate:.0%} "
             f"| {recovery} | {report.as_dict()['avg_iterations']} "
             f"| ${sum(o.usd for o in report.outcomes):.4f} |"
         )
@@ -547,7 +721,7 @@ def _ablation_markdown(reports: list[Report]) -> str:
 
 def _write_ablation(reports: list[Report], out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
     md_path = out_dir / f"ablation-{stamp}.md"
     json_path = out_dir / f"ablation-{stamp}.json"
     md_path.write_text(_ablation_markdown(reports), encoding="utf-8")
@@ -582,6 +756,9 @@ def _ablation_groups(value: str) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run an eval suite against the agent.")
     parser.add_argument("--suite", default="evals/tasks/core.yaml", type=Path)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--strategy", choices=STRATEGIES, default="legacy")
+    modes.add_argument("--compare-strategies")
     parser.add_argument("--scripted", action="store_true", help="Use the offline client")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--only", default=None, help="Run a single task by id")
@@ -619,6 +796,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
 
+    if args.ablation and (args.compare_strategies is not None or args.strategy != "legacy"):
+        parser.error("ablation is only available for legacy")
+    if args.compare_strategies is not None:
+        names = args.compare_strategies.split(",")
+        if len(set(names)) != len(names) or len(names) < 2 or set(names) - set(STRATEGIES):
+            parser.error("specify at least two distinct known strategies")
+        directory = args.out / f"strategies-{uuid4().hex[:12]}"
+        reports = [
+            run_suite(
+                args.suite, scripted=args.scripted, limit=args.limit, only=args.only,
+                out_dir=directory / name, strategy=name, repeats=args.repeats,
+                comparison=True, write=False,
+            )
+            for name in names
+        ]
+        write_comparison(reports, directory, args.suite)
+        return int(any(r.completion_rate < args.fail_under for r in reports))
+
     if args.ablation:
         reports = [
             run_suite(
@@ -646,6 +841,7 @@ def main(argv: list[str] | None = None) -> int:
         limit=args.limit,
         only=args.only,
         out_dir=args.out,
+        strategy=args.strategy,
         repeats=args.repeats,
     )
     print(

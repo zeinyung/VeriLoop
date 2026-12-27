@@ -80,7 +80,10 @@ def tool_response(name: str, **arguments) -> LLMResponse:
 
 
 def agent_with(queue, settings, **kwargs) -> Agent:
-    return Agent(settings=settings, llm=ScriptedClient(queue=queue), **kwargs)
+    # Frozen pre-CheckPlanner scripts exercise the original Actor checklist protocol.
+    return Agent(
+        settings=settings, _evaluation_gate_override=True, llm=ScriptedClient(queue=queue), **kwargs
+    )
 
 
 def trusted_pytest_check() -> list[CheckSpec]:
@@ -95,7 +98,9 @@ def trusted_pytest_check() -> list[CheckSpec]:
 
 
 def test_a_scripted_run_completes_and_writes_the_file(settings, tmp_path):
-    agent = Agent(settings=settings, llm=ScriptedClient.demo(), retriever=None)
+    agent = Agent(
+        settings=settings, _evaluation_gate_override=True, llm=ScriptedClient.demo(), retriever=None
+    )
     result = agent.run(
         "write fizzbuzz", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
     )
@@ -106,12 +111,48 @@ def test_a_scripted_run_completes_and_writes_the_file(settings, tmp_path):
     assert result.summary
 
 
+def test_last_edit_can_reach_verified_submission_at_custom_limit(settings, tmp_path):
+    settings.no_progress_rounds = 1
+    bus = EventBus()
+    agent = agent_with(
+        [
+            tool_response("list_dir", path="."),
+            tool_response("read_file", path="test_required.py"),
+            tool_response("write_file", path="solution.py", content="answer = 42"),
+            tool_response("submit_result", summary="Added solution.py"),
+            LLMResponse(text="done"),
+        ],
+        settings,
+    )
+    result = agent.run(
+        "Read test_required.py and create solution.py", workspace=tmp_path / "ws",
+        task_checks=trusted_pytest_check(), strategy="react", bus=bus,
+    )
+    rounds = [e.data for e in bus.history() if e.type is EventType.PROGRESS_EVALUATED]
+    assert [e["iteration"] for e in rounds if e["verification_grace"]] == [3]
+    assert rounds[2]["exploration_used"] == 2
+    assert result.iterations == 4
+    assert result.status is RunStatus.SUCCEEDED, result.error
+    assert result.completion_status == "verified"
+
+
 def test_normal_run_keeps_completion_gate_when_setting_is_disabled(settings, tmp_path):
     settings.evidence_gate = False
-    agent = Agent(settings=settings, llm=ScriptedClient.demo(), retriever=None)
-
+    # Use the ordinary entry point, with a trusted check and no planner approval.
+    root = tmp_path / "ws"
+    (root / "test_fizz.py").write_text("def test_fizz(): assert True", encoding="utf-8")
+    agent = Agent(
+        settings=settings,
+        llm=ScriptedClient(
+            queue=[tool_response("submit_result", summary="verify"), LLMResponse(text="done")]
+        ),
+        retriever=None,
+    )
     result = agent.run(
-        "write fizzbuzz", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
+        "verify",
+        workspace=root,
+        task_checks=trusted_pytest_check(),
+        strategy="react",
     )
 
     assert result.status is RunStatus.SUCCEEDED
@@ -332,6 +373,12 @@ def test_resume_rejects_changed_workspace_and_checks(settings, tmp_path):
     )
     assert wrong_workspace.status is RunStatus.ABORTED
     assert "trusted initial run snapshot" in (wrong_workspace.error or "")
+    for replacement in ({"task": "different"}, {"task": "verify", "delivery_kind": "read_only"}):
+        changed = agent.run(
+            **replacement, run_id=first.run_id, workspace=root, resume={"approved": True},
+        )
+        assert changed.status is RunStatus.ABORTED
+        assert "cannot be replaced" in changed.error
     wrong_checks = agent.run(
         "verify", run_id=first.run_id, workspace=root,
         task_checks=trusted_pytest_check(), resume={"approved": True},
@@ -398,7 +445,9 @@ def test_read_only_delivery_uses_read_evidence_without_pytest(settings, tmp_path
         tool_response("submit_result", summary="[notes.md:1] says 42", artifacts=[]),
         observation(),
     ], settings)
-    result = agent.run("read notes and report the answer", workspace=root, bus=bus)
+    result = agent.run(
+        "read notes and report the answer", workspace=root, bus=bus, delivery_kind="read_only",
+    )
 
     assert result.status is RunStatus.SUCCEEDED
     assert result.completion_status == "unverified"
@@ -418,7 +467,7 @@ def test_list_dir_read_evidence_keeps_read_only_completion(settings, tmp_path):
         tool_response("submit_result", summary="The test file exists", artifacts=[]),
         observation(),
     ], settings)
-    result = agent.run("list files", workspace=root)
+    result = agent.run("list files", workspace=root, delivery_kind="read_only")
     assert result.status is RunStatus.SUCCEEDED
     assert result.completion_status == "unverified"
 
@@ -429,9 +478,9 @@ def test_events_are_emitted_on_the_caller_supplied_bus(settings, tmp_path):
     seen: list[EventType] = []
     bus.subscribe(lambda e: seen.append(e.type))
 
-    Agent(settings=settings, llm=ScriptedClient.demo(), retriever=None).run(
-        "write fizzbuzz", workspace=tmp_path / "ws", bus=bus
-    )
+    Agent(
+        settings=settings, _evaluation_gate_override=True, llm=ScriptedClient.demo(), retriever=None
+    ).run("write fizzbuzz", workspace=tmp_path / "ws", bus=bus)
 
     assert EventType.RUN_STARTED in seen
     assert EventType.PLAN_CREATED in seen
@@ -440,9 +489,9 @@ def test_events_are_emitted_on_the_caller_supplied_bus(settings, tmp_path):
 
 
 def test_the_trace_file_is_written(settings, tmp_path):
-    result = Agent(settings=settings, llm=ScriptedClient.demo(), retriever=None).run(
-        "write fizzbuzz", workspace=tmp_path / "ws"
-    )
+    result = Agent(
+        settings=settings, _evaluation_gate_override=True, llm=ScriptedClient.demo(), retriever=None
+    ).run("write fizzbuzz", workspace=tmp_path / "ws")
     trace = settings.trace_dir / f"{result.run_id}.jsonl"
     assert trace.exists()
     assert trace.read_text().count("\n") > 5
@@ -630,8 +679,10 @@ def test_observer_checks_all_results_and_failed_batch_cannot_finish(settings, tm
         observation(satisfied=True, verdict="finish"),
         LLMResponse(text="verified"),
     ])
-    result = Agent(settings=settings, llm=llm).run(
-        "write files", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
+    result = Agent(settings=settings, llm=llm, _evaluation_gate_override=True).run(
+        "write files",
+        workspace=tmp_path / "ws",
+        task_checks=trusted_pytest_check(),
     )
     assert result.status is RunStatus.SUCCEEDED
     assert result.iterations == 2
@@ -644,7 +695,8 @@ def test_observer_checks_all_results_and_failed_batch_cannot_finish(settings, tm
     tool_ids = [m.tool_call_id for m in history if m.type == "tool"]
     assert tool_ids == ["write", "edit"]
     assert history[0].content.startswith("TASK\nwrite files")
-    assert history[1].content.startswith("PLAN\n")
+    assert history[1].content.startswith("Fixed protected inputs (paths only):")
+    assert history[2].content.startswith("PLAN\n")
 
 
 def test_submission_is_observed_instead_of_bypassing_validation(settings, tmp_path):
@@ -665,8 +717,10 @@ def test_submission_is_observed_instead_of_bypassing_validation(settings, tmp_pa
         observation(satisfied=True, verdict="finish"),
         LLMResponse(text="done and checked"),
     ])
-    result = Agent(settings=settings, llm=llm).run(
-        "write and verify", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
+    result = Agent(settings=settings, llm=llm, _evaluation_gate_override=True).run(
+        "write and verify",
+        workspace=tmp_path / "ws",
+        task_checks=trusted_pytest_check(),
     )
     assert result.status is RunStatus.SUCCEEDED
     assert result.iterations == 3
@@ -689,8 +743,10 @@ def test_submission_uses_prior_verified_evidence(settings, tmp_path):
         observation(satisfied=False),
         LLMResponse(text="created ok.py and verified that it printed 42"),
     ])
-    result = Agent(settings=settings, llm=llm).run(
-        "write and verify", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
+    result = Agent(settings=settings, llm=llm, _evaluation_gate_override=True).run(
+        "write and verify",
+        workspace=tmp_path / "ws",
+        task_checks=trusted_pytest_check(),
     )
 
     assert result.status is RunStatus.SUCCEEDED
@@ -715,8 +771,10 @@ def test_submission_step_requires_submit_result_tool(settings, tmp_path):
         observation(satisfied=False),
         LLMResponse(text="verified and submitted"),
     ])
-    result = Agent(settings=settings, llm=llm).run(
-        "verify and submit", workspace=tmp_path / "ws", task_checks=trusted_pytest_check(),
+    result = Agent(settings=settings, llm=llm, _evaluation_gate_override=True).run(
+        "verify and submit",
+        workspace=tmp_path / "ws",
+        task_checks=trusted_pytest_check(),
     )
 
     assert result.status is RunStatus.SUCCEEDED
@@ -745,8 +803,9 @@ def test_one_verified_tool_can_cover_the_adjacent_verification_step(settings, tm
         observation(satisfied=False),
         LLMResponse(text="verified and submitted"),
     ])
-    result = Agent(settings=settings, llm=llm).run(
-        "run, verify, and submit", workspace=tmp_path / "ws",
+    result = Agent(settings=settings, llm=llm, _evaluation_gate_override=True).run(
+        "run, verify, and submit",
+        workspace=tmp_path / "ws",
         task_checks=trusted_pytest_check(),
     )
 

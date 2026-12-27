@@ -9,8 +9,12 @@ from pathlib import Path
 from filelock import FileLock
 
 
+def valid_run_id(run_id: str) -> bool:
+    return re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id) is not None
+
+
 def run_lock(trace_dir: Path, run_id: str) -> FileLock:
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id):
+    if not valid_run_id(run_id):
         raise ValueError("run_id must contain only letters, digits, underscore or hyphen")
     root = trace_dir.expanduser().resolve()
     directory = root / "locks"

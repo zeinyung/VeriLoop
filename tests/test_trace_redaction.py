@@ -22,7 +22,7 @@ from agent.observability.tracing import MAX_TRACE_VALUE, Tracer, TraceWriter, re
 from agent.tools import registry
 from agent.tools.registry import ToolContext
 from agent.tools.shell import _execute_result
-from agent.types import Plan, RunStatus, Step, StepStatus
+from agent.types import Plan, RunStatus, Step, StepStatus, ToolCall
 
 API_KEY = "sk-fake-P16SecretKey9DoNotLeak"
 TOKEN = "ghp_FakeP16AccessToken9DoNotLeak"
@@ -231,9 +231,11 @@ def test_real_failing_pytest_emits_one_complete_verification_event_without_raw_o
 
 
 @pytest.mark.parametrize("status", ["verified", "executed_only", "unverified"])
-def test_real_gate_emits_each_completion_level_without_a_submission(
+@pytest.mark.parametrize("submitted", [False, True])
+def test_real_gate_emits_each_completion_level_with_submission_rules(
     ctx: ToolContext,
     status: str,
+    submitted: bool,
 ) -> None:
     ctx.events = EventBus(ctx.run_id)
     checks = [
@@ -250,6 +252,9 @@ def test_real_gate_emits_each_completion_level_without_a_submission(
     ]
     gate = CompletionGate(ctx, checks)
     state = initial_state(ctx.run_id, "check completion")
+    if submitted:
+        request = ToolCall(name="submit_result", arguments={"summary": "check completion"})
+        assert registry.invoke(request, ctx).ok
     state["plan"] = Plan(goal="check", steps=[Step(description="check", status=StepStatus.DONE)])
     with TraceWriter(ctx.run_id, ctx.settings.trace_dir) as trace:
         trace.attach(ctx.events)
@@ -268,13 +273,15 @@ def test_real_gate_emits_each_completion_level_without_a_submission(
         "evidence_ids",
         "workspace_version",
     } <= data.keys()
-    assert data["status"] == output["completion"].status == status
-    assert data["allowed"] is (status == "verified")
-    assert data["rules"] == ([] if status == "verified" else ["G2", "G4", "G5"])
+    expected = "unverified" if status == "verified" and not submitted else status
+    assert data["status"] == output["completion"].status == expected
+    assert data["allowed"] is (submitted and status == "verified")
+    rules = [] if status == "verified" else ["G2", "G4", "G5"]
+    assert data["rules"] == (rules if submitted else [*rules, "G6"])
     assert data["missing_checks"] == output["completion"].missing_checks
     assert data["evidence_ids"] == output["completion"].evidence_ids
     assert data["workspace_version"] == output["workspace_version"]
-    assert output["status"] is (RunStatus.SUCCEEDED if status == "verified" else RunStatus.FAILED)
+    assert output["status"] is (RunStatus.SUCCEEDED if expected == "verified" else RunStatus.FAILED)
     assert not any(event.type is EventType.OBSERVATION for event in events)
     assert read_trace(trace.path)[-1]["type"] == "completion.decided"
 

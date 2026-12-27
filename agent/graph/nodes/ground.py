@@ -76,7 +76,9 @@ class GroundNode(ModelNode):
             memories=memories_text,
             memory_fact_ids=memory_fact_ids,
             citations=citations,
-            status=RunStatus.PLANNING,
+            status=RunStatus.ACTING
+            if state.get("active_strategy") == "react"
+            else RunStatus.PLANNING,
             history=note(
                 state,
                 f"grounded on {len(citations)} retrieved chunk(s) "

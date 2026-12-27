@@ -79,6 +79,11 @@ def run_command(ctx: ToolContext, args: RunCommandArgs) -> str:
     return _execute(argv, ctx, timeout, label=args.command)
 
 
+def _python_executable(ctx: ToolContext) -> str:
+    # 宿主虚拟环境的绝对路径在容器内不可用。
+    return "python" if ctx.settings.sandbox == "docker" else sys.executable
+
+
 class RunPythonArgs(BaseModel):
     code: str = Field(description="Python source to execute in the workspace directory")
     timeout: int | None = Field(default=None, description="Seconds before execution is killed")
@@ -92,7 +97,7 @@ def run_python(ctx: ToolContext, args: RunPythonArgs) -> str:
     因此不同调用之间不会保留任何状态。
     """
     timeout = args.timeout or ctx.settings.shell_timeout
-    return _execute([sys.executable, "-c", args.code], ctx, timeout, label="python -c")
+    return _execute([_python_executable(ctx), "-c", args.code], ctx, timeout, label="python -c")
 
 
 class RunTestsArgs(BaseModel):
@@ -106,7 +111,7 @@ def run_tests(ctx: ToolContext, args: RunTestsArgs) -> str:
 
     此调用用于探索验证；完成门只接受可信或已确认检查的独立执行证据。
     """
-    argv = [sys.executable, "-m", "pytest", "-q", "--no-header"]
+    argv = [_python_executable(ctx), "-m", "pytest", "-q", "--no-header"]
     if args.target:
         argv.append(args.target)
     timeout = args.timeout or max(ctx.settings.shell_timeout, 120)

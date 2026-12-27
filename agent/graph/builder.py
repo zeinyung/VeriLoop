@@ -7,15 +7,17 @@ from typing import Any
 from langgraph.graph import END, StateGraph
 from langgraph.runtime import Runtime
 
+from agent.checks import TaskContract
 from agent.graph.check_runner import build_required_checks
 from agent.graph.nodes import Deps, Nodes
 from agent.graph.nodes.approval import ApprovalNode
 from agent.graph.nodes.common import over_budget
 from agent.graph.nodes.completion import CompletionNodes
 from agent.graph.nodes.context_prepare import ContextPrepareNode
+from agent.graph.nodes.decisions import StepReview, StrategyDecision
 from agent.graph.nodes.lifecycle import LifecycleNodes
 from agent.graph.nodes.recovery import RecoveryNode
-from agent.graph.nodes.reviewer import ChecklistReviewer
+from agent.graph.nodes.reviewer import ChecklistReviewer, CheckPlanner
 from agent.graph.routing import GraphRoutes
 from agent.graph.state import AgentState
 from agent.graph.verification import CompletionGate
@@ -33,6 +35,7 @@ def build_graph(
     event_replanning: bool | None = None,
     checkpointer: Any | None = None,
     protected_snapshot: dict[str, object] | None = None,
+    contract: TaskContract | None = None,
 ) -> Any:
     """构建状态图；两个消融因子只供 P8 评测使用，默认跟随配置。"""
     settings = deps.settings
@@ -46,6 +49,7 @@ def build_graph(
         else build_required_checks(deps.ctx.workspace.root),
         reviewer=ChecklistReviewer(deps),
         protected_snapshot=protected_snapshot,
+        contract=contract,
     )
 
     core = Nodes(deps)
@@ -74,6 +78,8 @@ def build_graph(
     for name, node in (
         ("start", lifecycle.start),
         ("ground", core.ground),
+        ("strategy_decision", StrategyDecision(deps)),
+        ("step_review", StepReview(deps)),
         ("plan", core.plan),
         ("replan", core.replan),
         ("act", core.act),
@@ -82,6 +88,7 @@ def build_graph(
         ("execute_tools", core.tools),
         ("collect_results", core.collect_results),
         ("observe", core.observe),
+        ("check_planner", CheckPlanner(deps)),
         ("completion", completion.completion),
         ("recovery_judge", RecoveryNode(deps)),
         ("finalize", completion.finalize),
@@ -92,7 +99,9 @@ def build_graph(
 
     graph.set_entry_point("start")
     graph.add_conditional_edges("start", routes.after_start, {"halt": "halt", "ground": "ground"})
-    graph.add_conditional_edges("ground", routes.before_plan, {"plan": "plan", "halt": "halt"})
+    graph.add_conditional_edges(
+        "ground", routes.before_plan, {"plan": "plan", "act": "context_prepare", "halt": "halt"}
+    )
     graph.add_conditional_edges(
         "plan", routes.before_act, {"act": "context_prepare", "halt": "halt"}
     )
@@ -107,12 +116,30 @@ def build_graph(
     graph.add_conditional_edges(
         "collect_results",
         routes.after_tools,
-        {"observe": "observe", "halt": "halt"},
+        {
+            "strategy_decision": "strategy_decision",
+            "step_review": "step_review",
+            "observe": "observe",
+            "check_planner": "check_planner",
+            "completion": "completion",
+            "halt": "halt",
+        },
     )
     graph.add_conditional_edges(
         "observe",
         routes.after_observe,
+        {"check_planner": "check_planner", "completion": "completion", "halt": "halt"},
+    )
+    graph.add_conditional_edges(
+        "check_planner",
+        lambda state: "halt" if state.get("program_stop_reason") else "completion",
         {"completion": "completion", "halt": "halt"},
+    )
+    graph.add_edge("step_review", "completion")
+    graph.add_conditional_edges(
+        "strategy_decision",
+        lambda state: "plan" if state.get("pending_upgrade") else routes.before_act(state),
+        {"plan": "plan", "act": "context_prepare", "halt": "halt"},
     )
     graph.add_edge("halt", "finalize")
     graph.add_edge("finalize", "summarise")
@@ -131,6 +158,7 @@ def build_graph(
         "completion",
         routes.after_completion,
         {
+            "check_planner": "check_planner",
             "completion": "completion",
             "act": "context_prepare",
             "recovery_judge": "recovery_judge",
@@ -142,7 +170,13 @@ def build_graph(
     graph.add_conditional_edges(
         "recovery_judge",
         routes.after_recovery,
-        {"act": "context_prepare", "replan": "replan", "halt": "halt"},
+        {
+            "act": "context_prepare",
+            "strategy_decision": "strategy_decision",
+            "plan": "plan",
+            "replan": "replan",
+            "halt": "halt",
+        },
     )
     return graph.compile(checkpointer=checkpointer)
 

@@ -67,12 +67,14 @@ def positive(rule: str) -> AgentState:
                 [ToolResult(call_id=call.id, tool=call.name, ok=False, error="failed")],
             ))
     elif rule == "R2":
+        state["progress"] = ProgressSignal(newly_passing_tests=1)
         state["evidence"] = [fake_evidence("old", status="passed", exit_code=0)]
         state["evidence_version"] = 5
         state.update(record_round(state))
         state["iterations"] += 1
         state["plan"].current.attempts = 3
     elif rule == "R3":
+        state["progress"] = ProgressSignal(new_diagnostic_evidence=True)
         state["evidence"] = [fake_evidence("first")]
         state.update(record_round(state))
         state["iterations"] += 1
@@ -254,7 +256,7 @@ def test_r3_reappending_consumed_evidence_id_is_not_a_new_failure() -> None:
     "signal",
     [
         ProgressSignal(new_diagnostic_evidence=True),
-        ProgressSignal(completed_step=True),
+        ProgressSignal(workspace_progress=True),
         ProgressSignal(newly_passing_tests=1),
         ProgressSignal(read_only_progress=True),
     ],
@@ -268,7 +270,7 @@ def test_r4_effective_progress_resets_two_round_stagnation(signal: ProgressSigna
 
 
 @pytest.mark.parametrize("kind", ["flag", "workspace", "step", "evidence", "success"])
-def test_r4_new_file_success_or_evidence_activity_breaks_its_window(kind: str) -> None:
+def test_r4_raw_activity_without_effective_progress_does_not_reset_window(kind: str) -> None:
     state = positive("R4")
     if kind == "flag":
         state["files_changed_since_step"] = True
@@ -281,7 +283,7 @@ def test_r4_new_file_success_or_evidence_activity_breaks_its_window(kind: str) -
     else:
         state["last_success_tool_seq"] += 1
         state["last_results"] = [ToolResult(call_id="success", tool="run_tests", ok=True)]
-    assert evaluate(state) is None
+    assert evaluate(state).rule == "R4"
 
 
 def test_r4_plain_readonly_success_is_not_productive_progress() -> None:
@@ -306,7 +308,9 @@ def test_r4_one_quiet_round_or_idle_turn_count_is_insufficient() -> None:
 def test_r4_replayed_evidence_does_not_reset_the_two_round_window() -> None:
     state = policy_state()
     state["evidence"] = [fake_evidence("old")]
+    state["progress"] = ProgressSignal(new_diagnostic_evidence=True)
     state.update(record_round(state))
+    state["progress"] = ProgressSignal()
     for iteration in [2, 3]:
         state["iterations"] = iteration
         state["evidence"].append(state["evidence"][0].model_copy(deep=True))
@@ -419,3 +423,10 @@ def test_finished_run_and_foreign_suppression_keys_do_not_corrupt_policy() -> No
     assert evaluate(state).rule == "R1"
     state["finished"] = True
     assert evaluate(state) is suppressed_trigger(state) is None
+
+
+@pytest.mark.parametrize("rule", ["R1", "R3", "R4", "R6"])
+def test_runtime_rules_do_not_require_a_plan(rule):
+    state = positive(rule)
+    del state["plan"]
+    assert evaluate(state).rule == rule

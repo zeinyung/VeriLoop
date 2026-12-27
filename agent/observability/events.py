@@ -23,11 +23,16 @@ log = logging.getLogger(__name__)
 
 
 class EventType(str, Enum):
+    CONTROL_REVIEW = "control.review"
+    STRATEGY_SELECTED = "strategy.selected"
+    STRATEGY_SWITCH_REQUESTED = "strategy.switch_requested"
+    STRATEGY_SWITCHED = "strategy.switched"
     RUN_STARTED = "run.started"
     RUN_FINISHED = "run.finished"
     PLAN_CREATED = "plan.created"
     PLAN_REVISED = "plan.revised"
     REPLAN_SUPPRESSED = "replan.suppressed"
+    PROGRESS_EVALUATED = "progress.evaluated"
     RECOVERY_DECIDED = "recovery.decided"
     RECOVERY_WINDOW = "recovery.window"
     STEP_STARTED = "step.started"

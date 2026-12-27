@@ -341,7 +341,9 @@ def test_run_fixture_existing_before_start_is_applicable_without_loop_changes(
         "    assert fizzbuzz(15) == 'FizzBuzz'\n",
         encoding="utf-8",
     )
-    result = Agent(settings=settings, llm=ScriptedClient.demo()).run(
+    result = Agent(
+        settings=settings, llm=ScriptedClient.demo(), _evaluation_gate_override=True
+    ).run(
         "write fizzbuzz", workspace=root,
         task_checks=[CheckSpec(
             check_id="required_unit_tests", name="Repository pytest", tool="run_tests",
@@ -458,3 +460,14 @@ def test_directory_and_config_selectors_use_frozen_inputs(
     assert result["completion"].allowed
     assert "./" not in evidence.command
     assert "pytest.ini" not in evidence.command
+
+
+def test_repeated_failure_keeps_test_identity_across_snapshots(ctx, monkeypatch):
+    monkeypatch.setattr(protected_tests, "probe_readonly", lambda _path, _ctx: False)
+    gate, state = prepare(ctx)
+    ctx.workspace.write("solution.py", "VALUE = 0\n")
+    _, first = execute(gate, state)
+    _, second = execute(gate, state)
+    assert first.status == second.status == "failed"
+    assert first.failed_tests == second.failed_tests
+    assert first.failure_signature == second.failure_signature

@@ -17,8 +17,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
+from agent.checks import DeliveryKind
+from agent.graph.strategy import Strategy
 from agent.loop import Agent
-from agent.observability.events import EventBus
+from agent.observability.events import EventBus, EventType
 from agent.types import RunResult, RunStatus, new_id
 
 log = logging.getLogger(__name__)
@@ -31,6 +33,7 @@ class RunRecord:
     id: str
     task: str
     bus: EventBus
+    requested_strategy: Strategy = "legacy"
     status: RunStatus = RunStatus.QUEUED
     created_at: float = field(default_factory=time.time)
     workspace: str | None = None
@@ -40,7 +43,25 @@ class RunRecord:
     future: Future[RunResult] | None = None
 
     def summary(self) -> dict[str, Any]:
+        selected = next(
+            (
+                e.data
+                for e in reversed(self.bus.history())
+                if e.type in (EventType.STRATEGY_SELECTED, EventType.STRATEGY_SWITCHED)
+            ),
+            {},
+        )
         return {
+            "requested_strategy": self.requested_strategy,
+            "active_strategy": self.result.active_strategy
+            if self.result
+            else selected.get("active_strategy"),
+            "strategy_reason": self.result.strategy_reason
+            if self.result
+            else selected.get("reason"),
+            "strategy_switch_count": self.result.strategy_switch_count
+            if self.result
+            else selected.get("strategy_switch_count", 0),
             "id": self.id,
             "task": self.task,
             "status": self.status.value,
@@ -71,27 +92,42 @@ class RunManager:
         self._lock = threading.Lock()
 
     def start(
-        self, task: str, workspace: str | None = None, project: str | None = None,
+        self,
+        task: str,
+        workspace: str | None = None,
+        project: str | None = None,
+        *,
+        delivery_kind: DeliveryKind = "execute",
+        strategy: Strategy = "legacy",
     ) -> RunRecord:
         run_id = new_id("run")
         record = RunRecord(
-            id=run_id, task=task, bus=EventBus(run_id),
-            workspace=workspace, project=project,
+            id=run_id,
+            task=task,
+            bus=EventBus(run_id),
+            workspace=workspace,
+            project=project,
+            requested_strategy=strategy,
         )
         with self._lock:
             self._runs[run_id] = record
             while len(self._runs) > MAX_KEPT_RUNS:
                 self._runs.popitem(last=False)
-        record.future = self._pool.submit(self._execute, record)
+        record.future = self._pool.submit(self._execute, record, delivery_kind)
         return record
 
-    def _execute(self, record: RunRecord) -> RunResult:
+    def _execute(self, record: RunRecord, delivery_kind: DeliveryKind) -> RunResult:
         record.status = RunStatus.PLANNING
         try:
             agent = self._agent_factory()
             result = agent.run(
-                record.task, run_id=record.id, workspace=record.workspace,
-                project=record.project, bus=record.bus,
+                record.task,
+                run_id=record.id,
+                workspace=record.workspace,
+                project=record.project,
+                bus=record.bus,
+                delivery_kind=delivery_kind,
+                strategy=record.requested_strategy,
             )
             record.result = result
             record.status = result.status

@@ -9,38 +9,7 @@ from pydantic import BaseModel, Field
 
 from agent.errors import ToolError
 from agent.tools.registry import ToolContext, registry
-
-
-def file_intent(
-    ctx: ToolContext, tool: str, args: dict[str, object]
-) -> dict[str, str | int | None]:
-    """Describe the whole-file state before and after a proposed write."""
-    path = str(args["path"])
-    target = ctx.workspace.resolve(path)
-    before = hashlib.sha256(target.read_bytes()).hexdigest() if target.exists() else None
-    if tool == "write_file":
-        updated = str(args["content"])
-    elif tool == "edit_file":
-        original = ctx.workspace.read(path)
-        find = str(args["find"])
-        if original.count(find) != 1:
-            raise ToolError("edit precondition is not unique")
-        updated = original.replace(find, str(args["replace"]), 1)
-    elif tool == "append_file":
-        original = ctx.workspace.read(path) if target.exists() else ""
-        if original and not original.endswith("\n"):
-            original += "\n"
-        updated = original + str(args["content"])
-    else:
-        raise ValueError(f"unsupported file intent: {tool}")
-    written = updated.replace("\n", os.linesep).encode("utf-8")
-    return {
-        "path": path,
-        "before_digest": before,
-        "expected_after_digest": hashlib.sha256(written).hexdigest(),
-        "before_length": target.stat().st_size if target.exists() else None,
-        "expected_after_length": len(written),
-    }
+from agent.workspace.protected import ProtectedPaths
 
 
 class ListDirArgs(BaseModel):
@@ -95,11 +64,7 @@ def write_file(ctx: ToolContext, args: WriteFileArgs) -> str:
     只修改现有文件的一部分时应优先使用 edit_file；整体重写只读过一部分的文件，
     很容易破坏已有工作。
     """
-    existed = ctx.workspace.exists(args.path)
-    ctx.workspace.write(args.path, args.content)
-    lines = args.content.count("\n") + 1
-    verb = "overwrote" if existed else "created"
-    return f"{verb} {args.path} ({lines} lines, {len(args.content)} bytes)"
+    return _write(ctx, args)
 
 
 class EditFileArgs(BaseModel):
@@ -115,7 +80,21 @@ def edit_file(ctx: ToolContext, args: EditFileArgs) -> str:
     `find` 字符串（包括缩进）必须恰好匹配一次。匹配零次或多次时都会拒绝修改且不写入
     任何内容；请重新读取文件并扩大片段范围，直至能够唯一匹配。
     """
-    original = ctx.workspace.read(args.path)
+    return _write(ctx, args)
+
+
+class AppendFileArgs(BaseModel):
+    path: str = Field(description="File to append to, relative to the workspace")
+    content: str = Field(description="Text appended verbatim to the end of the file")
+
+
+@registry.register(AppendFileArgs, mutating=True)
+def append_file(ctx: ToolContext, args: AppendFileArgs) -> str:
+    """在文件末尾追加文本；文件不存在时则创建文件。"""
+    return _write(ctx, args)
+
+
+def _edit(original: str, args: EditFileArgs) -> tuple[str, str]:
     hits = original.count(args.find)
     if hits == 0:
         raise ToolError(
@@ -133,21 +112,53 @@ def edit_file(ctx: ToolContext, args: EditFileArgs) -> str:
             stable_fields={"tool": "edit_file", "condition": "find_not_unique"},
         )
     updated = original.replace(args.find, args.replace, 1)
-    ctx.workspace.write(args.path, updated)
     delta = updated.count("\n") - original.count("\n")
-    return f"edited {args.path} ({delta:+d} lines)"
+    return updated, f"edited {args.path} ({delta:+d} lines)"
 
 
-class AppendFileArgs(BaseModel):
-    path: str = Field(description="File to append to, relative to the workspace")
-    content: str = Field(description="Text appended verbatim to the end of the file")
+def _prepare(ctx: ToolContext, args: WriteFileArgs | EditFileArgs | AppendFileArgs):
+    ws = ctx.workspace
+    path = ProtectedPaths(ws.root).resolve(args.path.strip())
+    if path.exists() and path.stat().st_size > ws.max_file_bytes:
+        raise ToolError("file exceeds the configured tool limit")
+    before = path.read_bytes() if path.exists() else None
+    if isinstance(args, WriteFileArgs):
+        updated = args.content
+        verb = "created" if before is None else "overwrote"
+        lines = updated.count("\n") + 1
+        message = f"{verb} {args.path} ({lines} lines, {len(updated)} bytes)"
+    else:
+        if before is None and isinstance(args, EditFileArgs):
+            raise ToolError(f"no such file: {args.path}")
+        original = ws.decode_text(path, before) if before is not None else ""
+        if isinstance(args, EditFileArgs):
+            updated, message = _edit(original, args)
+        else:
+            if original and not original.endswith("\n"):
+                original += "\n"
+            updated = original + args.content
+            message = f"appended {len(args.content)} bytes to {args.path}"
+    data = updated.replace("\n", os.linesep).encode("utf-8")
+    effect = {
+        "path": ws.relative(path),
+        "before_digest": hashlib.sha256(before).hexdigest() if before is not None else None,
+        "before_length": len(before) if before is not None else None,
+        "expected_after_digest": hashlib.sha256(data).hexdigest(),
+        "expected_after_length": len(data),
+    }
+    return before, data, effect, message
 
 
-@registry.register(AppendFileArgs, mutating=True)
-def append_file(ctx: ToolContext, args: AppendFileArgs) -> str:
-    """在文件末尾追加文本；文件不存在时则创建文件。"""
-    existing = ctx.workspace.read(args.path) if ctx.workspace.exists(args.path) else ""
-    if existing and not existing.endswith("\n"):
-        existing += "\n"
-    ctx.workspace.write(args.path, existing + args.content)
-    return f"appended {len(args.content)} bytes to {args.path}"
+def file_intent(
+    ctx: ToolContext, tool: str, args: dict[str, object]
+) -> dict[str, str | int | None]:
+    model = registry.get(tool).args_model.model_validate(args)
+    return _prepare(ctx, model)[2]
+
+
+def _write(ctx: ToolContext, args: WriteFileArgs | EditFileArgs | AppendFileArgs) -> str:
+    before, data, effect, message = _prepare(ctx, args)
+    if ctx.before_file_write:
+        ctx.before_file_write(effect)
+    ctx.workspace.publish(args.path, data, original=before, check_original=True)
+    return message

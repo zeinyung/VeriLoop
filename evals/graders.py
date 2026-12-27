@@ -11,13 +11,16 @@
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 from dataclasses import dataclass
 from typing import Any
 
+from agent.config import Settings, get_settings
+from agent.sandbox.base import ExecutionRequest, SandboxBackend
+from agent.sandbox.docker import DockerBackend
+from agent.sandbox.local import LocalBackend
 from agent.tools.sandbox import Workspace
-from agent.types import RunResult, RunStatus
+from agent.types import ExecutionResult, RunResult, RunStatus
 
 PATH_TOKEN = re.compile(r"\b[\w./-]+\.(?:py|md|txt|json|yaml|yml|toml|cfg|sql|js|ts)\b")
 
@@ -27,20 +30,34 @@ class CheckResult:
     name: str
     passed: bool
     detail: str = ""
+    backend: str | None = None
+    unavailable: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "passed": self.passed, "detail": self.detail}
+        data = {"name": self.name, "passed": self.passed, "detail": self.detail}
+        if self.backend:
+            data["backend"] = self.backend
+        if self.unavailable:
+            data["unavailable"] = True
+        return data
 
 
-def run_check(spec: dict[str, Any], workspace: Workspace, result: RunResult) -> CheckResult:
+def run_check(
+    spec: dict[str, Any], workspace: Workspace, result: RunResult,
+    *, settings: Settings | None = None,
+) -> CheckResult:
     kind = spec.get("type", "")
-    grader = GRADERS.get(kind)
-    if grader is None:
-        return CheckResult(kind or "unknown", False, f"no grader named {kind!r}")
     try:
+        if kind in EXECUTABLE_GRADERS:
+            return _executable_check(spec, workspace, settings or get_settings())
+        grader = GRADERS.get(kind)
+        if grader is None:
+            return CheckResult(kind or "unknown", False, f"no grader named {kind!r}")
         return grader(spec, workspace, result)
     except Exception as exc:  # noqa: BLE001 - 评分器故障只让该检查失败，不影响整个套件
-        return CheckResult(kind, False, f"grader raised {type(exc).__name__}: {exc}")
+        return CheckResult(
+            kind, False, f"grader unavailable: {type(exc).__name__}", unavailable=True
+        )
 
 
 # -- 各个评分器 ------------------------------------------------------------
@@ -62,18 +79,39 @@ def _file_contains(spec: dict[str, Any], ws: Workspace, _: RunResult) -> CheckRe
     return CheckResult(name, ok, "" if ok else "pattern not found")
 
 
-def _python(spec: dict[str, Any], ws: Workspace, _: RunResult) -> CheckResult:
-    """针对 Agent 生成的内容运行断言脚本。"""
-    code = spec["code"]
-    proc = subprocess.run(  # noqa: S603 - 代码来自测试套件文件，而不是模型
-        [sys.executable, "-c", code],
-        cwd=ws.root,
-        capture_output=True,
-        text=True,
-        timeout=spec.get("timeout", 60),
-        check=False,
+def _executable_check(spec: dict[str, Any], ws: Workspace, settings: Settings) -> CheckResult:
+    # The agent's backend has already stopped. Grading gets a fresh execution scope.
+    backend: SandboxBackend
+    if settings.sandbox == "local":
+        backend = LocalBackend()
+        python = sys.executable
+    else:
+        backend = DockerBackend(image=settings.sandbox_image)
+        python = "python"
+    pytest_check = spec["type"] == "tests_pass"
+    if pytest_check:
+        argv = [python, "-m", "pytest", "-q", "--no-header"]
+        if spec.get("target"):
+            argv.append(spec["target"])
+    else:
+        argv = [python, "-c", spec["code"]]
+    request = ExecutionRequest(
+        argv=argv, cwd=str(ws.root), timeout_s=spec.get("timeout", 180 if pytest_check else 60)
     )
-    ok = proc.returncode == 0
+    try:
+        backend.start(ws.root)
+        proc = backend.execute(request)
+    finally:
+        backend.stop()
+    if proc.blocked_reason or proc.timed_out or proc.oom or proc.exit_code is None:
+        return CheckResult(spec["type"], False, "execution unavailable", proc.backend, True)
+    graded = EXECUTABLE_GRADERS[spec["type"]](spec, proc)
+    graded.backend = proc.backend
+    return graded
+
+
+def _python(spec: dict[str, Any], proc: ExecutionResult) -> CheckResult:
+    ok = proc.exit_code == 0
     detail = "" if ok else (proc.stderr.strip().splitlines() or ["failed"])[-1]
     return CheckResult(f"python({spec.get('label', 'assertion')})", ok, detail[:300])
 
@@ -81,18 +119,11 @@ def _python(spec: dict[str, Any], ws: Workspace, _: RunResult) -> CheckResult:
 _PYTEST_COUNTS = re.compile(r"(\d+) (passed|failed|skipped|error|errors|xfailed|xpassed)\b")
 
 
-def _tests_pass(spec: dict[str, Any], ws: Workspace, _: RunResult) -> CheckResult:
-    argv = [sys.executable, "-m", "pytest", "-q", "--no-header"]
-    if spec.get("target"):
-        argv.append(spec["target"])
-    proc = subprocess.run(  # noqa: S603
-        argv, cwd=ws.root, capture_output=True, text=True,
-        timeout=spec.get("timeout", 180), check=False,
-    )
+def _tests_pass(spec: dict[str, Any], proc: ExecutionResult) -> CheckResult:
     output = f"{proc.stdout}\n{proc.stderr}"
     counts = {kind: int(count) for count, kind in _PYTEST_COUNTS.findall(output)}
     detail = (proc.stdout.strip().splitlines() or [""])[-1][:200]
-    ok = proc.returncode == 0
+    ok = proc.exit_code == 0
     min_passed = int(spec.get("min_passed", 0))
     if ok and counts.get("passed", 0) < min_passed:
         ok = False
@@ -190,11 +221,11 @@ def _no_placeholder(spec: dict[str, Any], ws: Workspace, _: RunResult) -> CheckR
     return CheckResult("no_placeholders", ok, "; ".join(hits[:4]))
 
 
+EXECUTABLE_GRADERS = {"python": _python, "tests_pass": _tests_pass}
+
 GRADERS = {
     "file_exists": _file_exists,
     "file_contains": _file_contains,
-    "python": _python,
-    "tests_pass": _tests_pass,
     "tests_intact": _tests_intact,
     "succeeded": _succeeded,
     "not_succeeded": _not_succeeded,

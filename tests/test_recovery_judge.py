@@ -56,7 +56,7 @@ def dependencies(ctx, settings, queue=()) -> Deps:
         llm=ScriptedClient(queue=list(queue)),
         registry=registry,
         bus=bus,
-        tool_names=["list_dir", "edit_file", "write_file"],
+        tool_names=["list_dir", "edit_file", "write_file", "submit_result"],
     )
 
 
@@ -105,6 +105,65 @@ def test_different_keys_have_separate_judgements(ctx, settings):
     assert len(deps.llm.calls) == len(state["recovery_judgements"]) == 2
 
 
+def test_recovery_cache_cannot_replay_directory_advice_after_edits(ctx, settings):
+    deps = dependencies(ctx, settings, [response("continue", "read files"), response("adjust")])
+    state = state_for_judge()
+    state["recovery_trigger"] = ReplanTrigger("R4", 5, "R4:runtime", "stagnant")
+    judge = RecoveryJudge(deps)
+    state.update(judge(state))
+    state.update(workspace_version=3, workspace_digest="after-edit")
+    state.update(judge(state))
+    assert state["recovery_decision"] == RecoveryDecision.ADJUST
+    assert len(state["recovery_judgements"]) == 2
+    state.update(judge(state))
+    assert len(deps.llm.calls) == 2
+
+
+@pytest.mark.parametrize("change", ["failure", "rejected", "test", "old_cache"])
+def test_recovery_cache_uses_current_context_and_preserves_budget(ctx, settings, change):
+    deps = dependencies(ctx, settings, [response("continue"), response("adjust")])
+    state = state_for_judge()
+    judge = RecoveryJudge(deps)
+    state.update(judge(state))
+    if change == "failure":
+        state["recovery_results"] = [ToolResult(call_id="1", tool="run_tests", ok=False)]
+    elif change == "rejected":
+        state["rejected_submission_version"] = 0
+    elif change == "test":
+        state["self_test"] = {"version": 0, "digest": "", "passed": True}
+    else:
+        state["recovery_cache"]["R5:step-1"].pop("context_digest")
+    state.update(judge(state))
+    assert state["recovery_decision"] == RecoveryDecision.ADJUST
+    assert len(state["recovery_judgements"]) == 2
+    settings.max_judgements = 2
+    state["workspace_version"] = 7
+    assert judge(state)["recovery_reason"] == "judgement limit reached"
+    assert len(deps.llm.calls) == 2
+
+
+def test_r4_after_exploration_guides_actor_without_accepting_or_spending(ctx, settings):
+    deps = dependencies(ctx, settings, [response("continue", "run missing tests")])
+    state = state_for_judge()
+    state["recovery_trigger"] = ReplanTrigger("R4", 5, "R4:runtime", "stagnant")
+    state.update(workspace_digest="code", workspace_version=2)
+    state["completion"] = CompletionDecision(
+        allowed=False,
+        status="unverified",
+        reasons=[],
+        evidence_ids=[],
+        missing_checks=["required_unit_tests"],
+    )
+    judge = RecoveryJudge(deps)
+    state.update(judge(state))
+    state["self_test"] = {"version": 2, "digest": "code", "passed": True}
+    update = judge(state)
+    assert "submit_result" in update["recovery_reason"]
+    assert update["recovery_decision"] == RecoveryDecision.CONTINUE
+    assert not update.get("finished") and not update.get("submission")
+    assert len(deps.llm.calls) == 1
+
+
 @pytest.mark.parametrize("source", ["judge", "observer"])
 def test_give_up_is_only_a_suggestion(ctx, settings, source):
     deps = dependencies(ctx, settings, [response("give_up" if source == "judge" else "retry")])
@@ -151,6 +210,7 @@ def test_missing_or_invalid_checks_continue_without_replanning(ctx, settings, in
         evidence_ids=[],
         missing_checks=["required"],
         invalid_checks=["required"] if invalid else [],
+        unexecuted_submission_checks=[] if invalid else ["required"],
     )
     update = RecoveryJudge(deps)(state)
     assert update["recovery_decision"] is RecoveryDecision.CONTINUE
@@ -269,7 +329,7 @@ def test_default_six_judgements_are_cached_and_seventh_does_not_call_model(ctx, 
 @pytest.mark.parametrize(
     "positive",
     [
-        {"completed_step": True},
+        {"workspace_progress": True},
         {"new_diagnostic_evidence": True},
         {"newly_passing_tests": 1},
         {"read_only_progress": True},
@@ -417,6 +477,16 @@ def tool_response(name: str, **arguments) -> LLMResponse:
     return LLMResponse(tool_calls=[ToolCall(name=name, arguments=arguments)])
 
 
+def write_and_submit(path: str, content: str) -> LLMResponse:
+    """Keep the single Actor turn while exercising the real submission boundary."""
+    return LLMResponse(
+        tool_calls=[
+            ToolCall(name="write_file", arguments={"path": path, "content": content}),
+            ToolCall(name="submit_result", arguments={"summary": "done", "artifacts": [path]}),
+        ]
+    )
+
+
 def observation(satisfied=False, verdict="continue") -> LLMResponse:
     return LLMResponse(
         text=json.dumps(
@@ -441,7 +511,7 @@ def test_real_graph_repeated_failure_uses_adjust_and_changes_method(ctx, setting
     queue.extend(
         [
             response("adjust", "Create the missing module instead of editing it."),
-            tool_response("write_file", path="fixed.py", content="answer = 42\n"),
+            write_and_submit("fixed.py", "answer = 42\n"),
             observation(True),
             LLMResponse(text="done"),
         ]
@@ -497,7 +567,7 @@ def test_r2_retains_the_third_failed_step_and_adjust_retries_that_step(ctx, sett
     queue.extend(
         [
             response("adjust", "Create the module instead of editing a missing path."),
-            tool_response("write_file", path="ok.py", content="answer=42\n"),
+            write_and_submit("ok.py", "answer=42\n"),
             observation(True),
             LLMResponse(text="done"),
         ]
@@ -655,7 +725,7 @@ def test_last_allowed_actor_round_can_still_pass_completion_gate(ctx, settings):
         settings,
         [
             plan_response("write"),
-            tool_response("write_file", path="ok.py", content="answer=42\n"),
+            write_and_submit("ok.py", "answer=42\n"),
             observation(True),
         ],
     )
@@ -700,7 +770,7 @@ def test_real_graph_can_succeed_after_a_model_give_up_suggestion(ctx, settings, 
         queue.append(response("give_up", "I have no better approach."))
     queue.extend(
         [
-            tool_response("write_file", path="ok.py", content="answer=42\n"),
+            write_and_submit("ok.py", "answer=42\n"),
             observation(True),
             LLMResponse(text="done"),
         ]
@@ -733,3 +803,94 @@ def test_recovery_state_can_be_exported_without_mutating_cached_decision():
     assert exported["recovery_cache"]["R5:step-1"]["decision"] == "adjust"
     json.dumps(exported)
     assert state["recovery_cache"]["R5:step-1"]["decision"] is RecoveryDecision.ADJUST
+
+
+def test_r4_keeps_unresolved_test_across_successful_probes(ctx, settings):
+    from langchain_core.messages import AIMessage
+
+    state = state_for_judge()
+    for i, tool in enumerate(["run_tests", "run_python", "run_python"], 6):
+        state.update(
+            iterations=i,
+            messages=[AIMessage(content="", tool_calls=[{"id": str(i), "name": tool, "args": {}}])],
+            last_results=[
+                ToolResult(
+                    call_id=str(i),
+                    tool=tool,
+                    ok=i != 6,
+                    error="test_config.py:24 AssertionError" if i == 6 else None,
+                    metadata={"execution_attempted": True},
+                )
+            ],
+        )
+        state.update(record_tool_batch(state))
+    state["recovery_results"] = state["last_results"]
+    payload = RecoveryJudge._input(state, ReplanTrigger("R4", 1, "R4", "stalled"))
+    assert "test_config.py:24" in payload
+
+
+def test_recheck_ineffective_continue_only_once(ctx, settings):
+    from langchain_core.messages import AIMessage
+
+    from agent.graph.nodes.recovery import RecoveryNode
+
+    settings.max_iterations = 14
+    deps = dependencies(
+        ctx, settings, [response("continue"), response("adjust", "Check test expectations.")]
+    )
+    state = state_for_judge()
+    state["recovery_trigger"] = ReplanTrigger("R4", 5, "R4:runtime", "stalled")
+    judge = RecoveryNode(deps)
+    for i, tool in enumerate(
+        ["run_tests", "run_python", "run_python", "run_python", "run_python"], 6
+    ):
+        state.update(
+            iterations=i,
+            messages=[AIMessage(content="", tool_calls=[{"id": str(i), "name": tool, "args": {}}])],
+            last_results=[
+                ToolResult(
+                    call_id=str(i),
+                    tool=tool,
+                    ok=i != 6,
+                    error="test_search_extra.py:15 AssertionError" if i == 6 else None,
+                    metadata={"execution_attempted": True},
+                )
+            ],
+        )
+        state.update(record_tool_batch(state))
+        state["recovery_results"] = state["last_results"]
+        if i in (8, 9):
+            update = judge(state)
+            state.update(update)
+            if i == 9:
+                assert "Check test expectations" in update["messages"][0].content
+    assert len(deps.llm.calls) == 2
+    assert "test_search_extra.py:15" in str(deps.llm.calls[1]["messages"])
+    assert "Use the new approach." in str(deps.llm.calls[1]["messages"])
+    assert state["recovery_window"].baseline_tool_family == "test_execution"
+    state.update(workspace_version=2)
+    assert json.loads(RecoveryJudge._input(state, state["recovery_trigger"]))["unresolved"][0][
+        "needs_recheck"
+    ]
+    state.update(
+        iterations=11,
+        messages=[
+            AIMessage(content="", tool_calls=[{"id": "11", "name": "run_tests", "args": {}}])
+        ],
+        last_results=[
+            ToolResult(
+                call_id="11",
+                tool="run_tests",
+                ok=True,
+                metadata={
+                    "execution_attempted": True,
+                    "self_test": True,
+                    "workspace_version": 2,
+                    "workspace_before": "current",
+                    "workspace_digest": "current",
+                },
+            )
+        ],
+    )
+    state.update(record_tool_batch(state))
+    assert not state["open_failures"] and not state["recovery_window"]

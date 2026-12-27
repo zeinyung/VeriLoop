@@ -11,6 +11,7 @@ from langgraph.types import interrupt
 from agent.graph.nodes.common import Deps
 from agent.graph.nodes.recovery import terminal_reason
 from agent.graph.state import AgentState
+from agent.graph.strategy import CONTROL_TOOLS
 from agent.observability.events import EventType
 from agent.policy.risk import RiskPolicy, classify
 
@@ -23,7 +24,15 @@ def required_tool_call_id(call: MessageToolCall) -> str:
     return call_id
 
 
-def submission_batch_error(calls: list[MessageToolCall]) -> str | None:
+def submission_batch_error(
+    calls: list[MessageToolCall], *, planned_checks: bool = False
+) -> str | None:
+    if len(calls) > 1 and any(c["name"] in CONTROL_TOOLS for c in calls):
+        return "control request must be the only tool call in a batch"
+    if planned_checks and any(call["name"] == "propose_goal_checks" for call in calls):
+        return "CheckPlanner proposes acceptance checks after submission"
+    if len({required_tool_call_id(call) for call in calls}) != len(calls):
+        return "duplicate tool call ID in batch"
     positions = [index for index, call in enumerate(calls) if call["name"] == "submit_result"]
     if len(positions) > 1:
         return "submit_result may appear only once in a tool batch"
@@ -57,7 +66,9 @@ def approval(state: AgentState, deps: Deps) -> AgentState:
                 for call in message.tool_calls
             }
         )
-    batch_error = submission_batch_error(message.tool_calls)
+    batch_error = submission_batch_error(
+        message.tool_calls, planned_checks=bool(state.get("acceptance_criteria"))
+    )
     if batch_error is not None:
         return AgentState(
             approval_refusals={

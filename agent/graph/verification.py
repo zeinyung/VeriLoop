@@ -20,7 +20,14 @@ from langchain_core.messages import HumanMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.types import interrupt
 
-from agent.checks import CheckOutcome, ProposedCheck, ReviewRecord, ReviewVerdict, checks_digest
+from agent.checks import (
+    CheckOutcome,
+    ProposedCheck,
+    ReviewRecord,
+    ReviewVerdict,
+    TaskContract,
+    checks_digest,
+)
 from agent.errors import LLMError, SandboxViolation, StructuredOutputError, ToolError
 from agent.graph.check_runner import (
     build_required_checks as build_required_checks,
@@ -30,14 +37,12 @@ from agent.graph.check_runner import (
     run_check,
 )
 from agent.graph.protected_tests import ProtectedTests, is_pytest_command
+from agent.graph.strategy import cursor_plan
 from agent.graph.verification_progress import (
     normalize_failure_signature as normalize_failure_signature,
 )
 from agent.graph.verification_progress import (
     progress_from_gate,
-)
-from agent.graph.verification_progress import (
-    progress_from_observation as progress_from_observation,
 )
 from agent.graph.verification_types import (
     CheckSpec,
@@ -54,7 +59,7 @@ from agent.graph.verification_types import (
 from agent.observability.events import EventType
 from agent.policy.risk import RiskPolicy, classify_argv
 from agent.tools.registry import ToolContext
-from agent.types import RunStatus, StepStatus, Usage
+from agent.types import RunStatus, Usage
 from agent.workspace.protected import ProtectedPaths
 from agent.workspace.watcher import WorkspaceChange, WorkspaceWatcher
 
@@ -182,15 +187,19 @@ def record_submission_candidate(
         return "candidate recorded; acceptance is pending verification"
 
 
-def collect_submission_candidate(ctx: ToolContext, state: AgentState) -> AgentState:
+def collect_submission_candidate(
+    ctx: ToolContext, state: AgentState, *, consume: bool = True,
+) -> AgentState:
     """把本批工具登记的候选移入 state，保留拒绝时恢复计划游标所需的步骤 ID。"""
     from agent.graph.state import AgentState
 
     pending = ctx.scratch.get("submitted")
     if pending is None or ctx.scratch.get("submission_accepted"):
         return AgentState()
-    candidate = {**ctx.scratch.pop("submitted"), "artifacts": list(pending["artifacts"])}
-    plan = state.get("plan")
+    if consume:
+        ctx.scratch.pop("submitted")
+    candidate = {**pending, "artifacts": list(pending["artifacts"])}
+    plan = cursor_plan(state)
     candidate["step_id"] = plan.current.id if plan is not None and plan.current else None
     return AgentState(
         submission=candidate,
@@ -214,9 +223,11 @@ class CompletionGate:
             [AgentState, list[ProposedCheck]], tuple[ReviewVerdict, Usage]
         ] | None = None,
         protected_snapshot: dict[str, object] | None = None,
+        contract: TaskContract | None = None,
     ) -> None:
         self.ctx = ctx
         self.reviewer = reviewer
+        self.contract = contract or TaskContract(delivery_kind="execute")
         self._confirmed_checks: list[ProposedCheck] = []
         self._confirmed_digest: str | None = None
         self._base_checks = tuple(
@@ -264,7 +275,9 @@ class CompletionGate:
                 coverage=[check.requirement, check.coverage],
             )
             for index, check in enumerate(checks)
-            if check.command is not None and digest is not None
+            if check.command is not None
+            and digest is not None
+            and not any(prev.command == check.command for prev in checks[:index])
         ]
         self._checks = (*self._base_checks, *dynamic)
         self._protected = {
@@ -451,7 +464,6 @@ class CompletionGate:
     @staticmethod
     def _read_only_delivery(state: AgentState) -> bool:
         """A completed read with an unchanged start snapshot needs no code command."""
-        plan = state.get("plan")
         return bool(
             state.get("initial_workspace_files") is not None
             and state.get("initial_workspace_files") == state.get("workspace_files")
@@ -459,11 +471,6 @@ class CompletionGate:
             and not state.get("successful_write_tool", False)
             and not state.get("code_tool_used", False)
             and not state.get("artifacts")
-            and plan is not None
-            and plan.verification_intent == "read_only"
-            and plan.steps
-            and all(step.expected_tool in READ_EVIDENCE_TOOLS | {"submit_result"}
-                    for step in plan.steps)
         )
 
     def _review_needed(self) -> bool:
@@ -484,7 +491,9 @@ class CompletionGate:
             and len(verdict.items) == len(self._confirmed_checks)
             and all(
                 item.requirement == check.requirement
-                and item.passed and item.evidence.strip()
+                and item.passed
+                and item.gap not in ("violation", "insufficient_evidence")
+                and item.evidence.strip()
                 for item, check in zip(verdict.items, self._confirmed_checks, strict=True)
             )
         )
@@ -507,7 +516,10 @@ class CompletionGate:
             exit_code = None
             evidence_id = None
             if proposal.command is not None and self._confirmed_digest is not None:
-                check_id = f"confirmed_{self._confirmed_digest[:16]}_{index}"
+                first = next(
+                    i for i, c in enumerate(self._confirmed_checks) if c.command == proposal.command
+                )
+                check_id = f"confirmed_{self._confirmed_digest[:16]}_{first}"
                 check = next(item for item in self._checks if item.check_id == check_id)
                 evidence = self._latest(state, check)
                 command_status = (
@@ -525,9 +537,12 @@ class CompletionGate:
                     item = record.verdict.items[index]
                     review_evidence = item.evidence
                     review_status = (
-                        "passed" if record.verdict.task_covered
+                        "passed"
+                        if record.verdict.task_covered
                         and item.requirement == proposal.requirement
-                        and item.passed and item.evidence.strip()
+                        and item.passed
+                        and item.gap not in ("violation", "insufficient_evidence")
+                        and item.evidence.strip()
                         else "failed"
                     )
             outcomes.append(CheckOutcome(
@@ -559,16 +574,25 @@ class CompletionGate:
             )
         ]
         reasons: list[str] = []
-        plan = state.get("plan")
         if (
-            plan is None
-            or not plan.steps
-            or not plan.complete
-            or state.get("error")
+            state.get("error") or state.get("program_stop_reason")
+            or state.get("status") in (RunStatus.ABORTED, RunStatus.FAILED)
             or any(not result.ok for result in state.get("last_results", []))
         ):
-            reasons.append("G1: the plan is incomplete or the run was aborted")
-        read_only = not required and self._read_only_delivery(state)
+            reasons.append("G1: run stopped or tool batch failed")
+        read_only = self.contract.delivery_kind == "read_only"
+        if read_only and not self._read_only_delivery(state):
+            reasons.append("G2: read-only delivery needs a successful read and unchanged workspace")
+        if (
+            state.get("acceptance_criteria")
+            and state.get("submission")
+            and (
+                not self._confirmed_checks
+                or state.get("proposed_checks") != self._confirmed_checks
+                or state.get("proposal_feedback")
+            )
+        ):
+            reasons.append("G2: current acceptance proposal is not confirmed")
         if not required and not read_only:
             reasons.append("G2: no trusted required checks declared")
         if missing:
@@ -594,7 +618,7 @@ class CompletionGate:
         allowed, partial = not reasons, bool(passed and (missing or review_missing))
         return CompletionDecision(
             allowed=allowed,
-            status=("unverified" if read_only else "verified") if allowed
+            status=("unverified" if not required else "verified") if allowed
             else "executed_only" if partial else "unverified",
             reasons=reasons,
             evidence_ids=[
@@ -603,6 +627,10 @@ class CompletionGate:
                 if (item := self._latest(state, check)) is not None
             ],
             missing_checks=missing,
+            unexecuted_submission_checks=[
+                check.check_id for check in required
+                if state.get("submission") and self._latest(state, check) is None
+            ],
             invalid_checks=invalid,
         )
 
@@ -752,15 +780,13 @@ class CompletionGate:
             elif candidate is not None:
                 if not self.ctx.scratch.get("submission_accepted"):
                     self.ctx.scratch.pop("submitted", None)
-                updates.update(AgentState(submission=None, artifacts=[]))
-                plan = current.get("plan")
-                if plan is not None:
-                    restored = plan.model_copy(deep=True)
-                    for step in restored.steps:
-                        if step.id == candidate.get("step_id") and step.status is StepStatus.DONE:
-                            step.status = StepStatus.PENDING
-                            step.notes = "candidate rejected; correct and resubmit"
-                    updates["plan"] = restored
+                updates.update(
+                    AgentState(
+                        submission=None,
+                        artifacts=[],
+                        rejected_submission_version=latest.workspace_version,
+                    )
+                )
                 updates["messages"] = [
                     *updates.get("messages", []),
                     HumanMessage(content="Candidate rejected; it may be corrected and resubmitted. "
@@ -795,6 +821,8 @@ class CompletionGate:
         current["required_checks"] = self.required_checks
         feedback: list[str] = []
         if execute:
+            # A re-submission can have the same files but must get a fresh model verdict.
+            current["review"] = None
             for check in self._checks:
                 if not check.required or self._passed(current, check):
                     continue
@@ -836,8 +864,12 @@ class CompletionGate:
                             + (output.stdout + "\n" + output.stderr)[-3000:]
                         )
                 current.update(refresh())
-            if self._review_needed() and all(
-                self._passed(current, check) for check in self._checks if check.required
+            if (
+                self._review_needed()
+                and (
+                    not current.get("acceptance_criteria") or any(c.required for c in self._checks)
+                )
+                and all(self._passed(current, check) for check in self._checks if check.required)
             ):
                 candidate = current.get("submission")
                 if candidate is not None and self.reviewer is not None:
@@ -862,6 +894,11 @@ class CompletionGate:
                                 "passed" if self._review_passed(current)
                                 else "inconclusive or failed"
                             ) + f"; {verdict.reason}"
+                        )
+                        feedback.extend(
+                            f"{item.requirement} ({item.gap or 'failed'}): {item.evidence[:500]}"
+                            for item in verdict.items
+                            if not item.passed or item.gap
                         )
                     except (LLMError, StructuredOutputError, ToolError) as exc:
                         feedback.append(f"Independent review unavailable: {exc}")

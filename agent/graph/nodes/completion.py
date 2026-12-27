@@ -12,13 +12,17 @@ from pydantic import ValidationError
 from agent.checks import ProposedCheck, checks_digest
 from agent.graph.nodes.common import Deps
 from agent.graph.nodes.recovery import record_terminal_round, terminal_reason
+from agent.graph.nodes.reviewer import mapped_checks
+from agent.graph.plan_progress import reopen_step
 from agent.graph.replan_policy import evaluate, record_round, suppressed_trigger
 from agent.graph.state import AgentState, merge_usage
+from agent.graph.strategy import cursor_plan
 from agent.graph.verification import CompletionGate, exclusive_workspace
+from agent.graph.verification_progress import progress_from_tools
 from agent.graph.verification_types import CompletionDecision
 from agent.memory.runtime import MemoryRuntime
 from agent.observability.events import EventType
-from agent.types import RunStatus, StepStatus, Verdict
+from agent.types import RunStatus, Verdict
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +45,8 @@ class CompletionNodes:
 
     def completion(self, state: AgentState) -> AgentState:
         confirmation = self._confirm_proposal(state)
+        if confirmation.get("proposal_feedback"):
+            return confirmation
         if confirmation:
             state = AgentState(**{**state, **confirmation})
         self.gate.use_confirmed_checks(
@@ -49,15 +55,21 @@ class CompletionNodes:
         plan = state.get("plan")
         observation = state.get("last_observation")
         results = list(state.get("last_results", []))
+        # Older checkpoints collected tool batches before progress was tracked here.
+        # Recover the signal without charging the batch or its failure budget twice.
+        backfill = AgentState()
+        if "progress_read_fingerprints" not in state and results:
+            backfill = progress_from_tools(state, results)
+            state = AgentState(**{**state, **backfill})
         if self.gate_enabled:
             has_candidate = bool(
                 state.get("submission") or self.d.ctx.scratch.get("submitted")
             )
             updates = self._evaluate_with_capture(
                 state,
-                execute=has_candidate and bool(plan and plan.complete)
-                and all(result.ok for result in results),
+                execute=has_candidate and all(result.ok for result in results),
             )
+            updates = AgentState(**{**backfill, **updates})
             if updates.get("submission_revalidation_pending"):
                 updates.update(confirmation)
                 return updates
@@ -82,50 +94,34 @@ class CompletionNodes:
 
         # 策略需要原始本批结果，但返回通道仍遵循 gate 的清空结果。
         current = AgentState(**{**state, **updates, "last_results": results})
-        updates.update(record_terminal_round(current))
+        terminal = record_terminal_round(
+            current, no_progress_rounds=self.d.settings.no_progress_rounds
+        )
+        updates.update(terminal)
+        if terminal and (signal := current.get("progress")):
+            self.d.bus.emit(
+                EventType.PROGRESS_EVALUATED,
+                iteration=current["iterations"],
+                diagnostic=signal.new_diagnostic_evidence,
+                read_only=signal.read_only_progress,
+                workspace=signal.workspace_progress,
+                first_self_test_pass=signal.first_self_test_pass,
+                newly_passing_tests=signal.newly_passing_tests,
+                no_progress_streak=terminal["no_progress_streak"],
+                exploration=signal.exploration,
+                buffered=terminal["progress"].buffered,
+                exploration_used=terminal["exploration_used"],
+                verification_grace=(
+                    terminal.get("verification_grace_round") == current["iterations"]
+                ),
+            )
+        if current.get("finished") and current.get("recovery_window"):
+            updates["recovery_window"] = None
         current.update(updates)
         current["last_results"] = results
-        window = current.get("recovery_window")
-        signal = current.get("progress")
-        progressed = bool(
-            signal
-            and (
-                signal.new_diagnostic_evidence
-                or signal.completed_step
-                or signal.newly_passing_tests > 0
-                or signal.read_only_progress
-            )
-        )
-        if window is not None and (
-            progressed or (observation is not None and observation.step_satisfied)
-        ):
-            updates["recovery_window"] = None
-            current["recovery_window"] = None
-            self.d.bus.emit(
-                EventType.RECOVERY_WINDOW,
-                action="closed",
-                recovery_epoch=window.recovery_epoch,
-                reason="effective progress",
-            )
         updates["recovery_trigger"] = None
         updates["recovery_results"] = list(results)
         observation = current.get("last_observation")
-        if observation is not None and observation.step_id and current.get("plan"):
-            attempted = next(
-                (
-                    step
-                    for step in current["plan"].steps
-                    if step.id == observation.step_id
-                ),
-                None,
-            )
-            if attempted is not None and attempted.status is StepStatus.FAILED:
-                # Observer 已推进游标；策略仍评估刚尝试的步骤，不修改真实计划。
-                policy_plan = current["plan"].model_copy(deep=True)
-                for step in policy_plan.steps:
-                    if step.id == attempted.id:
-                        step.status = StepStatus.ACTIVE
-                current["plan"] = policy_plan
         if observation is not None and observation.verdict is Verdict.GIVE_UP:
             updates["give_up_suggested"] = True
         stop = terminal_reason(current, self.d.settings)
@@ -166,17 +162,44 @@ class CompletionNodes:
         digest = checks_digest(state["run_id"], proposed)
         if digest == state.get("confirmed_checks_digest"):
             return AgentState()
-        response = interrupt({
-            "kind": "checklist_confirmation",
-            "call_id": f"checks-{digest[:16]}",
-            "tool": "propose_goal_checks",
-            "args": {"checks": [
-                check.model_dump(mode="json", exclude_defaults=True) for check in proposed
-            ]},
-            "risk": {"level": "approve", "reasons": ["confirm acceptance criteria"]},
-            "expires_at": None,
-            "wait_started_at": time.time(),
-        })
+
+        def rejection(reason: str) -> AgentState:
+            if state.get("acceptance_criteria"):
+                return AgentState(
+                    **waited,
+                    rejected_proposal=digest,
+                    proposal_feedback=reason or "rejected",
+                    program_stop_reason="Acceptance proposal rejected twice"
+                    if state.get("rejected_proposal")
+                    else None,
+                )
+            return AgentState(
+                **waited,
+                proposed_checks=[],
+                messages=[
+                    HumanMessage(
+                        content=f"Acceptance proposal rejected: {reason}. "
+                        "Revise and propose it again."
+                    )
+                ],
+            )
+
+        response = interrupt(
+            {
+                "kind": "checklist_confirmation",
+                "call_id": f"checks-{digest[:16]}",
+                "tool": "propose_goal_checks",
+                "args": {
+                    "criteria": state.get("acceptance_criteria", {}),
+                    "checks": [
+                        check.model_dump(mode="json", exclude_defaults=True) for check in proposed
+                    ],
+                },
+                "risk": {"level": "approve", "reasons": ["confirm acceptance criteria"]},
+                "expires_at": None,
+                "wait_started_at": time.time(),
+            }
+        )
         approval_id = f"{state['run_id']}:checks-{digest[:16]}"
         waited = AgentState()
         if isinstance(response, dict) and response.get("approval_id") == approval_id:
@@ -198,27 +221,22 @@ class CompletionNodes:
                 response.get("reason", "rejected")
                 if isinstance(response, dict) else "rejected"
             )
-            return AgentState(
-                **waited,
-                proposed_checks=[], confirmed_checks=[], confirmed_checks_digest=None,
-                messages=[HumanMessage(content=f"Acceptance proposal rejected: {reason}. "
-                                       "Revise and propose it again.")],
-            )
+            return rejection(str(reason))
         try:
             approved = [ProposedCheck.model_validate(item)
                         for item in response.get("checks", proposed)]
+            if state.get("acceptance_criteria"):
+                approved = mapped_checks(state, approved)
             if not approved:
                 raise ValueError("confirmed checklist cannot be empty")
         except (TypeError, ValueError, ValidationError) as exc:
-            return AgentState(
-                **waited,
-                proposed_checks=[], confirmed_checks=[], confirmed_checks_digest=None,
-                messages=[HumanMessage(content=f"Invalid acceptance confirmation: {exc}. "
-                                       "Revise and propose it again.")],
-            )
+            if state.get("acceptance_criteria"):
+                return rejection("Invalid acceptance confirmation. Check IDs and argv.")
+            return rejection(f"Invalid acceptance confirmation: {exc}")
         updates = AgentState(
             **waited,
             proposed_checks=approved,
+            rejected_proposal=None,
             confirmed_checks=approved,
             confirmed_checks_digest=checks_digest(state["run_id"], approved),
         )
@@ -235,7 +253,12 @@ class CompletionNodes:
     ) -> AgentState:
         """Keep acceptance and optional memory capture in one workspace lease."""
         with exclusive_workspace(self.d.ctx):
+            candidate = state.get("submission")
             updates = self.gate.evaluate(state, execute=execute, final=final)
+            if candidate and "submission" in updates and updates["submission"] is None:
+                restored = reopen_step(cursor_plan(state), candidate.get("step_id"), rejected=True)
+                if restored is not None:
+                    updates["plan"] = restored
             if self.memory_runtime is None or updates.get("submission_revalidation_pending"):
                 return updates
             try:

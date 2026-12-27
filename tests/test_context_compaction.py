@@ -8,9 +8,9 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, StateGraph
 
+from agent.context.act import build_act_segments
 from agent.context.compaction import history_view
 from agent.errors import ConfigError
-from agent.graph.nodes.actor import ActorNode
 from agent.graph.nodes.common import Deps
 from agent.graph.nodes.context_prepare import ContextPrepareNode
 from agent.graph.state import AgentState, initial_state
@@ -63,8 +63,32 @@ def make_case(ctx, settings, responder=None):
     return state, deps
 
 
-def test_rolling_summary_recovers_same_view_and_keeps_original_constraints(ctx, settings, tmp_path):
+@pytest.mark.parametrize("strategy", ["react", "plan_execute"])
+def test_strategy_context_compaction(ctx, settings, strategy):
     state, deps = make_case(ctx, settings)
+    state["active_strategy"] = strategy
+    state["trusted_run"] = {
+        "contract": {"delivery_kind": "execute"},
+        "checks": [{"check_id": "trusted_unit"}],
+    }
+    if strategy == "react":
+        del state["plan"]
+    state.update(ContextPrepareNode(deps)(state))
+    assert state["context_state"]["revision"] == 1
+    view = build_act_segments(state, state.get("plan"), settings)
+    assert "trusted_unit" in str(view["task"])
+    assert "preserve public APIs" in str(view["summary"])
+    assert "first unfinished" not in str(view)
+    assert ("inspect" in str(view["plan"])) == (strategy == "plan_execute")
+
+
+@pytest.mark.parametrize("planned", [True, False])
+def test_rolling_summary_recovers_same_view_and_keeps_original_constraints(
+    ctx, settings, tmp_path, planned
+):
+    state, deps = make_case(ctx, settings)
+    if not planned:
+        del state["plan"]
     updates = ContextPrepareNode(deps)(state)
     assert updates["context_state"]["revision"] == 1
     assert updates["usage"].usd == 0.001
@@ -80,17 +104,17 @@ def test_rolling_summary_recovers_same_view_and_keeps_original_constraints(ctx, 
         graph.compile(checkpointer=SqliteSaver(conn)).invoke(state, config, durability="sync")
     with sqlite3.connect(path, check_same_thread=False) as conn:
         restored = graph.compile(checkpointer=SqliteSaver(conn)).get_state(config).values
-    segments = ActorNode._context_segments(restored, restored["plan"])
+    segments = build_act_segments(restored, restored.get("plan"))
     assert state["task"] in segments["task"][0].content
     assert "preserve public APIs" in segments["summary"][0].content
     assert len(segments["history"]) == 2
     worker = """import sqlite3,sys
 from langgraph.checkpoint.sqlite import SqliteSaver
-from agent.graph.nodes.actor import ActorNode
+from agent.context.act import build_act_segments
 with sqlite3.connect(sys.argv[1]) as connection:
     saved=SqliteSaver(connection).get_tuple({'configurable':{'thread_id':sys.argv[2]}})
     state=saved.checkpoint['channel_values']
-    view=ActorNode._context_segments(state,state['plan'])
+    view=build_act_segments(state,state.get('plan'))
     assert 'do not change public APIs' in view['task'][0].content
     assert 'preserve public APIs' in view['summary'][0].content
     assert len(view['history'])==2
@@ -145,7 +169,7 @@ def test_unknown_context_version_and_mutated_summary_sources_are_rejected(ctx, s
     state.update(ContextPrepareNode(deps)(state))
     state["messages"][0] = AIMessage(id="changed", content="changed")
     with pytest.raises(ConfigError, match="coverage"):
-        ActorNode._context_segments(state, state["plan"])
+        build_act_segments(state, state["plan"])
 
 
 def test_latest_explicit_user_constraint_is_never_summarized(ctx, settings):

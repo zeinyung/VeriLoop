@@ -18,6 +18,7 @@ from typing import Any, cast
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
+from agent.checks import DeliveryKind, TaskContract
 from agent.config import Settings, get_settings
 from agent.context.ownership import run_lock
 from agent.context.storage import cleanup_marker
@@ -26,7 +27,9 @@ from agent.errors import ContextBudgetError, StructuredOutputError
 from agent.graph.builder import build_graph
 from agent.graph.check_runner import build_required_checks, capture_protected_tests
 from agent.graph.nodes import Deps
+from agent.graph.replan_policy import validate_scope_version
 from agent.graph.state import AgentState, initial_state
+from agent.graph.strategy import STRATEGIES, Strategy, strategy_contract, validate_strategy
 from agent.graph.verification_types import CheckSpec
 from agent.llm.base import LLMClient, build_client
 from agent.memory.openviking_backend import OpenVikingMemoryBackend
@@ -36,6 +39,7 @@ from agent.observability.metrics import RunMetrics
 from agent.observability.metrics import registry as metrics_registry
 from agent.observability.tracing import TraceWriter
 from agent.rag.retriever import Retriever
+from agent.runtime_state import read_snapshots, trusted_snapshot
 from agent.tools import registry as tool_registry
 from agent.tools.registry import ToolContext, ToolRegistry
 from agent.tools.sandbox import Workspace
@@ -59,6 +63,7 @@ class Agent:
         trace: bool = True,
         allowed_roots: list[Path] | None = None,
         _evaluation_gate_override: bool | None = None,
+        _evaluation_variant: str | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.llm = llm or build_client(self.settings)
@@ -69,6 +74,7 @@ class Agent:
         self.trace = trace
         self.allowed_roots = allowed_roots
         self._evaluation_gate_override = _evaluation_gate_override
+        self._evaluation_variant = _evaluation_variant
 
     def run(
         self,
@@ -80,14 +86,29 @@ class Agent:
         bus: EventBus | None = None,
         task_checks: list[CheckSpec] | None = None,
         resume: dict[str, Any] | None = None,
+        strategy: Strategy | None = None,
+        delivery_kind: DeliveryKind | None = None,
     ) -> RunResult:
         run_id = run_id or new_id("run")
         workspace_path = workspace or (self.settings.workspace_root / run_id)
         self.settings.assert_trusted_paths_outside_workspace(workspace_path)
+        if strategy is not None and strategy not in STRATEGIES:
+            raise ValueError("invalid strategy")
         # Acquire before creating watcher/events/checkpoint, including on resume.
         with run_lock(self.settings.trace_dir, run_id):
             if cleanup_marker(self.settings.trace_dir, run_id).exists():
                 raise ValueError("run is marked for cleanup; use a new run_id")
+            if resume is not None and "approval_id" in resume:
+                current = read_snapshots(self.settings.trace_dir, run_id).get(run_id)
+                if (
+                    current is None
+                    or not current.approval_id(run_id)
+                    or current.approval_id(run_id) != resume["approval_id"]
+                ):
+                    raise ValueError("pending approval changed")
+                trusted_snapshot(current.values, run_id, str(Path(workspace_path).resolve()))
+                if current.values.get("task") != task:
+                    raise ValueError("approval task changed")
             return self._run_owned(
                 task,
                 run_id=run_id,
@@ -95,6 +116,8 @@ class Agent:
                 project=project,
                 bus=bus,
                 task_checks=task_checks,
+                delivery_kind=delivery_kind,
+                strategy=strategy,
                 resume=resume,
             )
 
@@ -108,6 +131,8 @@ class Agent:
         bus: EventBus | None = None,
         task_checks: list[CheckSpec] | None = None,
         resume: dict[str, Any] | None = None,
+        strategy: Strategy | None = None,
+        delivery_kind: DeliveryKind | None = None,
     ) -> RunResult:
         run_id = run_id or new_id("run")
         started = time.time()
@@ -133,10 +158,9 @@ class Agent:
         bus.run_id = run_id
 
         metrics = RunMetrics(run_id)
-        metrics.attach(bus)
+        detach_metrics = metrics.attach(bus)
         writer = TraceWriter(run_id, self.settings.trace_dir) if self.trace else None
-        if writer:
-            writer.attach(bus)
+        detach_writer = writer.attach(bus) if writer else None
 
         def on_files_changed(change: WorkspaceChange) -> None:
             if retriever is not None:
@@ -182,6 +206,9 @@ class Agent:
         checkpoint_conn = None
         result: RunResult | None = None
         starting_usage = Usage()
+        final: dict[str, Any] = {}
+        requested = strategy or "legacy"
+        invoking = False
         try:
             if self.settings.sandbox == "docker":
                 # 授权断言已在上面执行；这里在任务开始前启动容器并挂载遮蔽剩余敏感文件。
@@ -206,8 +233,23 @@ class Agent:
                 if checkpointer.get_tuple({"configurable": {"thread_id": run_id}}) is not None:
                     raise ValueError("run_id already has a checkpoint; resume the existing run")
                 required_checks = build_required_checks(ws.root, task_checks)
+                contract = TaskContract(
+                    delivery_kind="execute" if delivery_kind is None else delivery_kind
+                )
                 trusted_run = {
-                    "version": 1,
+                    "version": 3,
+                    "progress_version": 3,
+                    "acceptance_version": int(
+                        self._evaluation_gate_override is None
+                        and contract.delivery_kind == "execute"
+                    ),
+                    "fixed_evaluation": self._evaluation_gate_override is True
+                    and any(
+                        c.required and c.check_id == "required_unit_tests" for c in required_checks
+                    ),
+                    "requested_strategy": requested,
+                    **strategy_contract(requested, self._evaluation_variant),
+                    "contract": contract.model_dump(mode="json"),
                     "run_id": run_id,
                     "workspace": str(ws.root),
                     "checks": [check.model_dump(mode="json") for check in required_checks],
@@ -218,18 +260,26 @@ class Agent:
                 saved_values = (
                     saved.checkpoint.get("channel_values", {}) if saved is not None else {}
                 )
-                snapshot = (
-                    saved_values.get("trusted_run") if isinstance(saved_values, dict) else None
-                )
+                snapshot = trusted_snapshot(saved_values, run_id, str(ws.root))
+                validate_strategy(snapshot, saved_values)
+                if self._evaluation_variant and snapshot.get("variant") != self._evaluation_variant:
+                    raise ValueError("cannot change experiment variant on resume")
+                requested = snapshot["requested_strategy"] if snapshot["version"] == 3 else "legacy"
+                final = saved_values
                 if (
-                    not isinstance(snapshot, dict)
-                    or snapshot.get("version") != 1
-                    or snapshot.get("run_id") != run_id
-                    or snapshot.get("workspace") != str(ws.root)
-                    or not isinstance(snapshot.get("checks"), list)
-                    or not isinstance(snapshot.get("protected_tests"), dict)
+                    strategy is not None
+                    or {"strategy", "requested_strategy", "active_strategy"} & resume.keys()
                 ):
-                    raise ValueError("trusted initial run snapshot is missing or invalid")
+                    raise ValueError("strategy cannot be replaced on resume")
+                validate_scope_version(saved_values.get("recovery_scope_version", 1))
+                if saved_values.get("task") != task or delivery_kind is not None:
+                    raise ValueError("task and delivery contract cannot be replaced on resume")
+                # V1 had no trusted read-only grant. Never infer one from a saved plan.
+                contract = (
+                    TaskContract(delivery_kind="execute")
+                    if snapshot["version"] == 1
+                    else TaskContract.model_validate(snapshot.get("contract"))
+                )
                 trusted_run = snapshot
                 checkpoint_usage = Usage.model_validate(saved_values.get("usage", Usage()))
                 starting_usage = checkpoint_usage
@@ -256,6 +306,10 @@ class Agent:
             usage_ledger = UsageLedger(self.settings.trace_dir, run_id, checkpoint_usage)
             starting_usage = usage_ledger.reconcile(checkpoint_usage, receipt_count)
             ctx.scratch["usage_ledger"] = usage_ledger
+            if requested != "legacy" and (
+                self._evaluation_gate_override is False or not self.settings.event_replanning
+            ):
+                raise ValueError("strategy requires evidence gate and event replanning")
             graph = build_graph(
                 deps,
                 required_checks=required_checks,
@@ -266,6 +320,7 @@ class Agent:
                 ),
                 checkpointer=checkpointer,
                 protected_snapshot=trusted_run["protected_tests"],
+                contract=contract,
             )
             if resume is not None:
                 reconciled = usage_ledger.reconcile(checkpoint_usage, receipt_count)
@@ -274,16 +329,27 @@ class Agent:
                         {"configurable": {"thread_id": run_id}},
                         {"usage": reconciled, "usage_receipt_count": len(usage_ledger.receipts)},
                     )
+            if resume is None:
+                initial = initial_state(run_id, task, trusted_run=trusted_run)
+                final = dict(initial)
+                bus.emit(
+                    EventType.STRATEGY_SELECTED,
+                    requested_strategy=requested,
+                    active_strategy=initial["active_strategy"],
+                    reason=initial["strategy_reason"],
+                    strategy_version=trusted_run["strategy_version"],
+                    variant=trusted_run["variant"],
+                )
+            invoking = True
             final = graph.invoke(
-                initial_state(run_id, task, trusted_run=trusted_run)
-                if resume is None
-                else Command(resume=resume),
+                initial if resume is None else Command(resume=resume),
                 config={
                     "recursion_limit": self.settings.max_iterations * 9 + 30,
                     "configurable": {"thread_id": run_id},
                 },
                 durability="sync",
             )
+            invoking = False
             if "__interrupt__" in final:
                 pending = final["__interrupt__"]
                 payload = getattr(pending[0], "value", {}) if pending else {}
@@ -304,6 +370,16 @@ class Agent:
             else:
                 result = self._to_result(run_id, task, final, started)
         except Exception as exc:  # noqa: BLE001 - 单次运行失败不能拖垮服务器
+            if invoking and requested == "auto":
+                # A later node may fail after the switch was durably checkpointed.
+                try:
+                    latest = checkpointer.get({"configurable": {"thread_id": run_id}})
+                    if latest is not None:
+                        values = latest["channel_values"]
+                        validate_strategy(trusted_run, values)
+                        final = values
+                except (sqlite3.Error, ValueError, TypeError, KeyError) as restore_error:
+                    log.warning("run %s cannot recover strategy: %s", run_id, restore_error)
             if isinstance(exc, StructuredOutputError):
                 log.warning("run %s stopped on invalid structured output: %s", run_id, exc)
                 summary = (
@@ -321,6 +397,7 @@ class Agent:
                 run_id=run_id,
                 task=task,
                 status=RunStatus.ABORTED,
+                iterations=final.get("iterations", 0),
                 summary=summary,
                 usage=starting_usage
                 + Usage(
@@ -340,10 +417,20 @@ class Agent:
                 backend.stop()
             if checkpoint_conn is not None:
                 checkpoint_conn.close()
-            if writer:
+            detach_metrics()
+            if writer and detach_writer:
+                detach_writer()
                 writer.close()
 
         assert result is not None
+        result.requested_strategy = requested
+        result.active_strategy = final.get(
+            "active_strategy", None if requested == "auto" else requested
+        )
+        result.strategy_reason = final.get(
+            "strategy_reason", "not_started" if requested == "auto" else "manual"
+        )
+        result.strategy_switch_count = final.get("strategy_switch_count", 0)
         metrics_registry.record({**metrics.snapshot(), "status": result.status.value, "task": task})
         return result
 

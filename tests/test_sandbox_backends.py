@@ -14,8 +14,10 @@ from agent.graph.verification import CheckSpec, run_check
 from agent.sandbox.base import ExecutionRequest, SandboxBackend
 from agent.sandbox.docker import DockerBackend
 from agent.sandbox.local import LocalBackend
-from agent.tools.registry import ToolContext
+from agent.tools import shell
+from agent.tools.registry import ToolContext, registry
 from agent.tools.sandbox import Workspace
+from agent.types import ExecutionResult, ToolCall
 
 
 def _docker_ready() -> bool:
@@ -52,6 +54,61 @@ DOCKER_AVAILABLE = _docker_ready() and _image_ready()
 requires_docker = pytest.mark.skipif(
     not DOCKER_AVAILABLE, reason="docker 或 aca-sandbox:latest 镜像不可用"
 )
+
+
+@pytest.mark.parametrize("sandbox,python", [("local", sys.executable), ("docker", "python")])
+def test_exploration_argv(ctx, monkeypatch, sandbox, python):
+    ctx.settings = ctx.settings.model_copy(update={"sandbox": sandbox})
+    calls = []
+
+    def capture(argv, context, timeout):
+        calls.append((argv, timeout))
+        return ExecutionResult(exit_code=0, stdout="", stderr="", backend=sandbox)
+
+    monkeypatch.setattr(shell, "_execute_result", capture)
+    code = "print('two words')"
+    target = "tests/test_sample.py::test_ok"
+    for name, args in [("run_python", {"code": code}), ("run_tests", {"target": target})]:
+        result = registry.invoke(ToolCall(name=name, arguments={**args, "timeout": 17}), ctx)
+        assert result.ok, result.error
+    assert calls == [
+        ([python, "-c", code], 17),
+        ([python, "-m", "pytest", "-q", "--no-header", target], 17),
+    ]
+
+
+@requires_docker
+@pytest.mark.parametrize("tool", ["run_python", "run_tests"])
+def test_exploration_in_docker(ctx, tool):
+    ctx.settings = ctx.settings.model_copy(update={"sandbox": "docker"})
+    ctx.workspace.write("solution.py", "VALUE = 42\n")
+    ctx.workspace.write(
+        "test_sample.py",
+        "from solution import VALUE\n"
+        "def test_ok(): assert VALUE == 42\n"
+        "def test_bad(): assert VALUE == 0\n",
+    )
+    if tool == "run_python":
+        args = {"code": "from solution import VALUE; print(VALUE)"}
+        expected = "42"
+    else:
+        args = {"target": "test_sample.py::test_ok"}
+        expected = "1 passed"
+    try:
+        result = registry.invoke(ToolCall(name=tool, arguments=args), ctx)
+        assert result.ok, result.error
+        assert expected in result.content
+        assert isinstance(ctx.scratch["sandbox_backend"], DockerBackend)
+        if tool == "run_tests":
+            failed = registry.invoke(
+                ToolCall(name=tool, arguments={"target": "test_sample.py::test_bad"}), ctx
+            )
+            assert not failed.ok and "1 failed" in failed.error
+            assert failed.failure.error_type == "command_failed"
+    finally:
+        backend = ctx.scratch.get("sandbox_backend")
+        if backend is not None:
+            backend.stop()
 
 
 @requires_docker

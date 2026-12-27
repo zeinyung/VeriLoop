@@ -16,13 +16,13 @@ from agent.graph.verification import (
     VerificationResult,
     normalize_failure_signature,
     progress_from_gate,
-    progress_from_observation,
 )
+from agent.graph.verification_progress import progress_from_tools
 from agent.llm.base import LLMResponse
 from agent.llm.scripted import ScriptedClient
 from agent.observability.events import EventBus
 from agent.tools import registry
-from agent.types import Observation, RunStatus, ToolCall, ToolResult
+from agent.types import RunStatus, ToolCall, ToolResult
 from agent.workspace.watcher import WorkspaceWatcher
 
 
@@ -168,12 +168,11 @@ def test_replayed_evidence_and_diagnostic_content_are_not_new_progress() -> None
         content='File "C:\\Temp\\run\\app.py", line 9\nValueError: bad input',
         metadata={"mutating": False},
     )
-    observation = Observation(summary="located failure")
-    first = progress_from_observation(state, observation, [diagnostic])
+    first = progress_from_tools(state, [diagnostic])
     assert first["progress"].new_diagnostic_evidence
     assert first["progress"].read_only_progress
     state.update(first)
-    second = progress_from_observation(state, observation, [diagnostic.model_copy(deep=True)])
+    second = progress_from_tools(state, [diagnostic.model_copy(deep=True)])
     assert second["progress"] == ProgressSignal()
 
 
@@ -186,7 +185,7 @@ def test_plain_read_only_success_is_not_diagnostic_progress() -> None:
         content="app.py\ntests",
         metadata={"mutating": False},
     )
-    update = progress_from_observation(state, Observation(summary="listed"), [result])
+    update = progress_from_tools(state, [result])
     assert update["progress"] == ProgressSignal()
 
 
@@ -326,9 +325,12 @@ def test_four_round_write_verify_submit_keeps_condition_a_clear(ctx, settings) -
         if round_number:
             terminal_rounds[round_number] = snapshot.get("no_progress_streak", -1)
     final = snapshots[-1]
-    assert terminal_rounds == {1: 0, 2: 0, 3: 0, 4: 0}
+    # First exploration earns one progress signal, never trusted evidence.
+    assert terminal_rounds == {1: 0, 2: 0, 3: 0, 4: 1}
+    explored = next(s for s in snapshots if s.get("terminal_round") == 3)
+    assert explored["progress"].first_self_test_pass and not explored["evidence"]
     assert final["iterations"] == 4
-    assert final["no_progress_streak"] == 0
+    assert final["no_progress_streak"] == 1
     assert len(final["digest_history"]) == 2
     assert final["digest_history"][0] != final["digest_history"][1]
     assert final["program_stop_reason"] is None

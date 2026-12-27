@@ -168,6 +168,7 @@ class ProtectedExecution:
     issues: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     context: ToolContext | None = None
+    snapshot_name: str = ""
 
 
 class ProtectedTests:
@@ -490,6 +491,7 @@ class ProtectedTests:
                     issues=self.issues(strict=not readonly),
                     notes=[] if readonly else ["degraded 无法阻止运行中删除后恢复"],
                     context=check_ctx,
+                    snapshot_name=execution_directory.name,
                 )
                 if self.allow_test_edits and any(
                     before.get(name) != data

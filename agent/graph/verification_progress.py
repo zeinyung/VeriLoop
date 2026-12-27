@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from typing import TYPE_CHECKING
 
 from agent.graph.verification_types import ProgressSignal, VerificationKind, VerificationResult
-from agent.types import Observation, ToolResult
+from agent.observability.tracing import redact_text
+from agent.types import ToolResult
 
 if TYPE_CHECKING:
     from agent.graph.state import AgentState
 
 
+FILE_WRITES = frozenset({"write_file", "edit_file", "append_file"})
 _TIMESTAMP_RE = re.compile(
     r"\b(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
     r"|\d{2}:\d{2}:\d{2}(?:\.\d+)?)\b"
@@ -98,19 +101,116 @@ def diagnostic_signature(text: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def progress_from_observation(
-    state: AgentState,
-    observation: Observation,
-    results: list[ToolResult],
-) -> AgentState:
-    """用本轮真实 Observer/工具事实产生新信号；每次调用都从空信号开始。"""
+def has_effective_progress(signal: ProgressSignal) -> bool:
+    return (
+        signal.new_diagnostic_evidence
+        or signal.read_only_progress
+        or signal.workspace_progress
+        or signal.first_self_test_pass
+        or signal.newly_passing_tests > 0
+    )
+
+
+def _line_facts(result: ToolResult):
+    """The same source line printed by grep and read_file has one identity."""
+    path = result.metadata.get("source_path")
+    for line in result.content.splitlines()[:512]:
+        if result.tool == "read_file" and path:
+            match = re.match(r"\s*(\d+)\| (.+)", line)
+            if match:
+                yield path, match[1], match[2].strip()
+        elif result.tool == "grep":
+            match = re.match(r"(.+?):(\d+): (.+)", line)
+            if match:
+                yield match[1], match[2], match[3].strip()
+
+
+def _related(state: AgentState, path: str) -> bool:
+    known = state.get("workspace_files", {})
+    if path in known and known[path] != (state.get("initial_workspace_files") or {}).get(path):
+        return True
+    # A failed lookup (e.g. missing.py) cannot narrow an otherwise open-ended task.
+    names = re.findall(r"[\w./-]+\.[a-zA-Z]{1,8}\b", state.get("task", ""))
+    if not names:
+        return True
+    name = os.path.basename(path)
+    return any(name == os.path.basename(n) for n in names) or any(
+        name in fact["detail"] for fact in state.get("open_failures", {}).values()
+    )
+
+
+def progress_from_tools(state: AgentState, results: list[ToolResult]) -> AgentState:
+    """Compute one fresh signal from execution facts before optional model observation."""
     from agent.graph.state import AgentState
 
+    reads = dict.fromkeys(state.get("progress_read_fingerprints", []))
+    bounded = state.get("trusted_run", {}).get("progress_version") in (2, 3)
+    facts = list(state.get("exploration_facts", []))
+    signal = ProgressSignal()
+    previous = set(state.get("digest_history", []))
+    batch_before = batch_after = None
     diagnostics = list(state.get("diagnostic_signatures", []))
     known = set(diagnostics)
     new_diagnostic = False
     read_only_progress = False
     for result in results:
+        if result.metadata.get("execution_attempted") is False:
+            continue
+        if bounded and result.ok and result.tool in {"read_file", "grep"}:
+            for path, number, content in _line_facts(result):
+                if not content:
+                    continue
+                key = hashlib.sha256(
+                    f"{os.path.normcase(path)}:{number}:{content[:200]}".encode()
+                ).hexdigest()
+                if key in reads:
+                    if signal.exploration == "none":
+                        signal.exploration = "repeat"
+                    continue
+                reads[key] = None
+                if _related(state, path):
+                    read_only_progress = True
+                    if signal.exploration != "new":
+                        facts.append(redact_text(f"{path}:{number}: {content}")[:240])
+                    signal.exploration = "new"
+                elif signal.exploration != "new":
+                    signal.exploration = "unrelated"
+        elif bounded and result.ok and result.tool in {"list_dir", "find_files"}:
+            if (
+                result.content.strip()
+                and not any(f.startswith("Located:") for f in facts)
+                and "located" not in reads
+            ):
+                reads["located"] = None
+                facts.append("Located: " + redact_text(result.content)[:180])
+                signal.exploration = "new"
+        elif result.ok and result.tool == "read_file":
+            fingerprint = result.metadata.get("read_fingerprint")
+            if fingerprint and fingerprint not in reads:
+                reads[fingerprint] = None
+                read_only_progress = True
+        if result.metadata.get("mutating") is True:
+            before = result.metadata.get("workspace_before")
+            after = result.metadata.get("workspace_digest")
+            # Only the net effect of a batch can count, not transient writes.
+            if before and after:
+                batch_before = batch_before or before
+                batch_after = after
+        if bounded and result.ok:
+            if result.metadata.get("mutating") and result.metadata.get(
+                "workspace_digest"
+            ) != result.metadata.get("workspace_before"):
+                target = result.metadata.get("source_path")
+                if signal.exploration != "new":
+                    signal.exploration = (
+                        "unknown"
+                        if not target
+                        else "new"
+                        if _related(state, target)
+                        else "unrelated"
+                    )
+            if result.tool not in {"run_command", "run_python", "run_tests"}:
+                continue
         text = result.content if result.ok else (result.error or "")
         signature = result.metadata.get("diagnostic_signature") or diagnostic_signature(text)
         if not signature or signature in known:
@@ -118,16 +218,30 @@ def progress_from_observation(
         known.add(signature)
         diagnostics.append(signature)
         new_diagnostic = True
+        if bounded:
+            facts.append(redact_text(str(_failure_components(text, [])))[:240])
         if result.ok and result.metadata.get("mutating") is False:
             read_only_progress = True
-    return AgentState(
-        progress=ProgressSignal(
-            new_diagnostic_evidence=new_diagnostic,
-            completed_step=observation.step_satisfied and all(result.ok for result in results),
-            read_only_progress=read_only_progress,
-        ),
-        diagnostic_signatures=diagnostics,
+    signal.new_diagnostic_evidence = new_diagnostic
+    signal.workspace_progress = bool(
+        batch_after and batch_before != batch_after and batch_after not in previous
     )
+    signal.read_only_progress = read_only_progress
+    if (
+        not signal.workspace_progress
+        and not read_only_progress
+        and facts == state.get("exploration_facts", [])
+        and signal.exploration == "new"
+    ):
+        signal.exploration = "repeat"
+    return AgentState(
+        progress=signal,
+        exploration_facts=facts[-5:],
+        diagnostic_signatures=diagnostics,
+        progress_read_fingerprints=list(reads),
+    )
+
+
 def progress_from_gate(
     state: AgentState,
     *,
@@ -156,6 +270,8 @@ def progress_from_gate(
             continue
         consumed_set.add(item.id)
         consumed.append(item.id)
+        if item.agent_initiated:
+            continue
         if item.failure_signature:
             if item.failure_signature in diagnostic_set:
                 if item.status == "failed":
@@ -169,7 +285,11 @@ def progress_from_gate(
         collected = sorted(dict.fromkeys(item.collected_tests))
         passed = sorted(dict.fromkeys(item.passed_tests))
         previous = snapshots.get(item.check_id)
-        if previous is not None and previous["collected"] == collected:
+        if (
+            previous is not None
+            and previous["collected"] == collected
+            and set(previous["passed"]) <= set(passed)
+        ):
             signal.newly_passing_tests += len(set(passed) - set(previous["passed"]))
         snapshots[item.check_id] = {"collected": collected, "passed": passed}
 
@@ -188,20 +308,33 @@ def progress_from_gate(
 
     iteration = state.get("iterations", 0)
     fresh_round = iteration > state.get("progress_round", 0)
+    # Only credit a successful exploration of the final, unchanged snapshot.
+    test = state.get("self_test")
+    if fresh_round:
+        if any(not result.ok for result in results):
+            if test:
+                test = {**test, "passed": False}
+        elif workspace_digest and any(
+            r.tool == "run_tests"
+            and r.metadata.get("self_test") is True
+            and r.metadata.get("execution_attempted") is True
+            and r.metadata.get("workspace_version") == workspace_version
+            and r.metadata.get("workspace_before") == workspace_digest
+            and r.metadata.get("workspace_digest") == workspace_digest
+            for r in results
+        ):
+            signal.first_self_test_pass = not test or test["version"] != workspace_version
+            test = {"version": workspace_version, "digest": workspace_digest, "passed": True}
     observation = state.get("last_observation")
     step_id = observation.step_id if observation is not None else None
     same_step = step_id == state.get("progress_step_id")
     changed = workspace_version > state.get("workspace_version", 0)
     previous_change = state.get("files_changed_since_step", False) if same_step else False
     files_changed = previous_change or changed
-    positive = bool(
-        signal.new_diagnostic_evidence
-        or signal.completed_step
-        or signal.newly_passing_tests > 0
-        or signal.read_only_progress
-    )
+    positive = has_effective_progress(signal)
     return AgentState(
         progress=signal,
+        self_test=test,
         progress_evidence_ids=consumed,
         diagnostic_signatures=diagnostics,
         progress_test_snapshots=snapshots,
@@ -211,5 +344,9 @@ def progress_from_gate(
         files_changed_since_step=files_changed,
         step_progress_version=state.get("step_progress_version", 0) + int(fresh_round and positive),
         last_success_tool_seq=state.get("last_success_tool_seq", 0)
-        + (sum(1 for result in results if result.ok) if fresh_round else 0),
+        + (
+            sum(1 for result in results if result.ok and not result.metadata.get("replayed"))
+            if fresh_round
+            else 0
+        ),
     )

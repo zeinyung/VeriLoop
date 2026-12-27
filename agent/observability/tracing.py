@@ -14,7 +14,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -97,8 +97,8 @@ class TraceWriter:
         self.path = self.dir / f"{run_id}.jsonl"
         self._fh = self.path.open("a", encoding="utf-8")
 
-    def attach(self, bus: EventBus) -> None:
-        bus.subscribe(self.write)
+    def attach(self, bus: EventBus) -> Callable[[], None]:
+        return bus.subscribe(self.write)
 
     def write(self, event: Event) -> None:
         self._fh.write(event.line() + "\n")

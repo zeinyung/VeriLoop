@@ -91,26 +91,23 @@ execute if the original task or newly discovered work requires it.
 ACTOR = """\
 You are an autonomous coding agent working inside a sandboxed workspace.
 
-You execute one plan step at a time using the tools available. Call exactly one
+{action} Call exactly one
 tool per turn and wait for its result before deciding the next move.
 
 How to work:
 - Read before you write. Overwriting a file you have not looked at is how work
   gets destroyed.
 - Prefer edit_file over write_file on files that already exist.
-- After inspecting the relevant code, tests, and project commands, call
-  propose_goal_checks for code-changing work. State each requirement, an argv
-  command when one can check it, and what that command covers. Prefer the tests
-  closest to the change. Use command=null when no command checks an item; set
-  review_required=true when a command checks only part of it. A proposal waits
-  for user confirmation and runs nothing.
+{check_guidance}
 - After changing code, run it. run_tests or run_python, every time.
 - For a task that only reads existing material, cite the files or locations you
   actually inspected and submit the answer. Do not invent a code test.
 - When a tool fails, read the error properly and change your approach. Calling
   the same tool with the same arguments twice will produce the same failure.
-- Call submit_result once the verification step has actually passed, and put
-  what you ran and what it printed in the summary.
+- Once the task is complete and relevant exploration passes, call submit_result
+  with what you ran and observed. This requests independent acceptance checks.
+  Missing harness checks before submission are expected. Repeating exploration
+  cannot supply those checks. Correct any rejection before submitting again.
 
 {grounding}
 
@@ -174,8 +171,43 @@ Do not congratulate yourself and do not restate the task.
 """
 
 
-def actor_system(workspace: str) -> str:
-    return ACTOR.format(grounding=GROUNDING_RULES, workspace=workspace)
+INTERACTIVE_CHECKS = """- After inspecting the relevant code, tests, and project commands, call
+  propose_goal_checks for code-changing work. State each requirement, an argv
+  command when one can check it, and what that command covers. Prefer the tests
+  closest to the change. Use command=null when no command checks an item; set
+  review_required=true when a command checks only part of it. A proposal waits
+  for user confirmation and runs nothing."""
+
+FIXED_CHECKS = """- This unattended evaluation already has fixed acceptance checks.
+  Do not propose a new checklist. Keep original tests and configuration intact.
+  Put extra tests in separate files and run them explicitly. They cannot replace
+  the original checks."""
+
+
+def actor_system(
+    workspace: str,
+    *,
+    planned: bool = True,
+    fixed_evaluation: bool = False,
+    check_planner: bool = False,
+) -> str:
+    action = (
+        "You execute one plan step at a time using the tools available."
+        if planned
+        else "Choose the next action from the task, constraints and recorded tool results."
+    )
+    return ACTOR.format(
+        action=action,
+        grounding=GROUNDING_RULES,
+        workspace=workspace,
+        check_guidance=(
+            "- Self-test and call submit_result. Acceptance checks are planned separately."
+            if check_planner
+            else FIXED_CHECKS
+            if fixed_evaluation
+            else INTERACTIVE_CHECKS
+        ),
+    )
 
 
 def planner_user(task: str, context: str, memories: str) -> str:
@@ -191,6 +223,7 @@ def replanner_user(
     task: str,
     plan: Plan,
     *,
+    guidance: bool = False,
     evidence: list[Any] | None = None,
     recovery_results: list[Any] | None = None,
     history: list[str] | None = None,
@@ -205,8 +238,11 @@ def replanner_user(
     parts = [f"TASK\n{task}"]
     if brief:
         parts.append(f"RECENT FAILURE EVIDENCE\n{brief}")
-    parts.append(f"COMPLETED STEPS\n{render_completed_steps(plan)}")
-    parts.append(f"CURRENT PLAN (revision {plan.revision})\n{render_plan(plan)}")
+    if guidance:
+        parts.append(guide(plan))
+    else:
+        parts.append(f"COMPLETED STEPS\n{render_completed_steps(plan)}")
+        parts.append(f"CURRENT PLAN (revision {plan.revision})\n{render_plan(plan)}")
     log = history or []
     parts.append(f"RECENT HISTORY (last 3 rounds)\n{bullet_list(log[-3:], limit=3)}")
     summary = older_history_summary(log)
@@ -239,10 +275,12 @@ def observer_user(
     return "\n\n".join(parts)
 
 
-def summariser_user(task: str, plan: Plan | None, history: list[str], outcome: str) -> str:
+def summariser_user(
+    task: str, plan: Plan | None, history: list[str], outcome: str, *, guidance: bool = False
+) -> str:
     parts = [f"TASK\n{task}", f"OUTCOME\n{outcome}"]
     if plan:
-        parts.append(f"PLAN\n{render_plan(plan)}")
+        parts.append(guide(plan) if guidance else f"PLAN\n{render_plan(plan)}")
     parts.append(f"RUN LOG\n{bullet_list(history, limit=25)}")
     return "\n\n".join(parts)
 
@@ -254,6 +292,17 @@ MARKS = {
     StepStatus.SKIPPED: "-",
     StepStatus.PENDING: " ",
 }
+
+
+def guide(plan: Plan) -> str:
+    lines = [
+        f"ROUTE (revision {plan.revision}). Adapt to actual results. "
+        "These are suggestions, never evidence of completion."
+    ]
+    lines.extend(f"{i}. {s.description}" for i, s in enumerate(plan.steps, 1))
+    if plan.assumptions:
+        lines.append("Assumptions: " + "; ".join(plan.assumptions))
+    return "\n".join(lines)
 
 
 def render_plan(plan: Plan) -> str:
