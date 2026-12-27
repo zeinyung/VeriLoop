@@ -13,12 +13,14 @@ from agent.context.compaction import history_view
 from agent.errors import ConfigError
 from agent.graph.nodes.common import Deps
 from agent.graph.nodes.context_prepare import ContextPrepareNode
+from agent.graph.nodes.recovery import record_tool_batch
+from agent.graph.routing import GraphRoutes
 from agent.graph.state import AgentState, initial_state
 from agent.llm.base import LLMResponse
 from agent.llm.scripted import ScriptedClient
 from agent.observability.events import EventBus
 from agent.tools import registry
-from agent.types import Plan, Step, Usage
+from agent.types import Plan, Step, ToolResult, Usage
 
 
 def batch(index, length=9000):
@@ -232,4 +234,52 @@ def test_chunk_failure_does_not_publish_partial_coverage(ctx, settings):
     assert len(calls) == 2
     assert not updates["context_state"].get("covered_ids")
     assert updates["usage"].requests == 2
-    assert "without losing history" in updates["program_stop_reason"]
+    assert "program_stop_reason" not in updates
+    assert updates["usage"].usd == pytest.approx(0.002)
+    assert any(e.data.get("outcome") == "fallback_trim" for e in deps.bus.history())
+    state.update(updates)
+    ContextPrepareNode(deps)(state)
+    assert len(calls) == 2
+
+
+def test_failed_summary_preserves_committed_revision(ctx, settings):
+    state, deps = make_case(ctx, settings)
+    state.update(ContextPrepareNode(deps)(state))
+    previous = state["context_state"]
+    state["messages"].extend(m for i in range(5, 14) for m in batch(i))
+    deps.llm = ScriptedClient(queue=[LLMResponse(text="bad json", usage=Usage(requests=1))])
+    updates = ContextPrepareNode(deps)(state)
+    assert "program_stop_reason" not in updates
+    for key in ("revision", "summary", "covered_ids", "source_digest"):
+        assert updates["context_state"][key] == previous[key]
+    assert updates["usage"].requests == 2
+
+
+def test_valid_summary_omitting_open_failure_keeps_it_in_act(ctx, settings):
+    state, deps = make_case(ctx, settings)
+    state["iterations"] = 1
+    state["messages"] = batch(0)
+    state["messages"][1].content = "source.py:42 ReadError"
+    state["last_results"] = [
+        ToolResult(call_id="call_0", tool="read_file", ok=False, error="source.py:42 ReadError")
+    ]
+    state.update(record_tool_batch(state))
+    state["messages"].extend(m for i in range(1, 6) for m in batch(i))
+    state.update(ContextPrepareNode(deps)(state))
+    assert "m0a" in state["context_state"]["covered_ids"]
+    assert "ReadError" not in state["context_state"]["summary"]
+    view = build_act_segments(state, state["plan"], settings)
+    assert "source.py:42 ReadError" in view["failure"][0].content
+
+
+def test_invalid_summary_does_not_override_exhausted_budget(ctx, settings):
+    def bad(system, messages):
+        return LLMResponse(text="bad json", usage=Usage(requests=1, usd=1))
+
+    state, deps = make_case(ctx, settings, bad)
+    settings.usd_budget = 1
+    state["messages"] = [m for i in range(10) for m in batch(i)]
+    state.update(ContextPrepareNode(deps)(state))
+    assert state["usage"].usd == 1
+    assert GraphRoutes(settings, None).before_act(state) == "halt"
+    assert not any(e.data.get("outcome") == "fallback_trim" for e in deps.bus.history())

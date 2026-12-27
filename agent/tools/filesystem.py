@@ -149,11 +149,17 @@ def _prepare(ctx: ToolContext, args: WriteFileArgs | EditFileArgs | AppendFileAr
     return before, data, effect, message
 
 
+def prepare_file_change(ctx: ToolContext, tool: str, args: dict[str, object]):
+    """Use the very same bytes for the review and the execution precondition."""
+    model = registry.get(tool).args_model.model_validate(args)
+    before, after, effect, _ = _prepare(ctx, model)
+    return before, after, effect
+
+
 def file_intent(
     ctx: ToolContext, tool: str, args: dict[str, object]
 ) -> dict[str, str | int | None]:
-    model = registry.get(tool).args_model.model_validate(args)
-    return _prepare(ctx, model)[2]
+    return prepare_file_change(ctx, tool, args)[2]
 
 
 def _write(ctx: ToolContext, args: WriteFileArgs | EditFileArgs | AppendFileArgs) -> str:

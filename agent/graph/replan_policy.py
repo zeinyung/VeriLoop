@@ -56,13 +56,18 @@ def recovery_scope(state: AgentState) -> str:
 
 
 def _failure_detail(state: AgentState, call: ToolCall, result: ToolResult) -> dict:
-    text = redact_text(result.error or result.content)
-    lines = [
-        s.strip()[:180]
-        for s in text.splitlines()
-        if re.search(r"assert |Error|FAILED|\.py:\d+|^E +", s)
-    ]
-    detail = "\n".join(lines[-6:])[-600:] or text[-300:]
+    excerpt = result.metadata.get("diagnostic_excerpt")
+    if excerpt and result.metadata.get("context_output"):
+        source_id = result.metadata["context_output"]["source_id"]
+        detail = f"source_id={source_id}\n{excerpt}"[:600]
+    else:
+        text = redact_text(result.error or result.content)
+        lines = [
+            s.strip()[:180]
+            for s in text.splitlines()
+            if re.search(r"assert |Error|FAILED|\.py:\d+|^E +", s)
+        ]
+        detail = "\n".join(lines[-6:])[-600:] or text[-300:]
     origin = "unknown"
     if call.name == "run_tests":
         match = re.search(r"([\w./-]+\.py)(?=:)", detail)

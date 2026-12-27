@@ -37,6 +37,8 @@ memory_app = typer.Typer(no_args_is_help=True, help="Inspect long-term memory.")
 app.add_typer(memory_app, name="memory")
 approvals_app = typer.Typer(no_args_is_help=True, help="Review paused tool calls.")
 app.add_typer(approvals_app, name="approvals")
+runs_app = typer.Typer(no_args_is_help=True, help="Resume interrupted runs.")
+app.add_typer(runs_app, name="runs")
 app.add_typer(context_app, name="context")
 
 console = Console()
@@ -652,6 +654,41 @@ def migrate() -> None:
     settings = get_settings()
     applied = db.migrate(settings.database_url, build_embedder(settings).dim)
     console.print(f"applied [green]{len(applied)}[/] statement(s)")
+
+
+@runs_app.command("resume")
+def runs_resume(run_id: str) -> None:
+    """Continue one interrupted task from its latest checkpoint."""
+    from agent.memory.store import build_memory_store
+    from agent.rag.retriever import build_retriever
+    from agent.runtime_state import RuntimeUnavailable
+    from server.app import continue_run
+    from server.run_views import resume_target
+
+    settings = get_settings()
+    try:
+        target = resume_target(settings, run_id, scoped=False)
+        if target is None:
+            raise ValueError("no such run")
+        result = continue_run(
+            settings,
+            target,
+            memory=build_memory_store(settings) if target["memory_enabled"] else None,
+            retriever=build_retriever(settings) if target["retrieval_enabled"] else None,
+            scoped=False,
+        )
+    except (ValueError, RuntimeUnavailable) as exc:
+        console.print(str(exc), style="red", markup=False)
+        raise typer.Exit(1) from exc
+    console.print_json(
+        data={
+            "run_id": result.run_id,
+            "status": result.status.value,
+            "summary": result.summary,
+        }
+    )
+    if result.status in (RunStatus.FAILED, RunStatus.ABORTED):
+        raise typer.Exit(1)
 
 
 @approvals_app.command("list")

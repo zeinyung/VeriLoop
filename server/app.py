@@ -13,16 +13,15 @@ import binascii
 import hmac
 import json
 import logging
-import sqlite3
 import threading
-from contextlib import asynccontextmanager, closing, suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from langgraph.checkpoint.sqlite import SqliteSaver
+from filelock import Timeout as LockTimeout
 from pydantic import BaseModel, Field
 
 from agent import __version__
@@ -31,10 +30,14 @@ from agent.config import Settings, get_settings
 from agent.errors import StaleIndexError
 from agent.graph.strategy import Strategy
 from agent.loop import Agent
+from agent.observability.events import EventType
 from agent.observability.metrics import registry as metrics_registry
-from agent.observability.tracing import read_trace
+from agent.run_recovery import ResumeConflict
+from agent.runtime_state import RuntimeUnavailable
 from agent.tools import registry as tool_registry
-from agent.workspace.protected import is_sensitive_path
+from agent.types import RunResult
+from server.run_views import allowed_path as _allowed_path
+from server.run_views import approvals, cached, resume_target, views
 from server.runs import RunManager
 
 log = logging.getLogger(__name__)
@@ -48,6 +51,11 @@ class StartRunRequest(BaseModel):
     task: str = Field(min_length=4, max_length=4000)
     workspace: str | None = None
     project: str | None = None
+
+
+class ResumeRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    checkpoint_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class MemoryRequest(BaseModel):
@@ -74,6 +82,7 @@ class IndexRequest(BaseModel):
 
 
 class ApprovalDecision(BaseModel):
+    model_config = {"extra": "forbid"}
     approved: bool
     reason: str = ""
     checks: list[ProposedCheck] | None = Field(default=None, min_length=1)
@@ -128,72 +137,19 @@ class ApiAuthMiddleware:
         await self.app(scope, receive, send)
 
 
-def _allowed_path(raw: str | Path, settings: Settings, *, index: bool = False) -> Path:
-    target = Path(raw).expanduser().resolve()
-    roots = [root.expanduser().resolve()
-             for root in settings.effective_allowed_workspace_roots]
-    if not any(target == root or root in target.parents for root in roots):
-        raise HTTPException(
-            status_code=400,
-            detail={"error": "path outside allowed workspace roots",
-                    "allowed_roots": [str(root) for root in roots]},
-        )
-    if index and is_sensitive_path(target):
-        raise HTTPException(status_code=400, detail="sensitive path cannot be indexed")
-    return target
-
-
-def _approval_metadata(settings: Settings, run_id: str) -> dict[str, str]:
-    path = settings.trace_dir / f"{run_id}.jsonl"
-    if not path.exists():
-        return {}
-    for event in read_trace(path):
-        if event.get("type") == "run.started":
-            data = event.get("data", {})
-            return {"task": data.get("task", ""),
-                    "workspace": data.get("workspace", ""),
-                    "project": data.get("project", "")}
-    return {}
-
-
-def _pending_approval(checkpoint: Any) -> dict[str, Any] | None:
-    for _, channel, value in checkpoint.pending_writes:
-        if channel != "__interrupt__":
-            continue
-        for item in value if isinstance(value, (list, tuple)) else (value,):
-            payload = getattr(item, "value", None)
-            if isinstance(payload, dict) and payload.get("call_id"):
-                return payload
-    return None
-
-
 def list_approvals(settings: Settings) -> list[dict[str, Any]]:
-    """Read the latest durable checkpoint for each run, including across restarts."""
-    path = settings.trace_dir / "checkpoints.sqlite"
-    if not path.exists():
-        return []
-    with closing(sqlite3.connect(path)) as conn:
-        rows = conn.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()
-        saver = SqliteSaver(conn)
-        approvals = []
-        for (run_id,) in rows:
-            snapshot = saver.get_tuple({"configurable": {"thread_id": run_id}})
-            if snapshot is None or (payload := _pending_approval(snapshot)) is None:
-                continue
-            metadata = _approval_metadata(settings, run_id)
-            checkpoint_task = snapshot.checkpoint.get("channel_values", {}).get("task")
-            if isinstance(checkpoint_task, str):
-                metadata["task"] = checkpoint_task
-            approvals.append({
-                "id": f"{run_id}:{payload['call_id']}", "run_id": run_id,
-                **payload, **metadata,
-            })
-    return approvals
+    """Local CLI has no API root restriction."""
+    return approvals(settings)
 
 
-def get_approval(settings: Settings, approval_id: str) -> dict[str, Any] | None:
-    return next((item for item in list_approvals(settings)
-                 if item["id"] == approval_id), None)
+def get_approval(
+    settings: Settings, approval_id: str, scoped: bool = False
+) -> dict[str, Any] | None:
+    rid, _, _ = approval_id.partition(":")
+    return next(
+        (item for item in approvals(settings, rid, scoped=scoped) if item["id"] == approval_id),
+        None,
+    )
 
 
 def resolve_approval(settings: Settings, approval_id: str,
@@ -230,13 +186,18 @@ def resolve_approval(settings: Settings, approval_id: str,
             ]
     elif kind == "check_execution_approval":
         resume["expires_at"] = item.get("expires_at")
-    result = agent.run(
-        item["task"], run_id=item["run_id"], workspace=workspace,
-        project=item.get("project") or None, bus=bus,
-        resume=resume,
-    )
-    return {"run_id": item["run_id"], "status": result.status.value,
-            "result": result}
+    try:
+        result = agent.run(
+            item["task"],
+            run_id=item["run_id"],
+            workspace=workspace,
+            project=item.get("project") or None,
+            bus=bus,
+            resume=resume,
+        )
+    except LockTimeout as exc:
+        raise ValueError("run already active") from exc
+    return {"run_id": item["run_id"], "status": result.status.value, "result": result}
 
 
 _approval_locks: dict[str, threading.Lock] = {}
@@ -307,6 +268,11 @@ app = FastAPI(title="aca", version=__version__, lifespan=lifespan)
 app.add_middleware(ApiAuthMiddleware)
 
 
+@app.exception_handler(RuntimeUnavailable)
+async def unavailable(_request: Any, _exc: RuntimeUnavailable) -> JSONResponse:
+    return JSONResponse({"detail": "checkpoint query unavailable"}, status_code=503)
+
+
 # -- 页面 ------------------------------------------------------------------
 
 @app.get("/", include_in_schema=False)
@@ -333,70 +299,167 @@ async def start_run(payload: StartRunRequest) -> dict[str, Any]:
 
 
 @app.get("/api/runs")
-async def list_runs(limit: int = 30) -> dict[str, Any]:
-    return {"runs": [r.summary() for r in app.state.runs.list(limit)]}
+def list_runs(limit: int = 30, view: str | None = None) -> dict[str, Any]:
+    settings, manager = app.state.settings, app.state.runs
+    if view == "durable":
+        if not 1 <= limit <= 1000:
+            raise HTTPException(status_code=422, detail="limit must be 1..1000")
+        items = views(settings, manager, limit=limit + 1)
+        return {"runs": items[:limit], "truncated": len(items) > limit, "view_version": 1}
+    return {"runs": [r.summary() for r in manager.list(limit) if cached(settings, r)]}
 
 
 @app.get("/api/runs/{run_id}")
-async def get_run(run_id: str) -> dict[str, Any]:
-    record = app.state.runs.get(run_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="no such run")
-    return record.detail()
+def get_run(run_id: str, view: str | None = None) -> dict[str, Any]:
+    settings, manager = app.state.settings, app.state.runs
+    if view == "durable":
+        items = views(settings, manager, run_id)
+        if items:
+            return items[0]
+    else:
+        record = manager.get(run_id)
+        if record and cached(settings, record):
+            return record.detail()
+    raise HTTPException(status_code=404, detail="no such run")
+
+
+def continue_run(
+    settings: Settings,
+    target: dict[str, Any],
+    *,
+    memory: Any,
+    retriever: Any,
+    bus: Any = None,
+    scoped: bool = True,
+) -> RunResult:
+    agent = Agent(
+        settings=settings,
+        memory=memory if target["memory_enabled"] else None,
+        retriever=retriever if target["retrieval_enabled"] else None,
+        allowed_roots=settings.effective_allowed_workspace_roots if scoped else None,
+    )
+    try:
+        return agent.run(
+            target["task"],
+            run_id=target["run_id"],
+            workspace=target["workspace"],
+            project=target["project"],
+            resume_checkpoint_id=target["checkpoint_id"],
+            bus=bus,
+        )
+    except LockTimeout as exc:
+        raise ResumeConflict("run already active") from exc
+
+
+@app.post("/api/runs/{run_id}/resume")
+def api_resume_run(run_id: str, payload: ResumeRequest | None = None) -> dict[str, Any]:
+    settings = app.state.settings
+    try:
+        target = resume_target(settings, run_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="no such run")
+        if payload and payload.checkpoint_id and target["checkpoint_id"] != payload.checkpoint_id:
+            raise ResumeConflict("checkpoint_changed")
+
+        def invoke(bus: Any) -> RunResult:
+            return continue_run(
+                settings, target, memory=app.state.memory, retriever=app.state.retriever, bus=bus
+            )
+
+        result = app.state.runs.resume(target, invoke)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"run_id": run_id, "status": result.status.value}
 
 
 @app.get("/api/approvals")
-async def api_list_approvals() -> dict[str, Any]:
-    return {"approvals": await asyncio.to_thread(list_approvals, app.state.settings)}
+def api_list_approvals() -> dict[str, Any]:
+    return {"approvals": approvals(app.state.settings, scoped=True)}
 
 
 @app.get("/api/approvals/{approval_id}")
-async def api_get_approval(approval_id: str) -> dict[str, Any]:
-    item = await asyncio.to_thread(get_approval, app.state.settings, approval_id)
+def api_get_approval(approval_id: str) -> dict[str, Any]:
+    item = get_approval(app.state.settings, approval_id, True)
     if item is None:
         raise HTTPException(status_code=404, detail="no such pending approval")
     return item
 
 
 @app.post("/api/approvals/{approval_id}")
-async def api_resolve_approval(approval_id: str,
-                               decision: ApprovalDecision) -> dict[str, Any]:
+def api_resolve_approval(approval_id: str, decision: ApprovalDecision) -> dict[str, Any]:
     lock = _approval_locks.setdefault(approval_id, threading.Lock())
     if not lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="approval already being resolved")
     try:
-        item = await asyncio.to_thread(get_approval, app.state.settings, approval_id)
-        if item is None:
-            raise HTTPException(status_code=404, detail="no such pending approval")
-        record = app.state.runs.get(item["run_id"])
-        try:
-            response = await asyncio.to_thread(
-                resolve_approval, app.state.settings, approval_id, decision,
-                memory=app.state.memory, retriever=app.state.retriever,
-                bus=record.bus if record is not None else None,
+        settings = app.state.settings
+        item = api_get_approval(approval_id)
+        rid = item["run_id"]
+        if item.get("kind") == "unknown_side_effect":
+            raise HTTPException(status_code=409, detail="manual reconciliation required")
+        if item.get("review_issue") in {"sandbox_changed", "docker_image_id_missing"}:
+            raise HTTPException(status_code=409, detail=item["review_issue"])
+        if decision.approved and item.get("review_issue"):
+            raise HTTPException(status_code=409, detail="approval expired or preview incomplete")
+        stale_calls: list[str] = []
+
+        def invoke(bus: Any) -> Any:
+            result = resolve_approval(
+                settings,
+                approval_id,
+                decision,
+                memory=app.state.memory,
+                retriever=app.state.retriever,
+                bus=bus,
+            )["result"]
+            stale_calls.extend(
+                event.data["call_id"]
+                for event in bus.history()
+                if event.type == EventType.TOOL_RESULT
+                and event.data.get("error_type") == "approval_stale"
             )
+            return result
+
+        try:
+            result = app.state.runs.resume(item, invoke)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        result = response.pop("result")
-        if record is not None:
-            record.result = result
-            record.status = result.status
-        return {**response, "next_approval": await asyncio.to_thread(
-            get_approval_for_run, app.state.settings, item["run_id"])}
+        following = approvals(settings, rid, scoped=True)
+        return {
+            "run_id": rid,
+            "status": result.status.value,
+            "next_approval": following[0] if following else None,
+            "stale_calls": stale_calls,
+        }
     finally:
         lock.release()
 
 
-def get_approval_for_run(settings: Settings, run_id: str) -> dict[str, Any] | None:
-    return next((item for item in list_approvals(settings)
-                 if item["run_id"] == run_id), None)
-
-
 @app.websocket("/ws/runs/{run_id}")
-async def stream_run(websocket: WebSocket, run_id: str) -> None:
+async def stream_run(websocket: WebSocket, run_id: str, view: str | None = None) -> None:
     subprotocol = "aca.v1" if "aca.v1" in websocket.scope.get("subprotocols", []) else None
     await websocket.accept(subprotocol=subprotocol)
-    record = app.state.runs.get(run_id)
+    manager = app.state.runs
+    record = manager.get(run_id)
+    durable = view == "durable"
+    if durable:
+        try:
+            items = await asyncio.to_thread(views, app.state.settings, manager, run_id)
+        except RuntimeUnavailable:
+            await websocket.close(code=1013, reason="checkpoint query unavailable")
+            return
+        if items:
+            snapshot = items[0]
+            live = bool(
+                snapshot["live"] and record and record.activity and manager.get(run_id) is record
+            )
+            await websocket.send_json({"type": "run.snapshot", "data": {**snapshot, "live": live}})
+            if not live:
+                await _close_quietly(websocket)
+                return
+        else:
+            record = None
+    elif record and not await asyncio.to_thread(cached, app.state.settings, record):
+        record = None
     if record is None:
         await websocket.send_json({"type": "error", "detail": "no such run"})
         await websocket.close()
@@ -415,10 +478,28 @@ async def stream_run(websocket: WebSocket, run_id: str) -> None:
             try:
                 payload = await asyncio.wait_for(queue.get(), timeout=1.0)
             except TimeoutError:
-                if record.status.terminal and queue.empty():
+                if durable and not record.activity and queue.empty():
+                    try:
+                        latest = await asyncio.to_thread(views, app.state.settings, manager, run_id)
+                    except RuntimeUnavailable:
+                        latest = []
+                    data = latest[0] if latest else {"state": "unavailable", "status": None}
+                    state = data["state"]
                     await websocket.send_json(
-                        {"type": "run.closed", "data": record.summary()}
+                        {
+                            "type": "run.closed",
+                            "data": {
+                                "state": state,
+                                "status": data["status"],
+                                "terminal": state == "terminal",
+                                "close_reason": state,
+                                "live": False,
+                            },
+                        }
                     )
+                    break
+                if not durable and not record.activity and queue.empty():
+                    await websocket.send_json({"type": "run.closed", "data": record.summary()})
                     break
                 continue
             await websocket.send_json(payload)

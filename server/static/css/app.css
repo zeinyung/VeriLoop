@@ -296,6 +296,67 @@ input:focus, textarea:focus, select:focus {
   align-items: start;
 }
 .panel-live { max-height: 66vh; display: flex; flex-direction: column; }
+.panel-live:has(.approval:not([hidden])) { max-height: none; }
+.panel-live:has(.approval:not([hidden])) .timeline { flex: auto; max-height: 42vh; }
+.approval-flag, .badge[data-status="awaiting_approval"] {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn);
+  border-radius: var(--r-sm);
+  padding: 2px 7px;
+}
+.recovery {
+  margin: var(--sp-3) var(--sp-4);
+  padding: var(--sp-3);
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft);
+}
+.recovery h3 { font-size: 15px; }
+.recovery p { font-size: 13px; margin-top: var(--sp-1); }
+.recovery button { margin-top: var(--sp-3); }
+.recovery button[hidden] { display: none; }
+.recovery button:disabled { cursor: wait; opacity: .6; }
+.approval {
+  margin-top: var(--sp-3);
+  border: 1px solid var(--warn);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.approval-head, .approval-buttons {
+  display: flex; justify-content: space-between; align-items: center;
+  flex-wrap: wrap; gap: var(--sp-2);
+}
+.approval-head { padding: 12px 16px; color: var(--warn); background: var(--warn-soft); }
+.approval-head h3 { font-family: var(--font-display); font-size: 16px; }
+#approval-clock { font: 12px var(--font-mono); }
+#approval-body, #approval-actions { padding: var(--sp-3) var(--sp-4); }
+#approval-body:empty, #approval-note:empty { display: none; }
+#approval-body strong { display: block; margin-top: var(--sp-3); }
+#approval-body p { margin: var(--sp-1) 0; color: var(--text-muted); }
+.review-fields {
+  display: grid; grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 14px; margin: 0;
+}
+.review-fields dt { color: var(--text-muted); }
+.review-fields dd { margin: 0; white-space: pre-wrap; }
+.approval details { margin-top: var(--sp-3); }
+.approval summary { color: var(--accent); cursor: pointer; }
+.approval pre {
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  font: 12px/1.65 var(--font-mono); white-space: pre-wrap; overflow: auto;
+  max-height: 265px; margin: var(--sp-2) 0 0; padding: 10px; border-radius: var(--r-sm);
+}
+.review-diff .removed { color: var(--err); background: var(--err-soft); }
+.review-diff .added { color: var(--ok); background: var(--ok-soft); }
+#approval-note { margin: var(--sp-3) var(--sp-4); color: var(--warn); }
+#approval-actions { border-top: 1px solid var(--border); }
+.approval-buttons { justify-content: flex-end; margin-top: var(--sp-3); }
+.approval button:disabled { cursor: not-allowed; opacity: .5; }
+#approval-refresh { margin: 0 var(--sp-4) var(--sp-3); }
 .panel-history, .panel-side { max-height: 66vh; overflow-y: auto; }
 
 /* -------------------------------------------------------------- 运行历史 */

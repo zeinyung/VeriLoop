@@ -7,6 +7,9 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from agent.tool_failures import attempt_digest
+from agent.types import FailureRecord
+
 FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
 
@@ -97,6 +100,32 @@ def _context_status(version: Any, digest: str, state: Mapping[str, Any]) -> str:
     return "current"
 
 
+def unresolved_failures(state: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Share the same bounded facts between model inputs and recovery decisions."""
+    pending = state.get("open_failures", {})
+    failures = []
+    seen = set()
+    for raw in reversed(state.get("failure_history", [])):
+        failure = FailureRecord.model_validate(raw)
+        key = failure.attempt_digest
+        if key in seen or key not in pending:
+            continue
+        seen.add(key)
+        detail = pending[key]
+        failures.append(
+            {
+                **detail,
+                "error_type": failure.error_type,
+                "attempt": key,
+                "failure_digest": failure.failure_digest,
+                "needs_recheck": detail["version"] != state.get("workspace_version", 0),
+            }
+        )
+        if len(failures) >= 5:
+            break
+    return failures
+
+
 def build_failure_brief(state: Mapping[str, Any]) -> str:
     """从结构化证据与工具结果提取最近失败事实；不读历史字符串或模型文字。"""
     lines: list[str] = []
@@ -133,6 +162,16 @@ def build_failure_brief(state: Mapping[str, Any]) -> str:
             f"failed_tests={tests} "
             f"signature={getattr(item, 'failure_signature', '')}{resolution}"
         )
+    pending = {fact["attempt"]: fact for fact in unresolved_failures(state)}
+    attempts: dict[tuple[str, str], str] = {}
+    if pending:
+        for message in reversed(state.get("messages", [])):
+            if calls := getattr(message, "tool_calls", None):
+                attempts = {
+                    (call["id"], call["name"]): attempt_digest(call["name"], call["args"])
+                    for call in calls
+                }
+                break
     for result in state.get("recovery_results", []) or []:
         if getattr(result, "ok", True):
             continue
@@ -140,12 +179,29 @@ def build_failure_brief(state: Mapping[str, Any]) -> str:
         version = result.metadata.get("workspace_version")
         scope = _context_status(version, result.metadata.get("workspace_digest", ""), state)
         failure = result.failure
+        key = attempts.get((result.call_id, result.tool))
+        if (
+            key is not None
+            and key in pending
+            and (
+                pending[key]["version"] == version
+                or (version is None and pending[key]["iteration"] == state.get("iterations"))
+            )
+        ):
+            fact = pending.pop(key)
+            error = fact["detail"] + (" [needs_recheck]" if fact["needs_recheck"] else "")
         lines.append(
             f"- tool {result.tool} failed [{scope}] call_id={result.call_id} "
             f"workspace_version={version} "
             f"error_type={failure.error_type if failure else 'legacy_unknown'} "
             f"execution_attempted={failure.execution_attempted if failure else 'unknown'} "
             f"recoverability={failure.recoverability if failure else 'unknown'}:\n{error}"
+        )
+    for fact in pending.values():
+        status = "needs_recheck" if fact["needs_recheck"] else "unresolved"
+        lines.append(
+            f"- tool {fact['tool']} [{status}] workspace_version={fact['version']} "
+            f"target={fact.get('target', '')} error_type={fact['error_type']}:\n{fact['detail']}"
         )
     return "\n".join(lines)
 

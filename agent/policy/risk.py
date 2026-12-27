@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from agent.errors import ToolError
-from agent.tools.shell import ALLOWED_EXECUTABLES, BLOCKED_GIT, git_subcommand
+from agent.tools.shell import ALLOWED_EXECUTABLES, BLOCKED_GIT, git_operation, git_subcommand
 
 Level = Literal["auto", "approve", "deny"]
 
@@ -134,13 +134,15 @@ def classify(tool: str, args: Mapping[str, object], workspace: Path, policy: Ris
                 deny.append(f"command matches deny pattern: {pattern}")
         if argv and Path(argv[0]).name.casefold() == "git":
             try:
-                operation = git_subcommand(argv, workspace)
+                operation, _, options = git_operation(argv, workspace)
             except ToolError as exc:
                 deny.append(str(exc))
             else:
                 if operation in BLOCKED_GIT:
                     deny.append("blocked git operation")
-                elif operation not in _GIT_READS:
+                elif operation not in _GIT_READS or (
+                    operation == "branch" and options not in ([], ["--show-current"], ["--list"])
+                ):
                     approve.append("git write operation")
         timeout = args.get("timeout")
         if timeout is not None and (

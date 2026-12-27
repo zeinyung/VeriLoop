@@ -16,7 +16,7 @@ from pydantic import BaseModel, ValidationError
 
 from agent.errors import ToolError
 from agent.llm.structured import PlanRequest, StepRequest
-from agent.tool_failures import make_failure, normalized_error_root
+from agent.tool_failures import EXECUTION_TOOLS, make_failure, normalized_error_root
 from agent.types import ToolCall, ToolResult
 
 if TYPE_CHECKING:  # pragma: no cover - 仅用于静态类型检查
@@ -44,6 +44,7 @@ class ToolContext:
     scratch: dict[str, Any] = field(default_factory=dict)
     on_files_changed: Callable[[WorkspaceChange], None] | None = None
     before_file_write: Callable[[dict[str, Any]], None] | None = None
+    before_command: Callable[[], None] | None = None
 
 
 @dataclass
@@ -153,11 +154,17 @@ class ToolRegistry:
         try:
             output = tool.fn(ctx, args)
         except ToolError as exc:
+            code = (
+                exc.stable_fields.get("exit_code")
+                if call.name in EXECUTION_TOOLS and isinstance(exc.stable_fields, dict)
+                else None
+            )
             return ToolResult(
                 call_id=call.id,
                 tool=call.name,
                 ok=False,
                 error=str(exc),
+                metadata={"exit_code": code} if type(code) is int else {},
                 duration_ms=elapsed(),
                 failure=make_failure(
                     exc.error_type,
@@ -183,13 +190,17 @@ class ToolRegistry:
                 ),
             )
 
+        metadata: dict[str, Any] = {"mutating": tool.mutating, "execution_attempted": True}
+        if call.name in EXECUTION_TOOLS:
+            # shell._execute only returns normally for a completed zero exit.
+            metadata["exit_code"] = 0
         return ToolResult(
             call_id=call.id,
             tool=call.name,
             ok=True,
             content=str(output),
             duration_ms=elapsed(),
-            metadata={"mutating": tool.mutating, "execution_attempted": True},
+            metadata=metadata,
         )
 
 

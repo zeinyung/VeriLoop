@@ -94,6 +94,9 @@ class ToolFailure(BaseModel):
     counts_toward_streak: bool = True
 
 
+TOOL_MESSAGE_CHARS = 4000
+
+
 class ToolResult(BaseModel):
     call_id: str
     tool: str
@@ -104,7 +107,7 @@ class ToolResult(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     failure: ToolFailure | None = None
 
-    def truncated(self, limit: int = 4000) -> str:
+    def truncated(self, limit: int = TOOL_MESSAGE_CHARS) -> str:
         body = self.content if self.ok else (self.error or "unknown error")
         if len(body) <= limit:
             return body

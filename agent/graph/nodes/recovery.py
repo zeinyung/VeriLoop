@@ -29,6 +29,7 @@ from agent.types import (
     Usage,
     Verdict,
 )
+from agent.utils import unresolved_failures
 
 RECOVERY_SYSTEM = """You are the RECOVERY_JUDGE. Reassess the current failure without tools.
 Return only JSON with decision (continue, retry, adjust, replan) and one sentence reason.
@@ -242,28 +243,8 @@ def recovery_facts(state: AgentState) -> dict[str, Any]:
             for item in verdict.items
             if not item.passed or item.gap in ("violation", "insufficient_evidence")
         )
-    failures = []
-    seen = set()
-    for raw in reversed(state.get("failure_history", [])):
-        failure = FailureRecord.model_validate(raw)
-        key = failure.attempt_digest
-        if key in seen or key not in state.get("open_failures", {}):
-            continue
-        seen.add(key)
-        detail = state["open_failures"][key]
-        failures.append(
-            {
-                **detail,
-                "error_type": failure.error_type,
-                "attempt": key,
-                "failure_digest": failure.failure_digest,
-                "needs_recheck": detail["version"] != state.get("workspace_version", 0),
-            }
-        )
-        if len(failures) >= 5:
-            break
     return {
-        "unresolved": failures,
+        "unresolved": unresolved_failures(state),
         "recent_failures": checks,
         "review_gaps": gaps[:6],
         "review_stale": bool(review and review.workspace_digest != state.get("workspace_digest")),

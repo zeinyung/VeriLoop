@@ -132,10 +132,10 @@ def _trim_to(messages: list[BaseMessage], quota: int) -> list[BaseMessage]:
         kept.append(message)
         used += cost
     kept.reverse()
-    return _complete_tool_blocks(kept)
+    return complete_tool_blocks(kept)
 
 
-def _complete_tool_blocks(messages: list[BaseMessage]) -> list[BaseMessage]:
+def complete_tool_blocks(messages: list[BaseMessage]) -> list[BaseMessage]:
     """Only pass complete assistant tool-call batches and their matching results."""
     kept: list[BaseMessage] = []
     index = 0
@@ -165,6 +165,15 @@ def _complete_tool_blocks(messages: list[BaseMessage]) -> list[BaseMessage]:
             kept.extend(messages[index:end])
         index = end
     return kept
+
+
+def latest_tool_tail(history: list[BaseMessage]) -> list[BaseMessage]:
+    """The last call batch and subsequent messages are indivisible for Act."""
+    for i in range(len(history) - 1, -1, -1):
+        message = history[i]
+        if isinstance(message, AIMessage) and message.tool_calls:
+            return history[i:]
+    return []
 
 
 def _total_tokens(segments: dict[str, list[BaseMessage]]) -> int:
@@ -280,7 +289,7 @@ class ContextBudget:
                 used += cost
             kept.reverse()
         # A truncated tool batch cannot be sent as a partial provider request.
-        kept = _complete_tool_blocks(kept)
+        kept = complete_tool_blocks(kept)
         used = sum(message_tokens(message) for message in kept)
         if used > available:
             raise ContextBudgetError(
@@ -317,16 +326,9 @@ class ContextBudget:
         fixed, available = self._capacity(
             system=system, tools=tools, response_schema=response_schema
         )
-        history = _complete_tool_blocks(list(segments.get("history", [])))
-        protected_start = max(
-            (
-                i
-                for i, message in enumerate(history)
-                if isinstance(message, AIMessage) and message.tool_calls
-            ),
-            default=len(history),
-        )
-        protected_tail = history[protected_start:]
+        history = complete_tool_blocks(list(segments.get("history", [])))
+        protected_tail = latest_tool_tail(history)
+        protected_start = len(history) - len(protected_tail)
         protected_tokens = sum(message_tokens(message) for message in protected_tail)
         fixed_used = (
             _total_tokens({name: segments.get(name, []) for name in FIXED_SEGMENTS})
@@ -367,7 +369,7 @@ class ContextBudget:
             while len(kept.get(name, [])) > keep_floor and used > available:
                 kept[name].pop(0)
                 if name == "history":
-                    kept[name] = _complete_tool_blocks(kept[name])
+                    kept[name] = complete_tool_blocks(kept[name])
                 used = _total_tokens(kept)
         if used > available and kept.get("history") and not protected_tail:
             # 最后一步：把残余历史压成规则式摘要（不调 LLM），而不是整段丢弃。

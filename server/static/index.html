@@ -111,6 +111,30 @@
             <h2 id="h-live" class="panel-title">Timeline</h2>
             <span class="badge" id="run-status" data-status="idle">idle</span>
           </div>
+          <section id="recovery" class="recovery" aria-labelledby="recovery-title" hidden>
+            <h3 id="recovery-title">Unfinished run</h3>
+            <p id="recovery-note" role="status"></p>
+            <button type="button" class="primary-btn" id="resume-run" hidden>Resume run</button>
+          </section>
+          <section id="approval" class="approval" aria-labelledby="approval-title" hidden>
+            <div class="approval-head">
+              <h3 id="approval-title">Review required</h3>
+              <span id="approval-clock"></span>
+            </div>
+            <div id="approval-body"></div>
+            <p id="approval-note" role="status"></p>
+            <div id="approval-actions" hidden>
+              <label class="field" for="approval-reason">
+                <span class="field-label">Review note <span class="hint">optional</span></span>
+                <textarea id="approval-reason" rows="2" placeholder="Explain your decision or request a change"></textarea>
+              </label>
+              <div class="approval-buttons">
+                <button type="button" class="ghost-btn" id="approval-deny">Reject</button>
+                <button type="button" class="primary-btn" id="approval-allow">Approve</button>
+              </div>
+            </div>
+            <button type="button" class="ghost-btn" id="approval-refresh" hidden>Refresh status</button>
+          </section>
           <ol class="timeline" id="timeline" aria-live="polite" aria-relevant="additions"></ol>
         </section>
 

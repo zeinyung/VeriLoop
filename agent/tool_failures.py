@@ -10,6 +10,8 @@ from typing import Any
 
 from agent.types import Recoverability, ToolFailure
 
+EXECUTION_TOOLS = frozenset({"run_command", "run_python", "run_tests"})
+
 _VOLATILE = re.compile(
     r"(?:0x[0-9a-f]+|\b\d+(?:\.\d+)?(?:ms|s)?\b|[A-Za-z]:\\[^\s]+|/[^\s]+)",
     re.IGNORECASE,

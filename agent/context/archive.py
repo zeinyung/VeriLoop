@@ -9,14 +9,15 @@ import re
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 from pydantic import BaseModel, Field
 
 from agent.config import Settings
 from agent.context.budget import estimate_tokens
+from agent.context.diagnostics import command_preview
 from agent.errors import ToolError
-from agent.observability.tracing import redact_text
+from agent.redaction import sanitize_output
+from agent.tool_failures import EXECUTION_TOOLS
 from agent.types import ToolResult
 
 
@@ -30,24 +31,15 @@ class OutputRef(BaseModel):
     representation: str = "redacted_json_text"
 
 
-def sanitize_output(value: Any) -> Any:
-    """Redact stored result data without the trace-specific length truncation."""
-    if isinstance(value, str):
-        return redact_text(value)
-    if isinstance(value, dict):
-        return {
-            k: (
-                v
-                if k in {"call_id", "tool", "workspace_digest", "evidence_id", "failure_digest"}
-                else "[REDACTED]"
-                if re.search(r"api.?key|password|authorization|secret", k, re.I)
-                else sanitize_output(v)
-            )
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [sanitize_output(v) for v in value]
-    return value
+def _safe_result(result: ToolResult) -> ToolResult:
+    """Keep the pairing ID and verified archive reference intact, including on replay."""
+    data = result.model_dump(mode="json")
+    ref = data["metadata"].pop("context_output", None)
+    safe = sanitize_output(data)
+    safe["call_id"] = result.call_id
+    if ref:
+        safe["metadata"]["context_output"] = ref
+    return ToolResult.model_validate(safe)
 
 
 class OutputArchive:
@@ -76,21 +68,41 @@ class OutputArchive:
             raise ToolError("context source escapes archive")
         return target
 
-    def store(self, result: ToolResult) -> ToolResult:
-        if result.tool == "read_context_source":
-            return result  # A bounded page must not recursively become another source.
-        if result.metadata.get("context_output"):
-            self.read(OutputRef.model_validate(result.metadata["context_output"]))
+    def store(self, result: ToolResult, *, force: bool = False) -> ToolResult:
+        if result.tool == "read_context_source" and result.ok:
+            # The reader filters the whole source before paging. Re-filtering an
+            # escaped JSON fragment could corrupt its source ID and offsets.
             return result
-        if not self.settings.context_archive_enabled:
+        if reference := result.metadata.get("context_output"):
+            # A legacy preview may start halfway through a key block. Rebuild
+            # excerpts from the full source, retaining replay flags and timing.
+            ref = OutputRef.model_validate(reference)
+            full = self.hydrate(result)
+            raw = json.dumps(full.model_dump(mode="json"), ensure_ascii=False, indent=2)
+            metadata = _safe_result(result).metadata
+            metadata.pop("diagnostic_excerpt", None)
+            full = full.model_copy(update={"metadata": metadata, "duration_ms": result.duration_ms})
+            return self._preview(full, ref, raw)
+        # Decide on the original size even when masking collapses a large secret.
+        archive = self.settings.context_archive_enabled and (
+            force
+            or self.text_count(
+                json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2)
+            )
+            > self.settings.context_output_threshold
+        )
+        original = result
+        result = _safe_result(original)
+        if archive or original.content != result.content or original.error != result.error:
+            from agent.graph.verification_progress import diagnostic_signature
+
+            result.metadata.setdefault(
+                "diagnostic_signature",
+                diagnostic_signature(original.content if original.ok else original.error or ""),
+            )
+        if not archive:
             return result
-        original = result.model_dump(mode="json")
-        count = self.text_count(json.dumps(original, ensure_ascii=False, indent=2))
-        if count <= self.settings.context_output_threshold:
-            return result
-        # Classify before redaction: a huge secret-like output may collapse to a
-        # short representation, but must not slip back into checkpoint inline.
-        raw = json.dumps(sanitize_output(original), ensure_ascii=False, indent=2)
+        raw = json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2)
         body = raw.encode("utf-8")
         if len(body) > self.settings.context_archive_file_bytes:
             raise ToolError(
@@ -120,11 +132,13 @@ class OutputArchive:
                 temporary.replace(target)
             finally:
                 temporary.unlink(missing_ok=True)
-        self.read(ref)
+        self._verified_text(ref)
+        return self._preview(result, ref, raw)
+
+    def _preview(self, result: ToolResult, ref: OutputRef, raw: str) -> ToolResult:
         preview_chars = max(16, (self.settings.context_output_preview_tokens - 64) // 4)
 
         def preview(text: str) -> str:
-            text = redact_text(text)
             if len(text) <= preview_chars:
                 return text
             return text[: preview_chars // 2] + "\n...[archived]...\n" + text[-preview_chars // 2 :]
@@ -136,13 +150,33 @@ class OutputArchive:
             or (isinstance(value, str) and len(value) <= 256)
         }
         metadata["context_output"] = ref.model_dump()
-        # Preserve a program-derived diagnostic signature before discarding text.
-        from agent.graph.verification_progress import diagnostic_signature
-
-        metadata["diagnostic_signature"] = diagnostic_signature(
-            result.content if result.ok else result.error or ""
-        )
         hint = f"\n[Archived source_id={ref.source_id}; use read_context_source for more text.]"
+        if result.tool in EXECUTION_TOOLS and (result.ok or result.error):
+            field = "content" if result.ok else "error"
+            prefix = f'\n  "{field}": "'
+            text = result.content if result.ok else result.error or ""
+            status = "success" if result.ok else "failed"
+            code = metadata.get("exit_code")
+            header = f"[{result.tool} {status} output_chars={len(text)}"
+            if type(code) is int:
+                header += f" exit_code={code}"
+            visible, detail = command_preview(
+                text,
+                field_start=raw.index(prefix) + len(prefix),
+                header=header + "]",
+                hint=hint,
+                count=self.text_count,
+                budget=self.settings.context_output_preview_tokens,
+            )
+            if detail and not result.ok:
+                metadata["diagnostic_excerpt"] = detail
+            return result.model_copy(
+                update={
+                    "content": visible if result.ok else "",
+                    "error": None if result.ok else visible,
+                    "metadata": metadata,
+                }
+            )
         return result.model_copy(
             update={
                 "content": preview(result.content) + hint,
@@ -151,7 +185,7 @@ class OutputArchive:
             }
         )
 
-    def read(self, ref: OutputRef) -> str:
+    def _verified_text(self, ref: OutputRef) -> str:
         target = self._path(ref)
         if ref.bytes > self.settings.context_archive_file_bytes:
             raise ToolError("context source exceeds allowed read size")
@@ -167,11 +201,34 @@ class OutputArchive:
             raise ToolError("context source character count mismatch")
         return text
 
+    def _filtered(self, ref: OutputRef) -> tuple[ToolResult, str | None]:
+        # Older v1 archives may have missed credentials. Check the original bytes
+        # first, then paginate the filtered view without rewriting the source.
+        text = self._verified_text(ref)
+        result = ToolResult.model_validate_json(text)
+        safe = _safe_result(result)
+        return safe, text if safe == result else None
+
+    def read(self, ref: OutputRef) -> str:
+        safe, text = self._filtered(ref)
+        if text is not None:
+            return text
+        return json.dumps(safe.model_dump(mode="json"), ensure_ascii=False, indent=2)
+
+    def read_body(self, ref: OutputRef) -> tuple[str, str]:
+        """Return the same redacted field used for diagnostics, before JSON escaping."""
+        safe, _ = self._filtered(ref)
+        if safe.ok:
+            return "content", safe.content
+        return "error", safe.error or ""
+
     def hydrate(self, result: ToolResult) -> ToolResult:
         raw = result.metadata.get("context_output")
         if not raw:
-            return result
-        saved = ToolResult.model_validate_json(self.read(OutputRef.model_validate(raw)))
+            if result.tool == "read_context_source" and result.ok:
+                return result
+            return _safe_result(result)
+        saved = ToolResult.model_validate_json(self._verified_text(OutputRef.model_validate(raw)))
         if saved.call_id != result.call_id or saved.tool != result.tool or saved.ok != result.ok:
             raise ToolError("context source result identity mismatch")
-        return saved
+        return _safe_result(saved)

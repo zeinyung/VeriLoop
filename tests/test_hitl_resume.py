@@ -15,7 +15,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.types import Command
 
 from agent.graph.nodes import Deps, Nodes
-from agent.graph.nodes.approval import approval
+from agent.graph.nodes.approval import approval, prepare_approvals
 from agent.graph.state import AgentState, initial_state
 from agent.llm.scripted import ScriptedClient
 from agent.observability.events import EventBus
@@ -37,7 +37,7 @@ from langgraph.types import Command
 
 from agent.config import Settings
 from agent.graph.nodes import Deps, Nodes
-from agent.graph.nodes.approval import approval
+from agent.graph.nodes.approval import approval, prepare_approvals
 from agent.graph.state import AgentState, initial_state
 from agent.llm.scripted import ScriptedClient
 from agent.observability.events import EventBus
@@ -84,6 +84,9 @@ try:
         }])]
         if mode == "approval_pause":
             state["approval_deadline_at"] = time.time() + 300
+            state["approval_batch"] = prepare_approvals(
+                state["messages"][-1], deps, state["approval_deadline_at"]
+            )
         output = compiled.invoke(state, config)
     elif mode == "approval_resume":
         output = compiled.invoke(Command(resume={"approved": True,
@@ -151,7 +154,17 @@ def _graph(ctx, settings, db):
     graph = StateGraph(AgentState)
     graph.add_node("approval", lambda state: approval(state, deps))
     graph.add_node("execute_tools", nodes.tools)
-    graph.set_entry_point("approval")
+    # This miniature graph omits Act, which checkpoints the immutable batch.
+    graph.add_node(
+        "prepare",
+        lambda state: {
+            "approval_batch": prepare_approvals(
+                state["messages"][-1], deps, state["approval_deadline_at"]
+            )
+        },
+    )
+    graph.set_entry_point("prepare")
+    graph.add_edge("prepare", "approval")
     graph.add_edge("approval", "execute_tools")
     graph.add_edge("execute_tools", END)
     return graph.compile(checkpointer=SqliteSaver(conn)), conn

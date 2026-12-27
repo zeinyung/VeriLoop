@@ -21,7 +21,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from agent.errors import ToolError
-from agent.sandbox.docker import DockerBackend
+from agent.sandbox.docker import DockerBackend, SandboxUnavailable
 from agent.tools.registry import ToolContext
 from agent.tools.shell import _execute_result
 from agent.workspace.protected import ProtectedPaths
@@ -154,6 +154,8 @@ print(json.dumps(results))
     except (ValueError, TypeError):
         outcomes = None
     readonly = result.exit_code == 0 and outcomes == [True] * 5
+    if not readonly and ctx.settings.sandbox == "docker":
+        raise SandboxUnavailable("protected Docker mount failed its read-only probe")
     if not readonly:
         log.info("readonly probe did not establish isolation; using digest checks")
     return readonly
@@ -350,15 +352,20 @@ class ProtectedTests:
             changes.append("protected input content changed from baseline (degraded)")
         return issues + ([] if self.allow_test_edits else changes)
 
+    def docker_command(self, command: list[str]) -> list[str]:
+        """Reconstruct protected argv for matching a recovered Docker check."""
+        return self._command(command, None, PurePosixPath("/aca-protected"))[0]
+
     def _command(
         self,
         command: list[str],
-        directory: Path,
+        directory: Path | None,
         execution_directory: Path | PurePosixPath | None = None,
     ) -> tuple[list[str], bool]:
         if not is_pytest_command(command):
             return list(command), False
         target = execution_directory or directory
+        assert target is not None
 
         def shadow(value: str) -> str | None:
             name, *selector = value.replace("\\", "/").split("::")
@@ -428,10 +435,14 @@ class ProtectedTests:
                 for name in self._baseline
                 if name.endswith(".py")
                 and (Path(name).name.startswith("test_") or name.endswith("_test.py"))
-                and (directory / name).is_file()
+                and (
+                    self._baseline[name] is not None
+                    if directory is None
+                    else (directory / name).is_file()
+                )
             ]
             if not targets:
-                targets = [str(directory)]
+                targets = [str(target)]
             position = updated.index("--") if "--" in updated else len(updated)
             updated[position:position] = targets
         return updated, covered
@@ -459,7 +470,9 @@ class ProtectedTests:
                 execution_directory: Path | PurePosixPath = directory
                 if ctx.settings.sandbox == "docker":
                     backend = DockerBackend(
-                        image=ctx.settings.sandbox_image, protected_tests=directory
+                        image=ctx.settings.sandbox_image,
+                        protected_tests=directory,
+                        rebuild_marker=ctx.scratch.get("docker_rebuild_marker"),
                     )
                     backend.start(ctx.workspace.root)
                     ctx.scratch.setdefault("check_outputs", {})

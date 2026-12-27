@@ -2,10 +2,14 @@
 
 import time
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 
 from agent import prompts
 from agent.context.act import build_act_segments
+from agent.context.archive import OutputArchive, OutputRef
+from agent.context.budget import latest_tool_tail
+from agent.errors import ToolError
+from agent.graph.nodes.approval import prepare_approvals
 from agent.graph.nodes.common import ModelNode
 from agent.graph.nodes.recovery import record_terminal_round
 from agent.graph.plan_progress import start_attempt
@@ -24,6 +28,15 @@ class ActorNode(ModelNode):
         ##重新读取注入的文件片段对应的文件，文件发生变化则去除已改变的片段；根据记忆id重新读取记忆
         source_updates = self._source_updates(state)
         state = AgentState(**{**state, **source_updates})
+        # A resume may enter Act directly from the checkpoint after context_prepare.
+        for item in latest_tool_tail(list(state["messages"])):
+            if isinstance(item, ToolMessage) and isinstance(item.artifact, dict):
+                raw = item.artifact.get("metadata", {}).get("context_output")
+                if raw:
+                    ref = OutputRef.model_validate(raw)
+                    if state.get("context_sources", {}).get(ref.source_id) != raw:
+                        raise ToolError("context source is not authorized for this run")
+                    OutputArchive(self.d.settings, self.d.ctx.run_id).read(ref)
         cursor = cursor_plan(state)
         plan = start_attempt(cursor) if cursor else None
         step = plan.current if plan else None
@@ -67,7 +80,9 @@ class ActorNode(ModelNode):
             updates["review_feedback"] = ""
         if message.tool_calls:
             updates["idle_turns"] = 0
-            updates["approval_deadline_at"] = time.time() + self.d.settings.approval_timeout_s
+            deadline = time.time() + self.d.settings.approval_timeout_s
+            updates["approval_deadline_at"] = deadline
+            updates["approval_batch"] = prepare_approvals(message, self.d, deadline)
             return updates
         idle = state.get("idle_turns", 0) + 1
         updates["idle_turns"] = idle

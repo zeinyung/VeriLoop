@@ -274,7 +274,26 @@ Postgres/pgvector when that feature is used.
   reachable from the loop.
 
 Dark and light, keyboard operable, and it degrades to a single column on a phone.
-No build step — it is one HTML file, one stylesheet, one ES module.
+The dashboard uses native ES modules and requires no build step.
+
+### Resume an interrupted task
+
+Open **Runs** and select **Resume run**, or use `aca runs resume <run_id>`.
+Use the original trusted runtime directory. Resume may execute tools and
+incur model charges. Restarting the service or opening history never starts work.
+
+API clients can read `GET /api/runs/{run_id}?view=durable`. When the state is
+`indeterminate` and `resume.readiness` is `candidate`, send an authenticated
+`POST /api/runs/{run_id}/resume`. Include the observed `checkpoint_id` in the
+JSON body to reject stale requests. Omitting it targets the latest checkpoint.
+The call waits until the next pause or the end of the attempt. On a conflict
+or lost connection, read the current state before deciding what to do next.
+
+Pending approvals use their own decision flow. An uncertain command requires
+manual review. New runs retain their project and the limits on available tools,
+iterations and spending. Stricter current limits apply. Older snapshots without
+saved limits use current settings. The task deadline still applies, including
+the existing adjustment for checklist review.
 
 ---
 
@@ -598,7 +617,7 @@ agent/
   rag/            chunking, indexing, hybrid retrieval
   tools/          registry, sandbox, and the tools themselves
   observability/  event bus, traces, metrics
-  cli.py          aca run / index / search / memory / trace / approvals / serve
+  cli.py          aca run / runs resume / index / search / memory / trace / approvals / serve
   loop.py         Agent.run() - the one entry point everything else uses
 server/           FastAPI app, run manager, and the dashboard
 evals/            suites, graders, report writer
@@ -638,15 +657,15 @@ failure cannot silently skip integration tests. See the
 
 ## Known limitations
 
-- **One workspace, one process.** Runs are threads in a single process. Fine for
-  a handful at a time, wrong for anything shared — there is no queue, no
-  persistence of in-flight runs, and a restart loses them.
+- **Single-host ownership.** A per-run file lock coordinates local processes
+  sharing one runtime directory. Different run IDs can still share a workspace.
+  Multi-host leasing and automatic takeover are outside this design.
 - **The sandbox is a sandbox, not a jail.** Path confinement plus an executable
   allowlist stops accidents and casual mistakes. It is not a container, and I
   would not point this at a repo I did not trust without one.
-- **Run history is in memory.** The `runs` table exists in the schema; the API
-  still serves history from a bounded in-process deque. Restarting the server
-  loses the list, though the traces on disk survive.
+- **Run history.** The default API lists recent in-process runs. Use
+  `view=durable` to inspect saved checkpoints after restarting the service.
+  Only local active runs have live event streams.
 - **The eval suite is small.** Four tasks is enough to catch a regression in the
   loop, nowhere near enough to claim a benchmark result.
 - **Chunking is boundary-aware, not language-aware.** Real tree-sitter parsing

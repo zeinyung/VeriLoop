@@ -22,6 +22,7 @@ from agent.graph.verification_types import (
     RecoveryDecision,
     VerificationResult,
 )
+from agent.policy.approval import ApprovalRecord
 from agent.types import (
     FailureRecord,
     FailureStreak,
@@ -84,6 +85,7 @@ class AgentState(TypedDict, total=False):
     messages: Annotated[list[AnyMessage], add_messages]
 
     last_results: list[ToolResult]
+    approval_batch: NotRequired[list[ApprovalRecord]]
     approval_refusals: dict[str, str]
     approval_deadline_at: float | None
     memory_event_ids: list[str]

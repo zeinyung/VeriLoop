@@ -239,6 +239,7 @@ def test_fake_pending_checkpoint_is_listed_after_restart(client, tmp_path):
     class State(TypedDict):
         answer: str
         task: str
+        trusted_run: dict
 
     def pause(state: State) -> State:
         decision = interrupt({"call_id": "call-1", "tool": "write_file",
@@ -256,7 +257,9 @@ def test_fake_pending_checkpoint_is_listed_after_restart(client, tmp_path):
         graph.set_entry_point("approval")
         graph.set_finish_point("approval")
         paused = graph.compile(checkpointer=SqliteSaver(conn)).invoke(
-            {"answer": "", "task": "T" * 2500},
+            {"answer": "", "task": "T" * 2500,
+             "trusted_run": {"version": 1, "workspace": str(tmp_path.resolve()),
+                             "run_id": "run_fake", "checks": [], "protected_tests": {}}},
             {"configurable": {"thread_id": "run_fake"}},
         )
         assert paused["__interrupt__"]
@@ -289,6 +292,13 @@ def test_fake_api_resumes_two_approvals_one_at_a_time(client, tmp_path, monkeypa
     path = get_settings().trace_dir / "checkpoints.sqlite"
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    from typing import TypedDict
+
+    class State(TypedDict):
+        task: str
+        answer: str
+        trusted_run: dict
+
     def make_graph(conn):
         def pause(state):
             first = interrupt({"call_id": "first", "tool": "write_file",
@@ -299,7 +309,7 @@ def test_fake_api_resumes_two_approvals_one_at_a_time(client, tmp_path, monkeypa
                                 "risk": {"level": "approve", "reasons": ["dependency"]}})
             return {"answer": f"{first['approved']}:{second['approved']}"}
 
-        graph = StateGraph(dict)
+        graph = StateGraph(State)
         graph.add_node("approval", pause)
         graph.set_entry_point("approval")
         graph.set_finish_point("approval")
@@ -308,7 +318,11 @@ def test_fake_api_resumes_two_approvals_one_at_a_time(client, tmp_path, monkeypa
     config = {"configurable": {"thread_id": "run_two"}}
     conn = sqlite3.connect(path, check_same_thread=False)
     try:
-        assert make_graph(conn).invoke({"answer": ""}, config)["__interrupt__"]
+        assert make_graph(conn).invoke({
+            "answer": "", "task": "Write a small helper",
+            "trusted_run": {"version": 1, "workspace": str(tmp_path.resolve()),
+                            "run_id": "run_two", "checks": [], "protected_tests": {}},
+        }, config)["__interrupt__"]
     finally:
         conn.close()
     (get_settings().trace_dir / "run_two.jsonl").write_text(json.dumps({

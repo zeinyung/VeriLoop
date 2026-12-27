@@ -10,6 +10,8 @@ import tempfile
 import time
 import tomllib
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
@@ -18,6 +20,7 @@ from agent.graph.protected_tests import ProtectedTests, discover_test_inputs, is
 from agent.graph.verification_progress import normalize_failure_signature
 from agent.graph.verification_types import CheckSpec, VerificationKind, VerificationResult
 from agent.observability.events import EventType
+from agent.sandbox.docker import SandboxUnavailable
 from agent.tools.registry import ToolContext
 from agent.tools.shell import _execute_result
 from agent.types import new_id
@@ -33,14 +36,20 @@ def run_check(
     files_digest: str,
     protected_tests: ProtectedTests | None = None,
     timeout: float | None = None,
+    before_dispatch: Callable[[], None] | None = None,
 ) -> VerificationResult:
     """执行可信模板，并记录 G9 隔离事实；启动基线只能由调用方提前冻结。"""
     if protected_tests is not None and protected_tests.applicable:
         with protected_tests.execution(spec.command_template, ctx) as protected:
             actual = spec.model_copy(update={"command_template": protected.command})
             result = _run_check(
-                actual, protected.context or ctx, workspace_version=workspace_version,
-                files_digest=files_digest, timeout=timeout, snapshot_name=protected.snapshot_name,
+                actual,
+                protected.context or ctx,
+                workspace_version=workspace_version,
+                files_digest=files_digest,
+                timeout=timeout,
+                snapshot_name=protected.snapshot_name,
+                before_dispatch=before_dispatch,
             )
         result.isolation = protected.isolation
         result.protection_issues = protected.issues
@@ -51,8 +60,14 @@ def run_check(
                 "G9: " + "; ".join(protected.issues)
             )
     else:
-        result = _run_check(spec, ctx, workspace_version=workspace_version,
-                            files_digest=files_digest, timeout=timeout)
+        result = _run_check(
+            spec,
+            ctx,
+            workspace_version=workspace_version,
+            files_digest=files_digest,
+            timeout=timeout,
+            before_dispatch=before_dispatch,
+        )
     if ctx.events is not None:
         # 原有 Windows trace 调用方可能按系统编码读取；诊断标签用 ASCII，
         # 证据及验收报告仍保留中文原文，不改事件总线/TraceWriter 的编码契约。
@@ -78,6 +93,7 @@ def run_check(
 def _run_check(
     spec: CheckSpec, ctx: ToolContext, *, workspace_version: int, files_digest: str,
     timeout: float | None = None, snapshot_name: str = "",
+    before_dispatch: Callable[[], None] | None = None,
 ) -> VerificationResult:
     """执行程序提供的检查模板；不注册为 Agent 工具，也不接收自拼命令结果。
 
@@ -111,23 +127,26 @@ def _run_check(
                 "junit_family=xunit1",
             ]
         execution = _execute_result(
-            command, ctx, timeout if timeout is not None else max(ctx.settings.shell_timeout, 120)
+            command,
+            replace(ctx, before_command=before_dispatch) if before_dispatch else ctx,
+            timeout if timeout is not None else max(ctx.settings.shell_timeout, 120),
         )
+        if execution.backend == "docker" and (execution.exit_code is None or execution.timed_out):
+            raise ToolError("Docker check outcome unknown", error_type="unknown_side_effect")
         if execution.exit_code is None:
             raise ToolError(execution.blocked_reason or "check process has no exit code")
         if is_pytest:
             try:
                 if execution.backend == "docker":
-                    if execution.timed_out:
-                        raise ValueError("pytest timed out before its report could be read")
-                    fetched = _execute_result(["cat", report_path], ctx, 10)
+                    # /tmp belongs to the original instance; never replace it for readback.
+                    fetched = _execute_result(["cat", report_path], ctx, 10, allow_rebuild=False)
                     if fetched.exit_code != 0:
                         raise ValueError("container pytest report is unavailable")
                     report_text = fetched.stdout
                 else:
                     report_text = report.read_text(encoding="utf-8")
                 passed, failed, skipped = _parse_pytest_report(report_text, snapshot_name)
-            except (OSError, ET.ParseError, ValueError) as exc:
+            except (OSError, ET.ParseError, ValueError, SandboxUnavailable) as exc:
                 log.warning("check %s has no usable pytest report: %s", spec.check_id, exc)
 
     executed = len(passed | failed)

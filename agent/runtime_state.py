@@ -99,6 +99,8 @@ _VIEW_FIELDS = frozenset(
         "status",
         "summary",
         "iterations",
+        "deadline_at",
+        "usage",
         "active_strategy",
         "strategy_reason",
         "strategy_switch_count",

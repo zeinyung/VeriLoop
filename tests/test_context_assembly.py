@@ -62,6 +62,32 @@ def test_missing_official_resources_fail_closed(tmp_path):
         OfficialCounter(tmp_path)
 
 
+def test_rough_rejection_rechecks_the_protected_batch_after_trimming():
+    old = AIMessage(content="", tool_calls=[{"id": "a", "name": "read_file", "args": {}}])
+    latest = AIMessage(content="", tool_calls=[{"id": "b", "name": "read_file", "args": {}}])
+    history = [
+        old,
+        ToolMessage(content="old", tool_call_id="a"),
+        latest,
+        ToolMessage(content="configuration " * 270, tool_call_id="b"),
+    ]
+    task = HumanMessage(content="do not edit")
+
+    def prepare(capacity):
+        return ContextBuilder(ContextBudget(window=capacity + 1280, output_reserve=256)).build(
+            phase="act",
+            system="system",
+            segments={"task": [task], "history": history},
+            count=lambda ms: 100 + 200 * len(ms),
+        )
+
+    assert prepare(1100).messages == [task, *history]
+    for size in (1099, 700):
+        assert prepare(size).messages == [task, *history[-2:]]
+    with pytest.raises(ContextBudgetError, match="protected final"):
+        prepare(699)
+
+
 @pytest.mark.integration
 def test_pinned_official_counter_both_protocols_and_literal_controls():
     directory = Path(".aca/tokenizers/v41")

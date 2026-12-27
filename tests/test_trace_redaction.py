@@ -11,7 +11,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from agent.graph.nodes import Deps, Nodes
-from agent.graph.nodes.approval import approval
+from agent.graph.nodes.approval import approval, prepare_approvals
 from agent.graph.nodes.common import ModelNode
 from agent.graph.state import initial_state
 from agent.graph.verification import CheckSpec, CompletionGate, run_check
@@ -340,6 +340,9 @@ def test_fake_approval_trace_records_risk_request_and_resolution(
     monkeypatch.setattr("agent.graph.nodes.approval.interrupt", fake_interrupt)
     with TraceWriter(ctx.run_id, ctx.settings.trace_dir) as trace:
         trace.attach(bus)
+        state["approval_batch"] = prepare_approvals(
+            state["messages"][-1], deps, state["approval_deadline_at"]
+        )
         outcome = approval(state, deps)
     records = read_trace(trace.path)
     assert [record["type"] for record in records] == [
@@ -409,6 +412,9 @@ def test_failed_run_trace_reconstructs_step_check_risk_and_approval(
     with TraceWriter(ctx.run_id, ctx.settings.trace_dir) as trace:
         trace.attach(bus)
         bus.emit(EventType.STEP_STARTED, step_id="step-1", description="run check")
+        approval_state["approval_batch"] = prepare_approvals(
+            approval_state["messages"][-1], deps, 2_000_000_000.0
+        )
         approval(approval_state, deps)
         outcome = CompletionGate(ctx, [spec]).evaluate(gate_state, execute=True, final=True)
     events = read_trace(trace.path)

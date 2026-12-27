@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -19,72 +18,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agent.redaction import MAX_TRACE_VALUE, redact, redact_text
+
+__all__ = ["MAX_TRACE_VALUE", "TraceWriter", "Tracer", "read_trace", "redact", "redact_text"]
+
 if TYPE_CHECKING:
     from agent.observability.events import Event, EventBus
 
 log = logging.getLogger(__name__)
-
-MAX_TRACE_VALUE = 2000
-_SENSITIVE_KEY = re.compile(r"api[_-]?key|secret|password|authorization|token(?!s\b)", re.I)
-_ASSIGNMENT = re.compile(
-    r"""(\b(?:api[_-]?key|token|secret|password|authorization)\b["']?\s*[:=]\s*)"""
-    r"""(?:"[^"]*"|'[^']*'|Bearer\s+[^\s,;]+|[^\s,;]+)""",
-    re.I,
-)
-_BEARER = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.I)
-_CREDENTIAL = re.compile(r"\b(?:sk-[A-Za-z0-9_-]+|ghp_[A-Za-z0-9]+|AKIA[A-Z0-9]{12,})")
-_RANDOM = re.compile(
-    r"(?<![A-Za-z0-9_])(?:[a-fA-F0-9]{32,}|"
-    r"(?=[A-Za-z0-9_+/=-]{32,}(?![A-Za-z0-9_+/=-]))"
-    r"(?=[A-Za-z0-9_+/=-]*[a-z])(?=[A-Za-z0-9_+/=-]*[A-Z])"
-    r"(?=[A-Za-z0-9_+/=-]*[0-9])[A-Za-z0-9_+/=-]{32,})(?![A-Za-z0-9_])"
-)
-_DIGEST_KEYS = frozenset(
-    {
-        "attempt_digest",
-        "failure_digest",
-        "output_digest",
-        "files_digest",
-        "workspace_digest",
-        "snapshot_digest",
-        "request_digest",
-        "source_digest",
-        "view_digest",
-    }
-)
-
-
-def redact_text(value: str) -> str:
-    """Redact credentials without the trace-specific length limit."""
-    value = _ASSIGNMENT.sub(r"\1[REDACTED]", value)
-    value = _BEARER.sub("Bearer [REDACTED]", value)
-    value = _CREDENTIAL.sub("[REDACTED]", value)
-    return _RANDOM.sub("[REDACTED]", value)
-
-
-def redact(value: Any, *, key: str = "") -> Any:
-    """复制并清理观测数据；保留数字计数与具名 SHA-256，不接触执行参数原件。"""
-    if _SENSITIVE_KEY.search(key):
-        return "[REDACTED]"
-    if isinstance(value, dict):
-        return {redact(str(name)): redact(item, key=str(name)) for name, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [redact(item) for item in value]
-    if not isinstance(value, str):
-        return value
-    if key in _DIGEST_KEYS and re.fullmatch(r"[a-fA-F0-9]{64}", value):
-        return value
-    if key == "trigger_key" and re.fullmatch(r"R[1-6]:[A-Za-z0-9_\-:.]+", value):
-        return value
-    # Trigger-looking text outside the exact field/format is not a trusted identifier.
-    if re.search(r"\bR[1-6]:[A-Za-z0-9_\-:.]+", value):
-        return "[REDACTED]"
-    original_length = len(value)
-    value = redact_text(value)
-    if len(value) > MAX_TRACE_VALUE:
-        suffix = f"...[truncated,length={original_length}]"
-        value = value[: MAX_TRACE_VALUE - len(suffix)] + suffix
-    return value
 
 
 class TraceWriter:

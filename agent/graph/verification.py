@@ -58,6 +58,7 @@ from agent.graph.verification_types import (
 )
 from agent.observability.events import EventType
 from agent.policy.risk import RiskPolicy, classify_argv
+from agent.sandbox.docker import SandboxUnavailable
 from agent.tools.registry import ToolContext
 from agent.types import RunStatus, Usage
 from agent.workspace.protected import ProtectedPaths
@@ -310,6 +311,10 @@ class CompletionGate:
         response = interrupt({
             "kind": "check_execution_approval", "call_id": call_id,
             "tool": "run_check", "args": {"argv": check.command_template},
+            "preview": {
+                "sandbox": self.ctx.settings.sandbox,
+                "timeout_cap": max(self.ctx.settings.shell_timeout, 120),
+            },
             "risk": {"level": risk.level, "reasons": list(risk.reasons)},
             "expires_at": time.time() + self.ctx.settings.approval_timeout_s,
         })
@@ -363,29 +368,71 @@ class CompletionGate:
         candidate = state.get("submission")
         if candidate is None:
             raise ToolError("confirmed check requires a submitted candidate")
-        key = hashlib.sha256(json.dumps([
-            self.ctx.run_id, check.check_id, check.command_template,
-            candidate.get("snapshot_digest"), candidate.get("snapshot_version"),
-        ], ensure_ascii=False).encode("utf-8")).hexdigest()
+        key = hashlib.sha256(
+            json.dumps(
+                [
+                    self.ctx.run_id,
+                    check.check_id,
+                    check.command_template,
+                    candidate.get("snapshot_digest"),
+                    candidate.get("snapshot_version"),
+                    *([state.get("iterations")] if self.ctx.settings.sandbox == "docker" else []),
+                ],
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
         started, completed = self._check_intent(key)
         if completed is not None:
             if completed.check_id != check.check_id or not self._matches(check, completed):
                 raise ToolError("recorded check does not match the confirmed command")
             return completed, True
-        if started:
+        docker = self.ctx.settings.sandbox == "docker"
+
+        def uncertain() -> None:
+            if docker:
+                interrupt(
+                    {
+                        "kind": "unknown_side_effect",
+                        "call_id": check.check_id,
+                        "tool": "run_check",
+                        "reason": "Docker check outcome unknown; no retry",
+                    }
+                )
             raise ToolError("check execution has an uncertain prior outcome; no automatic retry")
-        self._authorize_confirmed_check(check)
-        self._append_check_intent({"key": key, "phase": "pre"})
-        item = run_check(
-            check, self.ctx,
-            workspace_version=state["workspace_version"],
-            files_digest=state["workspace_digest"],
-            protected_tests=self._protected[check.check_id],
-            timeout=timeout,
+
+        def before_dispatch() -> None:
+            if check.source == "user_confirmed":
+                self._authorize_confirmed_check(check)
+            deadline = state.get("deadline_at")
+            if docker and deadline is not None and time.time() >= deadline:
+                raise ToolError("check list exceeded the remaining task time")
+            self._append_check_intent({"key": key, "phase": "pre"})
+
+        if started:
+            uncertain()
+        if not docker:
+            before_dispatch()
+        try:
+            item = run_check(
+                check,
+                self.ctx,
+                workspace_version=state["workspace_version"],
+                files_digest=state["workspace_digest"],
+                protected_tests=self._protected[check.check_id],
+                timeout=timeout,
+                before_dispatch=before_dispatch if docker else None,
+            )
+        except ToolError as exc:
+            if exc.error_type == "unknown_side_effect":
+                uncertain()
+            raise
+        self._append_check_intent(
+            {
+                "key": key,
+                "phase": "post",
+                "evidence": item.model_dump(mode="json"),
+            }
         )
-        self._append_check_intent({
-            "key": key, "phase": "post", "evidence": item.model_dump(mode="json"),
-        })
         return item, False
 
     @property
@@ -419,6 +466,9 @@ class CompletionGate:
                     break
             else:
                 return False
+        protected = self._protected.get(check.check_id)
+        if result.sandbox == "docker" and protected and protected.applicable:
+            return command == protected.docker_command(check.command_template)
         return command == check.command_template
 
     def _latest(self, state: AgentState, check: CheckSpec) -> VerificationResult | None:
@@ -834,7 +884,7 @@ class CompletionGate:
                         if remaining < 1:
                             raise ToolError("check list exceeded the remaining task time")
                         timeout = min(timeout, remaining)
-                    if check.source == "user_confirmed":
+                    if check.source == "user_confirmed" or self.ctx.settings.sandbox == "docker":
                         item, recovered = self._run_confirmed_check(check, current, timeout)
                     else:
                         item = run_check(
@@ -846,6 +896,8 @@ class CompletionGate:
                             timeout=timeout,
                         )
                         recovered = False
+                except SandboxUnavailable:
+                    raise
                 except ToolError as exc:
                     feedback.append(f"{check.check_id}: invalid execution: {exc}")
                     log.warning("required check %s could not run: %s", check.check_id, exc)

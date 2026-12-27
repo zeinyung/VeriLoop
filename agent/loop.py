@@ -23,8 +23,8 @@ from agent.config import Settings, get_settings
 from agent.context.ownership import run_lock
 from agent.context.storage import cleanup_marker
 from agent.context.usage import UsageLedger
-from agent.errors import ContextBudgetError, StructuredOutputError
-from agent.graph.builder import build_graph
+from agent.errors import ConfigError, ContextBudgetError, StructuredOutputError
+from agent.graph.builder import build_graph, over_budget
 from agent.graph.check_runner import build_required_checks, capture_protected_tests
 from agent.graph.nodes import Deps
 from agent.graph.replan_policy import validate_scope_version
@@ -39,11 +39,20 @@ from agent.observability.metrics import RunMetrics
 from agent.observability.metrics import registry as metrics_registry
 from agent.observability.tracing import TraceWriter
 from agent.rag.retriever import Retriever
+from agent.run_recovery import (
+    ResumeConflict,
+    RunLimits,
+    effective_settings,
+    recovery_blocker,
+    sandbox_blocker,
+    supported_snapshot,
+)
 from agent.runtime_state import read_snapshots, trusted_snapshot
+from agent.sandbox.docker import DockerBackend, SandboxUnavailable
 from agent.tools import registry as tool_registry
 from agent.tools.registry import ToolContext, ToolRegistry
 from agent.tools.sandbox import Workspace
-from agent.types import RunResult, RunStatus, Usage, new_id
+from agent.types import Plan, RunResult, RunStatus, Usage, new_id
 from agent.workspace.protected import ProtectedPaths
 from agent.workspace.watcher import WorkspaceChange, WorkspaceWatcher
 
@@ -86,6 +95,7 @@ class Agent:
         bus: EventBus | None = None,
         task_checks: list[CheckSpec] | None = None,
         resume: dict[str, Any] | None = None,
+        resume_checkpoint_id: str | None = None,
         strategy: Strategy | None = None,
         delivery_kind: DeliveryKind | None = None,
     ) -> RunResult:
@@ -98,17 +108,42 @@ class Agent:
         with run_lock(self.settings.trace_dir, run_id):
             if cleanup_marker(self.settings.trace_dir, run_id).exists():
                 raise ValueError("run is marked for cleanup; use a new run_id")
-            if resume is not None and "approval_id" in resume:
-                current = read_snapshots(self.settings.trace_dir, run_id).get(run_id)
-                if (
-                    current is None
-                    or not current.approval_id(run_id)
-                    or current.approval_id(run_id) != resume["approval_id"]
+            if resume_checkpoint_id is not None:
+                if resume is not None or any(
+                    value is not None for value in (task_checks, delivery_kind, strategy)
                 ):
-                    raise ValueError("pending approval changed")
-                trusted_snapshot(current.values, run_id, str(Path(workspace_path).resolve()))
-                if current.values.get("task") != task:
-                    raise ValueError("approval task changed")
+                    raise ResumeConflict("cannot replace task inputs or provide approval")
+                current = read_snapshots(self.settings.trace_dir, run_id).get(run_id)
+                if current is None or current.checkpoint_id != resume_checkpoint_id:
+                    raise ResumeConflict("checkpoint_changed")
+                root = Path(workspace_path).resolve()
+                if not root.is_dir() or not supported_snapshot(current, run_id, str(root)):
+                    raise ResumeConflict("invalid_workspace_or_checkpoint")
+                if current.values["task"] != task:
+                    raise ResumeConflict("task_changed")
+                reason = recovery_blocker(current, self.settings, time.time())
+                if reason:
+                    raise ResumeConflict(reason)
+                project = current.values["trusted_run"].get("project", project)
+                resume = {}
+            elif resume is not None:
+                current = read_snapshots(self.settings.trace_dir, run_id).get(run_id)
+                root = Path(workspace_path).resolve()
+                if "approval_id" in resume:
+                    if (
+                        current is None
+                        or not current.approval_id(run_id)
+                        or current.approval_id(run_id) != resume["approval_id"]
+                    ):
+                        raise ValueError("pending approval changed")
+                    trusted_snapshot(current.values, run_id, str(root))
+                    if current.values.get("task") != task:
+                        raise ValueError("approval task changed")
+                trusted = current.values.get("trusted_run") if current else None
+                if isinstance(trusted, dict) and (issue := sandbox_blocker(trusted, self.settings)):
+                    raise ResumeConflict(issue)
+                if self.settings.sandbox == "docker" and (not trusted or not root.is_dir()):
+                    raise ResumeConflict("Docker workspace unavailable; restore it before resuming")
             return self._run_owned(
                 task,
                 run_id=run_id,
@@ -119,6 +154,7 @@ class Agent:
                 delivery_kind=delivery_kind,
                 strategy=strategy,
                 resume=resume,
+                resume_checkpoint_id=resume_checkpoint_id,
             )
 
     def _run_owned(
@@ -131,6 +167,7 @@ class Agent:
         bus: EventBus | None = None,
         task_checks: list[CheckSpec] | None = None,
         resume: dict[str, Any] | None = None,
+        resume_checkpoint_id: str | None = None,
         strategy: Strategy | None = None,
         delivery_kind: DeliveryKind | None = None,
     ) -> RunResult:
@@ -210,13 +247,6 @@ class Agent:
         requested = strategy or "legacy"
         invoking = False
         try:
-            if self.settings.sandbox == "docker":
-                # 授权断言已在上面执行；这里在任务开始前启动容器并挂载遮蔽剩余敏感文件。
-                from agent.sandbox.docker import DockerBackend
-
-                backend = DockerBackend(image=self.settings.sandbox_image)
-                backend.start(ws.root)
-                ctx.scratch["sandbox_backend"] = backend
             self.settings.trace_dir.mkdir(parents=True, exist_ok=True)
             checkpoint_path = self.settings.trace_dir / "checkpoints.sqlite"
             if checkpoint_path.resolve() != checkpoint_path:
@@ -239,6 +269,15 @@ class Agent:
                 trusted_run = {
                     "version": 3,
                     "progress_version": 3,
+                    "project": project_id,
+                    "memory_enabled": self.memory is not None,
+                    "retrieval_enabled": self.retriever is not None,
+                    "enabled_tools": list(deps.tool_names),
+                    "sandbox": self.settings.sandbox,
+                    "limits": RunLimits(
+                        max_iterations=self.settings.max_iterations,
+                        usd_budget=self.settings.usd_budget,
+                    ).model_dump(),
                     "acceptance_version": int(
                         self._evaluation_gate_override is None
                         and contract.delivery_kind == "execute"
@@ -281,6 +320,17 @@ class Agent:
                     else TaskContract.model_validate(snapshot.get("contract"))
                 )
                 trusted_run = snapshot
+                deps.settings = ctx.settings = effective_settings(self.settings, trusted_run)
+                ctx.memory_project = trusted_run.get("project", project_id)
+                # A service taking over a CLI run may have more capabilities.
+                if not trusted_run.get("memory_enabled", True):
+                    deps.memory = ctx.memory = None
+                if not trusted_run.get("retrieval_enabled", True):
+                    deps.retriever = ctx.retriever = None
+                    retriever = None
+                if "enabled_tools" in trusted_run:
+                    permitted = trusted_run["enabled_tools"]
+                    deps.tool_names = [name for name in deps.tool_names if name in permitted]
                 checkpoint_usage = Usage.model_validate(saved_values.get("usage", Usage()))
                 starting_usage = checkpoint_usage
                 receipt_count = saved_values.get("usage_receipt_count", 0)
@@ -303,13 +353,40 @@ class Agent:
                 required_checks = [
                     CheckSpec.model_validate(value) for value in trusted_run["checks"]
                 ]
-            usage_ledger = UsageLedger(self.settings.trace_dir, run_id, checkpoint_usage)
-            starting_usage = usage_ledger.reconcile(checkpoint_usage, receipt_count)
+            try:
+                usage_ledger = UsageLedger(self.settings.trace_dir, run_id, checkpoint_usage)
+                starting_usage = usage_ledger.reconcile(checkpoint_usage, receipt_count)
+            except ConfigError as exc:
+                if resume_checkpoint_id is not None:
+                    raise ResumeConflict("usage_reconciliation_required") from exc
+                raise
+            if resume_checkpoint_id is not None:
+                reason = over_budget(
+                    AgentState(usage=starting_usage), deps.settings, check_iterations=False
+                )
+                if reason:
+                    raise ResumeConflict(reason)
             ctx.scratch["usage_ledger"] = usage_ledger
             if requested != "legacy" and (
                 self._evaluation_gate_override is False or not self.settings.event_replanning
             ):
                 raise ValueError("strategy requires evidence gate and event replanning")
+            if self.settings.sandbox == "docker":
+                marker = self.settings.trace_dir / "context" / run_id / "docker-rebuild.used"
+                image = (
+                    self.settings.sandbox_image
+                    if resume is None
+                    else trusted_run["sandbox_image_id"]
+                )
+                backend = DockerBackend(image=image, rebuild_marker=marker)
+                backend.start(ws.root)
+                if resume is None:
+                    trusted_run["sandbox_image_id"] = backend.image
+                deps.settings = ctx.settings = deps.settings.model_copy(
+                    update={"sandbox_image": backend.image}
+                )
+                ctx.scratch["sandbox_backend"] = backend
+                ctx.scratch["docker_rebuild_marker"] = marker
             graph = build_graph(
                 deps,
                 required_checks=required_checks,
@@ -322,15 +399,28 @@ class Agent:
                 protected_snapshot=trusted_run["protected_tests"],
                 contract=contract,
             )
-            if resume is not None:
-                reconciled = usage_ledger.reconcile(checkpoint_usage, receipt_count)
-                if reconciled != checkpoint_usage:
-                    graph.update_state(
-                        {"configurable": {"thread_id": run_id}},
-                        {"usage": reconciled, "usage_receipt_count": len(usage_ledger.receipts)},
-                    )
+            if resume_checkpoint_id is not None:
+                pending_state = graph.get_state({"configurable": {"thread_id": run_id}})
+                if (
+                    not pending_state.next
+                    or pending_state.interrupts
+                    or pending_state.config["configurable"]["checkpoint_id"] != resume_checkpoint_id
+                ):
+                    raise ResumeConflict("no_continuation")
+                bus.emit(
+                    EventType.RUN_RESUMED,
+                    checkpoint_id=resume_checkpoint_id,
+                    next_nodes=list(pending_state.next),
+                )
+            if resume is not None and starting_usage != checkpoint_usage:
+                graph.update_state(
+                    {"configurable": {"thread_id": run_id}},
+                    {"usage": starting_usage, "usage_receipt_count": len(usage_ledger.receipts)},
+                )
+            graph_input: AgentState | Command | None
             if resume is None:
                 initial = initial_state(run_id, task, trusted_run=trusted_run)
+                graph_input = initial
                 final = dict(initial)
                 bus.emit(
                     EventType.STRATEGY_SELECTED,
@@ -340,11 +430,16 @@ class Agent:
                     strategy_version=trusted_run["strategy_version"],
                     variant=trusted_run["variant"],
                 )
+            elif resume_checkpoint_id is not None:
+                # Continue pending work without answering a future interrupt.
+                graph_input = None
+            else:
+                graph_input = Command(resume=resume)
             invoking = True
             final = graph.invoke(
-                initial if resume is None else Command(resume=resume),
+                graph_input,
                 config={
-                    "recursion_limit": self.settings.max_iterations * 9 + 30,
+                    "recursion_limit": deps.settings.max_iterations * 9 + 30,
                     "configurable": {"thread_id": run_id},
                 },
                 durability="sync",
@@ -355,6 +450,7 @@ class Agent:
                 payload = getattr(pending[0], "value", {}) if pending else {}
                 kind = payload.get("kind") if isinstance(payload, dict) else None
                 summary = {
+                    "unknown_side_effect": "Outcome unknown. Reconcile manually before continuing.",
                     "checklist_confirmation": "Awaiting acceptance checklist confirmation",
                     "check_execution_approval": "Awaiting check execution approval",
                 }.get(kind if isinstance(kind, str) else "", "Awaiting tool approval")
@@ -369,17 +465,70 @@ class Agent:
                 )
             else:
                 result = self._to_result(run_id, task, final, started)
+        except SandboxUnavailable as exc:
+            if not invoking and resume is not None:
+                raise ResumeConflict(str(exc)) from exc
+            summary = f"Docker sandbox {'paused' if invoking else 'unavailable'}: {exc}"
+            bus.emit(EventType.WARNING, message=summary)
+            result = RunResult(
+                run_id=run_id,
+                task=task,
+                started_at=started,
+                summary=summary,
+                status=RunStatus.ACTING if invoking else RunStatus.ABORTED,
+                iterations=final.get("iterations", 0),
+                usage=starting_usage
+                + Usage(
+                    input_tokens=metrics.input_tokens,
+                    output_tokens=metrics.output_tokens,
+                    cache_read_tokens=metrics.cache_read_tokens,
+                    requests=metrics.llm_requests,
+                    usd=metrics.usd,
+                ),
+                error=str(exc),
+                finished_at=0.0 if invoking else time.time(),
+            )
+            if not invoking:
+                bus.emit(EventType.RUN_FINISHED, status=result.status.value, summary=summary)
+        except ResumeConflict:
+            raise
         except Exception as exc:  # noqa: BLE001 - 单次运行失败不能拖垮服务器
-            if invoking and requested == "auto":
-                # A later node may fail after the switch was durably checkpointed.
+            context_abort = invoking and isinstance(exc, ContextBudgetError)
+            progress_plan = None
+            if context_abort or (invoking and requested == "auto"):
+                # invoke raised before assigning final. Read only committed channels,
+                # never apply pending writes or add checkpoint usage to the metrics.
                 try:
                     latest = checkpointer.get({"configurable": {"thread_id": run_id}})
-                    if latest is not None:
-                        values = latest["channel_values"]
-                        validate_strategy(trusted_run, values)
-                        final = values
-                except (sqlite3.Error, ValueError, TypeError, KeyError) as restore_error:
-                    log.warning("run %s cannot recover strategy: %s", run_id, restore_error)
+                    if latest is None:
+                        raise ValueError("missing checkpoint")
+                    values = latest["channel_values"]
+                    validate_strategy(trusted_run, values)
+                    if context_abort:
+                        count = values.get("iterations")
+                        if (
+                            values.get("run_id") != run_id
+                            or values.get("trusted_run") != trusted_run
+                            or values.get("task") != task
+                            or type(count) is not int
+                            or count < 0
+                        ):
+                            raise ValueError("invalid progress checkpoint")
+                        if values.get("plan") is not None:
+                            progress_plan = Plan.model_validate(values["plan"])
+                    final = values
+                except (
+                    sqlite3.Error,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    AttributeError,
+                ) as err:
+                    log.warning(
+                        "run %s cannot read committed progress (%s)", run_id, type(err).__name__
+                    )
             if isinstance(exc, StructuredOutputError):
                 log.warning("run %s stopped on invalid structured output: %s", run_id, exc)
                 summary = (
@@ -398,6 +547,7 @@ class Agent:
                 task=task,
                 status=RunStatus.ABORTED,
                 iterations=final.get("iterations", 0),
+                plan=progress_plan,
                 summary=summary,
                 usage=starting_usage
                 + Usage(

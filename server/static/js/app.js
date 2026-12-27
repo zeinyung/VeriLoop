@@ -1,8 +1,10 @@
 /* Agent 仪表盘。
  *
- * 刻意不使用框架：整个界面只包含一条 WebSocket 流和四个 REST 端点，
+ * 沿用原生模块、WebSocket 和 REST 端点，
  * 在这里引入构建步骤的成本会高于收益。
  */
+
+import { approvalPanel } from "./approval.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -23,9 +25,9 @@ const api = {
     if (res.status === 401 && token === apiToken) {
       apiToken = "";
       $("#auth-status").textContent = "Token rejected — reconnect";
-      live.socket?.close();
+      disconnectRun();
     }
-    if (!res.ok) throw new Error(await describe(res));
+    if (!res.ok) throw Object.assign(new Error(await describe(res)), { status: res.status });
     return res.json();
   },
   get(path) {
@@ -58,15 +60,18 @@ function initAuth() {
     const token = input.value;
     if (!token.trim()) return;
     try {
-      const response = await fetch("/api/runs?limit=1", {
+      const response = await fetch("/api/runs?view=durable&limit=1", {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!response.ok) throw new Error("The API token was not accepted");
+      disconnectRun();
       apiToken = token;
       input.value = "";
       $("#auth-status").textContent = "Connected";
       const view = location.hash.replace("#", "") || "runs";
       loaders[view]?.();
+      const previous = new URLSearchParams(location.search).get("run");
+      if (view === "runs" && previous) attach(previous);
     } catch (error) {
       $("#auth-status").textContent = error.message;
     }
@@ -98,6 +103,7 @@ const money = (usd) => (usd >= 0.01 ? `$${usd.toFixed(3)}` : `$${(usd ?? 0).toFi
 const pct = (v) => `${Math.round((v ?? 0) * 100)}%`;
 
 function ago(epochSeconds) {
+  if (epochSeconds == null) return "time unknown";
   const secs = Math.max(0, Date.now() / 1000 - epochSeconds);
   if (secs < 60) return `${Math.round(secs)}s ago`;
   if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
@@ -168,6 +174,86 @@ const live = {
   stats: { tools: 0, failures: 0, llm: 0, input: 0, output: 0, usd: 0, iterations: 0 },
 };
 
+function disconnectRun() {
+  live.socket?.close();
+  live.socket = null;
+  live.runId = null;
+  live.streaming = false;
+  live.approval.reset();
+  resetLive();
+  $("#run-list").replaceChildren();
+  setStatus("idle");
+}
+
+let statusRequest = 0;
+async function refreshRun(id = live.runId, reconnect = true) {
+  if (!id || id !== live.runId || !apiToken) return;
+  const request = ++statusRequest;
+  try {
+    const view = await api.get(`/api/runs/${encodeURIComponent(id)}?view=durable`);
+    if (request !== statusRequest || id !== live.runId) return;
+    if (view.live && !live.streaming && reconnect) {
+      attach(id);
+    } else if (view.state === "awaiting_approval" && live.approval.pending) {
+      setStatus(view.state);
+      live.approval.sync(view);
+    } else {
+      showSnapshot(view);
+      // A failed socket must wait for the next poll before reconnecting.
+      if (view.live && !live.streaming) setStatus("disconnected");
+    }
+    loadRuns();
+  } catch (err) {
+    if (request !== statusRequest || id !== live.runId) return;
+    live.approval.offline();
+    live.recovery(null);
+    setStatus("disconnected");
+  }
+}
+
+live.approval = approvalPanel($("#approval"), api, refreshRun, (id, message, tone) => {
+  if (id === live.runId) toast(message, tone);
+  loadRollup();
+});
+
+const resuming = new Set();
+const resumeButton = $("#resume-run");
+live.recovery = (view) => {
+  const panel = $("#recovery");
+  panel.hidden = view?.state !== "indeterminate" || view.id !== live.runId;
+  resumeButton.hidden = true;
+  resumeButton.onclick = null;
+  if (panel.hidden) return;
+  const note = $("#recovery-note");
+  const { id, checkpoint_id: checkpoint, resume } = view;
+  if (!checkpoint || resume.readiness !== "candidate") {
+    note.textContent = "Resume unavailable · " + resume.reason.replaceAll("_", " ");
+    return;
+  }
+  note.textContent = "The last checkpoint has unfinished work. Resuming may run tools and use the remaining budget. The server will check ownership first.";
+  resumeButton.hidden = false;
+  resumeButton.disabled = resuming.has(id);
+  resumeButton.onclick = async () => {
+    if (live.runId !== id || resuming.has(id)) return;
+    resuming.add(id);
+    resumeButton.disabled = true;
+    note.textContent = "Requesting resume…";
+    try {
+      const result = await api.post("/api/runs/" + encodeURIComponent(id) + "/resume",
+        { checkpoint_id: checkpoint });
+      if (id === live.runId) toast("Run status · " + result.status);
+    } catch (err) {
+      if (id === live.runId) {
+        toast(err.status === 409 ? "Cannot resume · " + err.message :
+          "Resume not confirmed. Checking status without retrying.", "error");
+      }
+    } finally {
+      resuming.delete(id);
+      refreshRun(id);
+    }
+  };
+};
+
 function initComposer() {
   const form = $("#composer");
   const button = $("#run-btn");
@@ -178,7 +264,7 @@ function initComposer() {
     const task = $("#task").value.trim();
     error.hidden = true;
     if (task.length < 8) {
-      error.textContent = "Describe the task in a sentence or two - eight characters is not enough to plan from.";
+      error.textContent = "Describe the task in a sentence or two - use at least eight characters.";
       error.hidden = false;
       $("#task").focus();
       return;
@@ -204,10 +290,14 @@ function initComposer() {
   });
 }
 
+let historyRequest = 0;
 async function loadRuns() {
+  const request = ++historyRequest;
+  const token = apiToken;
   const list = $("#run-list");
   try {
-    const { runs } = await api.get("/api/runs?limit=30");
+    const { runs } = await api.get("/api/runs?view=durable&limit=30");
+    if (request !== historyRequest || token !== apiToken) return;
     if (!runs.length) {
       list.innerHTML = emptyState("No runs yet", "Describe a task above and the timeline will fill in as the agent works.");
       return;
@@ -217,8 +307,9 @@ async function loadRuns() {
         (run) => `
         <li>
           <button class="run-item ${run.id === live.runId ? "is-selected" : ""}" data-id="${esc(run.id)}" type="button">
-            <span class="task">${esc(clip(run.task, 84))}</span>
-            <span class="meta">${esc(run.status)} · ${esc(ago(run.created_at))}${
+            ${run.state === "awaiting_approval" ? '<span class="approval-flag">Review required</span>' : ""}
+            <span class="task">${esc(clip(run.task ?? run.id, 84))}</span>
+            <span class="meta">${esc(run.state === "terminal" ? run.status : run.state)} · ${esc(ago(run.created_at))}${
               run.duration_s ? ` · ${run.duration_s}s` : ""
             }</span>
           </button>
@@ -229,7 +320,9 @@ async function loadRuns() {
       button.addEventListener("click", () => attach(button.dataset.id)),
     );
   } catch (err) {
-    list.innerHTML = emptyState("Could not reach the API", err.message);
+    if (request === historyRequest && token === apiToken) {
+      list.innerHTML = emptyState("Could not reach the API", err.message);
+    }
   }
 }
 
@@ -251,6 +344,7 @@ async function loadRollup() {
 }
 
 function resetLive(task) {
+  live.recovery(null);
   live.plan = [];
   live.strategy = "legacy";
   $("#run-strategy").textContent = "";
@@ -267,22 +361,35 @@ function resetLive(task) {
 function attach(runId, task) {
   if (!apiToken) return toast("Enter the API token to connect", "error");
   if (live.socket) live.socket.close();
+  ++statusRequest;
+  live.approval.reset();
   live.runId = runId;
+  const url = new URL(location.href);
+  url.searchParams.set("run", runId);
+  history.replaceState(null, "", url);
+  live.streaming = true;
   resetLive(task);
-  setStatus("queued");
+  setStatus("connecting");
   $$(".run-item").forEach((b) => b.classList.toggle("is-selected", b.dataset.id === runId));
 
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const socket = new WebSocket(
-    `${proto}://${location.host}/ws/runs/${runId}`, websocketProtocols(apiToken),
+    `${proto}://${location.host}/ws/runs/${encodeURIComponent(runId)}?view=durable`, websocketProtocols(apiToken),
   );
   live.socket = socket;
 
   socket.addEventListener("message", (message) => {
+    if (socket !== live.socket) return;
     const payload = JSON.parse(message.data);
+    if (payload.type === "run.snapshot") {
+      ++statusRequest;
+      showSnapshot(payload.data);
+      return;
+    }
     if (payload.type === "run.closed") {
-      setStatus(payload.data.status);
-      loadRuns();
+      live.streaming = false;
+      setStatus(payload.data.terminal ? payload.data.status : payload.data.state);
+      refreshRun(runId);
       loadRollup();
       return;
     }
@@ -293,7 +400,50 @@ function attach(runId, task) {
     handleEvent(payload);
   });
 
+  socket.addEventListener("close", () => {
+    if (socket === live.socket && live.streaming) {
+      live.streaming = false;
+      setStatus("disconnected");
+      refreshRun(runId, false);
+    }
+  });
   socket.addEventListener("error", () => toast("Lost the connection to the run stream", "error"));
+}
+
+function showSnapshot(view) {
+  live.approval?.sync(view);
+  live.recovery?.(view);
+  live.streaming = view.live && live.socket.readyState === WebSocket.OPEN;
+  setStatus(view.state === "terminal" ? view.status : view.state);
+  const summary = $("#run-summary");
+  summary.textContent = view.summary || view.task || view.state;
+  summary.classList.toggle("is-final", view.state === "terminal");
+  if (live.streaming) return;
+  live.startedAt = null;
+  $("#run-metrics").innerHTML = [
+    ["stream", "offline snapshot"], ["iterations", view.iterations ?? "unknown"],
+    ["cost", view.usd == null ? "unknown" : money(view.usd)],
+    ["duration", view.duration_s == null ? "unknown" : view.duration_s + "s"],
+    ["resume", view.resume.readiness],
+  ].map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+  $("#plan").textContent = view.active_strategy ?? "Plan unavailable";
+  $("#plan-progress").textContent = "";
+  if (!view.events?.length) {
+    if (view.events_truncated) $("#timeline").textContent = "Partial history";
+    return;
+  }
+  $("#timeline").innerHTML = "";
+  for (const event of view.events) {
+    const render = RENDERERS[event.type];
+    if (!Object.hasOwn(RENDERERS, event.type)) continue;
+    try {
+      const { kind, body, detail } = render(event.data);
+      appendEvent(event, kind, body, detail);
+    } catch {
+      view.events_truncated = true;
+    }
+  }
+  if (view.events_truncated) $("#timeline").prepend("Partial history");
 }
 
 function setStatus(status) {
@@ -305,13 +455,16 @@ function setStatus(status) {
 /* -------------------------------------------------------------- 事件处理 */
 
 const RENDERERS = {
+  "run.resumed": (d) => ({
+    kind: "info", body: "Run resumed", detail: "Next: " + d.next_nodes.join(", "),
+  }),
   "run.started": (d) => ({
     kind: "plan",
-    body: `Started in <code>${esc(d.workspace)}</code> with ${d.tools?.length ?? 0} tools on <code>${esc(d.model)}</code>.`,
+    body: `Started in <code>${esc(d.workspace)}</code> with ${esc(d.tools?.length ?? 0)} tools on <code>${esc(d.model)}</code>.`,
   }),
   "memory.retrieval": (d) => ({
     kind: "info",
-    body: `Grounding from ${esc(d.kind)}: ${d.hits} hit${d.hits === 1 ? "" : "s"}${
+    body: `Grounding from ${esc(d.kind)}: ${esc(d.hits)} hit${d.hits === 1 ? "" : "s"}${
       d.sources?.length ? ` — ${esc(d.sources.slice(0, 3).join(", "))}` : ""
     }`,
   }),
@@ -328,8 +481,12 @@ const RENDERERS = {
   }),
   "tool.result": (d) => ({
     kind: d.ok ? "ok" : "error",
-    body: `<code>${esc(d.tool)}</code> ${d.ok ? "returned" : "failed"} in ${d.duration_ms}ms`,
-    detail: d.preview,
+    body: d.error_type === "approval_stale"
+      ? `<code>${esc(d.tool)}</code> approval invalidated · not executed`
+      : `<code>${esc(d.tool)}</code> ${d.ok ? "returned" : "failed"} in ${esc(d.duration_ms)}ms`,
+    detail: d.error_type === "approval_stale"
+      ? `Call ${d.call_id} no longer matches its approved conditions. A new request is required.`
+      : d.preview,
   }),
   "agent.observation": (d) => ({
     kind: d.step_satisfied ? "ok" : "warn",
@@ -393,7 +550,7 @@ function handleEvent(event) {
   updatePlan(event);
 
   if (event.type === "run.finished") {
-    setStatus(event.data.status);
+    // The next durable snapshot decides terminal status.
     const summary = $("#run-summary");
     summary.textContent = event.data.summary || "(no summary)";
     summary.classList.add("is-final");
@@ -454,8 +611,8 @@ function renderRunMetrics() {
     ["tool calls", `${s.tools}${s.failures ? ` (${s.failures} failed)` : ""}`],
     ["model calls", s.llm],
     ["tokens in / out", `${s.input} / ${s.output}`],
-    ["cost", money(s.usd)],
-    ["elapsed", `${elapsed}s`],
+    ["observed cost", s.llm ? money(s.usd) : "unknown"],
+    ["stream age", `${elapsed}s`],
   ]
     .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`)
     .join("");
@@ -784,5 +941,14 @@ initKnowledgeForms();
 loadHealth();
 resetLive();
 setInterval(() => {
-  if (live.socket && live.socket.readyState === WebSocket.OPEN) renderRunMetrics();
+  live.approval.tick();
+  if (live.streaming && live.socket?.readyState === WebSocket.OPEN) renderRunMetrics();
 }, 1000);
+
+function syncReviews() {
+  if (document.hidden || !apiToken || !$(".view[data-view=runs]").classList.contains("is-active")) return;
+  if (live.approval.pending || !$("#recovery").hidden || $("#run-status").dataset.status === "disconnected") refreshRun();
+}
+document.addEventListener("visibilitychange", syncReviews);
+window.addEventListener("online", syncReviews);
+setInterval(syncReviews, 5000);

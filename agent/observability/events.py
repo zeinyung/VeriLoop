@@ -28,6 +28,7 @@ class EventType(str, Enum):
     STRATEGY_SWITCH_REQUESTED = "strategy.switch_requested"
     STRATEGY_SWITCHED = "strategy.switched"
     RUN_STARTED = "run.started"
+    RUN_RESUMED = "run.resumed"
     RUN_FINISHED = "run.finished"
     PLAN_CREATED = "plan.created"
     PLAN_REVISED = "plan.revised"

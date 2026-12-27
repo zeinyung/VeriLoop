@@ -14,13 +14,13 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agent.checks import DeliveryKind
 from agent.graph.strategy import Strategy
 from agent.loop import Agent
-from agent.observability.events import EventBus, EventType
+from agent.observability.events import Event, EventBus, EventType
 from agent.types import RunResult, RunStatus, new_id
 
 log = logging.getLogger(__name__)
@@ -41,6 +41,9 @@ class RunRecord:
     result: RunResult | None = None
     error: str | None = None
     future: Future[RunResult] | None = None
+
+    activity: str | None = "local_queued"
+    restored: bool = False
 
     def summary(self) -> dict[str, Any]:
         selected = next(
@@ -111,13 +114,81 @@ class RunManager:
         )
         with self._lock:
             self._runs[run_id] = record
-            while len(self._runs) > MAX_KEPT_RUNS:
-                self._runs.popitem(last=False)
-        record.future = self._pool.submit(self._execute, record, delivery_kind)
+            try:
+                record.future = self._pool.submit(self._execute, record, delivery_kind)
+            except RuntimeError:
+                del self._runs[run_id]
+                raise
         return record
 
+    def _trim(self) -> None:
+        history = [rid for rid, record in self._runs.items() if record.activity is None]
+        for rid in history[: max(0, len(history) - MAX_KEPT_RUNS)]:
+            del self._runs[rid]
+
+    def snapshots(self, run_id: str | None = None) -> dict[str, RunRecord]:
+        with self._lock:
+            if run_id is not None:
+                return {run_id: replace(self._runs[run_id])} if run_id in self._runs else {}
+            return {rid: replace(record) for rid, record in self._runs.items()}
+
+    def _finish(
+        self, record: RunRecord, result: RunResult | None, error: str | None = None
+    ) -> None:
+        with self._lock:
+            record.result = result
+            record.error = error
+            record.status = result.status if result else RunStatus.ABORTED
+            record.activity = None
+            self._trim()
+
+    def resume(self, item: dict[str, Any], invoke: Callable[[EventBus], RunResult]) -> RunResult:
+        rid = item["run_id"]
+        with self._lock:
+            old = self._runs.get(rid)
+            if old and old.activity:
+                raise ValueError("run already active")
+            # Each attempt owns its live stream. A paused connection must not
+            # accidentally follow a later attempt after a reconnect or eviction.
+            record = RunRecord(
+                rid,
+                item["task"],
+                EventBus(rid),
+                workspace=item["workspace"],
+                activity="local_running",
+                restored=old is None or old.restored,
+                status=RunStatus.ACTING,
+            )
+            if old:
+                record.created_at = old.created_at
+                record.requested_strategy = old.requested_strategy
+            self._runs[rid] = record
+            self._runs.move_to_end(rid)
+        try:
+            result = invoke(record.bus)
+        except BaseException:
+            # A lock conflict or stale request did not produce a RunResult.
+            with self._lock:
+                record.activity = None
+                if old:
+                    self._runs[rid] = old
+                else:
+                    del self._runs[rid]
+                self._trim()
+            raise
+        self._finish(record, result)
+        return result
+
     def _execute(self, record: RunRecord, delivery_kind: DeliveryKind) -> RunResult:
-        record.status = RunStatus.PLANNING
+        def update_status(event: Event) -> None:
+            if event.type is EventType.STEP_STARTED:
+                with self._lock:
+                    record.status = RunStatus.ACTING
+
+        unsubscribe = record.bus.subscribe(update_status)
+        with self._lock:
+            record.activity = "local_running"
+            record.status = RunStatus.PLANNING
         try:
             agent = self._agent_factory()
             result = agent.run(
@@ -129,14 +200,14 @@ class RunManager:
                 delivery_kind=delivery_kind,
                 strategy=record.requested_strategy,
             )
-            record.result = result
-            record.status = result.status
+            self._finish(record, result)
             return result
-        except Exception as exc:  # noqa: BLE001 - 向客户端公开错误，同时继续提供服务
+        except Exception as exc:
             log.exception("run %s failed in the manager", record.id)
-            record.status = RunStatus.ABORTED
-            record.error = f"{type(exc).__name__}: {exc}"
+            self._finish(record, None, f"{type(exc).__name__}: {exc}")
             raise
+        finally:
+            unsubscribe()
 
     def get(self, run_id: str) -> RunRecord | None:
         with self._lock:

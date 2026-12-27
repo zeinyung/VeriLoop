@@ -156,10 +156,11 @@ def test_run_lock_refuses_another_owner_and_releases(settings):
 
 def test_run_lock_is_released_after_owner_process_is_terminated(settings):
     code = (
-        "import sys; from pathlib import Path; "
+        "import os, signal, sys; from pathlib import Path; "
         "from agent.context.ownership import run_lock; "
         "lock=run_lock(Path(sys.argv[1]),'process_owner'); lock.acquire(); "
-        "print('locked',flush=True); sys.stdin.read()"
+        "print('locked',flush=True); input(); "
+        "os.kill(os.getpid(), signal.SIGTERM)"
     )
     process = subprocess.Popen(
         [sys.executable, "-c", code, str(settings.trace_dir)],
@@ -171,8 +172,10 @@ def test_run_lock_is_released_after_owner_process_is_terminated(settings):
         assert process.stdout.readline().strip() == "locked"
         with pytest.raises(Timeout), run_lock(settings.trace_dir, "process_owner"):
             pass
-        process.terminate()
-        process.wait(timeout=10)
+        # On Windows Popen may refer to the venv launcher rather than the lock owner.
+        # Kill the interpreter without unwinding its lock context or running cleanup.
+        process.communicate("kill\n", timeout=10)
+        assert process.returncode not in (None, 0)
         with run_lock(settings.trace_dir, "process_owner"):
             pass
     finally:

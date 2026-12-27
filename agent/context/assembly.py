@@ -10,7 +10,13 @@ from dataclasses import dataclass
 from langchain_core.messages import BaseMessage, HumanMessage
 from langchain_core.tools import BaseTool
 
-from agent.context.budget import BudgetPlan, ContextBudget
+from agent.context.budget import (
+    SYSTEM_SHARE_LIMIT,
+    BudgetPlan,
+    ContextBudget,
+    complete_tool_blocks,
+    latest_tool_tail,
+)
 from agent.errors import ConfigError, ContextBudgetError
 from agent.types import RetrievedChunk
 
@@ -100,19 +106,20 @@ class ContextBuilder:
             if count is None:
                 raise
             selected = {k: list(v) for k, v in (segments or {}).items()}
+            if "history" in selected:
+                selected["history"] = complete_tool_blocks(selected["history"])
             fitted = (
                 [m for name in SEGMENT_ORDER for m in selected.get(name, [])]
                 if segments is not None
                 else list(messages or [])
             )
             fixed = count([])
-            total = count(fitted)
             available = (
                 self.budget.window - self.budget.output_reserve - (self.budget.safety or 0) - fixed
             )
-            # A coarse overestimate must not reject a complete request that the
-            # configured official counter can fit. Keep the fixed-share policy.
-            if total - fixed > available or fixed > self.budget.window * 0.60:
+            # The full request may overflow even when its protected subset fits.
+            # Use the same final counting and eviction path as a coarse underestimate.
+            if available < 0 or fixed > self.budget.window * SYSTEM_SHARE_LIMIT:
                 raise
             plan = BudgetPlan(
                 window=self.budget.window,
@@ -120,7 +127,7 @@ class ContextBuilder:
                 safety=self.budget.safety or 0,
                 system_tokens=fixed,
                 available=available,
-                used=total - fixed,
+                used=0,
                 dropped=0,
             )
         counted = None
@@ -134,17 +141,10 @@ class ContextBuilder:
                     if not group:
                         continue
                     if name == "history":
-                        from langchain_core.messages import AIMessage, ToolMessage
+                        from langchain_core.messages import ToolMessage
 
-                        last_call = max(
-                            (
-                                i
-                                for i, m in enumerate(group)
-                                if isinstance(m, AIMessage) and m.tool_calls
-                            ),
-                            default=0,
-                        )
-                        if last_call == 0:
+                        tail = latest_tool_tail(group)
+                        if not tail or len(tail) == len(group):
                             continue
                         group.pop(0)
                         while group and isinstance(group[0], ToolMessage):

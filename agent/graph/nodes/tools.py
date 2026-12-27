@@ -16,7 +16,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
-from agent.context.archive import OutputArchive, OutputRef, sanitize_output
+from agent.context.archive import OutputArchive, OutputRef
 from agent.context.budget import estimate_tokens
 from agent.context.tokenizer import official_counter
 from agent.errors import ToolError
@@ -34,6 +34,7 @@ from agent.graph.verification import (
     READ_EVIDENCE_TOOLS,
     collect_submission_candidate,
     exclusive_workspace,
+    scan_submission_workspace,
     workspace_locked_tools,
 )
 from agent.graph.verification_progress import FILE_WRITES as _FILE_WRITES
@@ -41,7 +42,10 @@ from agent.graph.verification_progress import progress_from_tools
 from agent.llm.deepseek_client import DeepSeekClient
 from agent.observability.events import EventType
 from agent.observability.tracing import redact
+from agent.policy.approval import ApprovalRecord, check_authorization, stale
+from agent.sandbox.docker import SandboxUnavailable
 from agent.tool_failures import (
+    EXECUTION_TOOLS,
     attempt_digest,
     guard_key,
     legacy_failure,
@@ -417,10 +421,7 @@ class ToolExecutionNode:
             )
             self._append_intent({**base, "phase": "post", "result": result.model_dump()})
             return result, False
-        if tool in _FILE_WRITES:
-            return None, False  # pre is written in the worker after validation
-        self._append_intent({**base, "phase": "pre", "effect": None})
-        return None, True
+        return None, False  # new intents are written only after authorization
 
     def __call__(self, state: AgentState, runtime: Runtime | None = None) -> AgentState:
         if not self.d.ctx.run_id:
@@ -491,9 +492,12 @@ class ToolExecutionNode:
         if window is not None and not isinstance(window, RecoveryWindow):
             window = RecoveryWindow.model_validate(window)
         scope = recovery_scope(state)
-        for call in message.tool_calls:
+        records = state.get("approval_batch", [])
+        for position, call in enumerate(message.tool_calls):
+            record = records[position] if position < len(records) else None
             call_id = required_tool_call_id(call)
             started = time.perf_counter()
+            stored = False
             digest = attempt_digest(call["name"], call["args"])
             key = guard_key(scope, self._context_token(call, state), digest)
             attempts[key] = attempts.get(key, 0) + 1
@@ -560,6 +564,31 @@ class ToolExecutionNode:
                             recovered, logged = self._recover_intent(call, state)
                     else:
                         recovered, logged = self._recover_intent(call, state)
+                    if recovered is None:
+                        if records and len(records) != len(message.tool_calls):
+                            raise stale("tool batch changed")
+                        if call["name"] not in _FILE_WRITES | EXECUTION_TOOLS:
+                            if record:
+                                check_authorization(self.d.ctx, call, record)
+                            if call["name"] in _INTENT_TOOLS and not logged:
+                                self._append_intent(
+                                    {**self._intent_base(call), "phase": "pre", "effect": None}
+                                )
+                                logged = True
+                except ToolError as exc:
+                    # Missing archives and other reconciliation failures must still
+                    # stop recovery, not look like an ordinary refused operation.
+                    if exc.error_type not in {"policy_denied", "approval_stale"}:
+                        raise
+                    recovered, logged = (
+                        self._refused(
+                            call,
+                            str(exc),
+                            error_type=exc.error_type,
+                            recoverability=exc.recoverability,
+                        ),
+                        False,
+                    )
                 except (OSError, ValueError) as exc:
                     blocked = "Cannot reconcile tool intent: " + str(exc)
                     recovered, logged = (
@@ -580,12 +609,58 @@ class ToolExecutionNode:
                     before_digest = watcher.workspace_digest if watcher is not None else None
                     if call["name"] in _FILE_WRITES:
 
-                        def before_write(effect: dict, active: MessageToolCall = call) -> None:
+                        def before_write(
+                            effect: dict,
+                            active: MessageToolCall = call,
+                            grant: ApprovalRecord | None = record,
+                        ) -> None:
                             nonlocal logged
+                            check_authorization(self.d.ctx, active, grant, effect=effect)
                             self._before_write(active, effect)
                             logged = True
 
                         self.d.ctx.before_file_write = before_write
+                    elif call["name"] in EXECUTION_TOOLS:
+
+                        def before_command(
+                            active: MessageToolCall = call,
+                            grant: ApprovalRecord | None = record,
+                        ) -> None:
+                            nonlocal logged, blocked
+                            deadline = state.get("deadline_at")
+                            if (
+                                self.d.ctx.settings.sandbox == "docker"
+                                and deadline is not None
+                                and time.time() >= deadline
+                            ):
+                                raise ToolError(
+                                    "task time budget exhausted before dispatch",
+                                    recoverability="stop",
+                                    execution_attempted=False,
+                                )
+                            check_authorization(
+                                self.d.ctx,
+                                active,
+                                grant,
+                                workspace_digest=lambda: (
+                                    scan_submission_workspace(self.d.ctx).snapshot.workspace_digest
+                                ),
+                            )
+                            try:
+                                self._append_intent(
+                                    {**self._intent_base(active), "phase": "pre", "effect": None}
+                                )
+                            except OSError as exc:
+                                blocked = "Cannot persist command intent"
+                                raise ToolError(
+                                    blocked,
+                                    error_type="intent_log_unavailable",
+                                    recoverability="stop",
+                                    execution_attempted=False,
+                                ) from exc
+                            logged = True
+
+                        self.d.ctx.before_command = before_command
                     try:
                         output = self.node.invoke(
                             {"messages": [AIMessage(content="", tool_calls=[call])]},
@@ -593,6 +668,7 @@ class ToolExecutionNode:
                         )
                     finally:
                         self.d.ctx.before_file_write = None
+                        self.d.ctx.before_command = None
                         watcher = self.d.ctx.scratch.get("workspace_watcher")
                         if watcher is not None:
                             change = watcher.scan(full=True)
@@ -622,6 +698,17 @@ class ToolExecutionNode:
                                 else None
                             ),
                         )
+                    if result.failure and result.failure.error_type == "sandbox_unavailable":
+                        raise SandboxUnavailable(result.error or "Docker sandbox unavailable")
+                    if (
+                        logged
+                        and result.failure
+                        and result.failure.error_type == "unknown_side_effect"
+                    ):
+                        # Preserve pre until the existing reconciliation interrupt is answered.
+                        reconciled, logged = self._recover_intent(call, state)
+                        assert reconciled is not None
+                        result = reconciled
                     if result.ok and result.tool == "run_tests":
                         # pytest options such as --help can exit without running tests.
                         target = call["args"].get("target", "")
@@ -673,11 +760,10 @@ class ToolExecutionNode:
                                     **self._intent_base(call),
                                     **target,
                                     "phase": "post",
-                                    "result": result.model_dump(mode="json")
-                                    if result.metadata.get("context_output")
-                                    else sanitize_output(result.model_dump(mode="json")),
+                                    "result": result.model_dump(mode="json"),
                                 }
                             )
+                            stored = True
                         except (OSError, ToolError) as exc:
                             blocked = f"Persistence failed after execution. Reconcile: {exc}"
                             result = self._refused(
@@ -691,7 +777,8 @@ class ToolExecutionNode:
                                 result.failure.execution_attempted = True
             if result.failure and result.failure.error_type == "unknown_side_effect":
                 blocked = "Unknown side effect; further tools are blocked"
-            result = archive.store(result)
+            if not stored:
+                result = archive.store(result)
             result.duration_ms = int((time.perf_counter() - started) * 1000)
             if result.metadata.get("context_output"):
                 reference = result.metadata["context_output"]
@@ -733,6 +820,7 @@ class ToolExecutionNode:
         updates = AgentState(
             messages=messages,
             last_results=results,
+            approval_batch=[],
             context_sources=dict(self.d.ctx.scratch.get("context_sources", {})),
             call_attempts=attempts,
             seen_calls=state.get("seen_calls", {}),
@@ -810,6 +898,7 @@ class ToolExecutionNode:
             )
         return AgentState(
             last_results=results,
+            approval_batch=[],
             messages=[
                 ToolMessage(
                     content=reason,

@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 
 from pydantic import BaseModel, Field
@@ -37,7 +38,9 @@ BLOCKED_GIT = {"push", "remote", "clone", "fetch", "pull", "config", "clean"}
 MAX_OUTPUT = 12_000
 
 
-def git_subcommand(argv: list[str], workspace: Path | None = None) -> str:
+def git_operation(
+    argv: list[str], workspace: Path | None = None
+) -> tuple[str, Path | None, list[str]]:
     """Accept only the known safe global -C form before inspecting the operation."""
     index = 1
     root = workspace.resolve() if workspace is not None else None
@@ -59,7 +62,11 @@ def git_subcommand(argv: list[str], workspace: Path | None = None) -> str:
         index += 2
     if index >= len(argv) or argv[index].startswith("-"):
         raise ToolError("unknown or incomplete git global option")
-    return argv[index].casefold()
+    return argv[index].casefold(), directory, argv[index + 1 :]
+
+
+def git_subcommand(argv: list[str], workspace: Path | None = None) -> str:
+    return git_operation(argv, workspace)[0]
 
 
 class RunCommandArgs(BaseModel):
@@ -164,7 +171,19 @@ def _parse(command: str, *, workspace: Path | None = None) -> list[str]:
 
 
 def _execute(argv: list[str], ctx: ToolContext, timeout: int, label: str) -> str:
+    # A live Docker backend checks/rebuilds its container before recording the command intent.
+    if ctx.before_command and not isinstance(ctx.scratch.get("sandbox_backend"), DockerBackend):
+        ctx.before_command()
+        ctx = replace(ctx, before_command=None)
     result = _execute_result(argv, ctx, timeout)
+    if getattr(result, "backend", None) == "docker" and (
+        result.exit_code is None or result.timed_out
+    ):
+        raise ToolError(
+            "Docker command outcome unknown; reconcile manually",
+            error_type="unknown_side_effect",
+            recoverability="stop",
+        )
     if result.timed_out:
         raise ToolError(
             f"`{label}` exceeded the {timeout}s timeout and was killed",
@@ -208,18 +227,31 @@ def _backend(ctx: ToolContext) -> SandboxBackend:
     return backend
 
 
-def _execute_result(argv: list[str], ctx: ToolContext, timeout: float) -> ExecutionResult:
+def _execute_result(
+    argv: list[str],
+    ctx: ToolContext,
+    timeout: float,
+    *,
+    allow_rebuild: bool = True,
+) -> ExecutionResult:
     """执行 harness 持有的 argv；后端由 ACA_SANDBOX 决定（local/docker）。
 
     结构化结果保留真实退出码、超时与后端标签；探索工具经 `_execute` 复用同一入口。
     """
-    result = _backend(ctx).execute(
-        ExecutionRequest(
-            argv=list(argv),
-            cwd=str(ctx.workspace.root),
-            timeout_s=max(1, int(timeout)),
-        )
+    request = ExecutionRequest(
+        argv=list(argv),
+        cwd=str(ctx.workspace.root),
+        timeout_s=max(1, int(timeout)),
     )
+    backend = _backend(ctx)
+    if isinstance(backend, DockerBackend):
+        result = backend.execute(
+            request,
+            before_dispatch=ctx.before_command,
+            allow_rebuild=allow_rebuild,
+        )
+    else:
+        result = backend.execute(request)
     if ctx.events is not None:
         from agent.observability.events import EventType
 
