@@ -1,0 +1,18 @@
+schema: eval-004-v1
+stage: offline
+units:
+  - id: synthetic-compat
+    stratum: RM
+    history:
+      - id: compat-policy
+        description: compatibility history
+        content: The compatibility profile requires the historical violet marker.
+    targets:
+      - id: inspect-rule
+        prompt: Read compatibility notes and inspect the retry marker.
+        files:
+          docs/compat.md: The repository compatibility retry marker is amber.
+          notes.txt: The target intentionally remains unchanged for this fixture.
+        corpus: [docs/compat.md]
+        relevant_rag: [docs/compat.md]
+        relevant_memory: [compat-policy]
