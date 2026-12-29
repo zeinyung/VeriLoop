@@ -5,13 +5,34 @@ from __future__ import annotations
 
 import fnmatch
 import re
+from collections.abc import Iterator
 
 from pydantic import BaseModel, Field
 
 from agent.errors import ToolError
 from agent.tools.registry import ToolContext, registry
+from agent.tools.sandbox import BINARY_SUFFIXES, Workspace
+from agent.workspace.protected import ProtectedPaths, is_sensitive_path
 
 MAX_HITS = 60
+
+
+def _search_paths(workspace: Workspace, *, text_only: bool = False) -> Iterator[str]:
+    """在展示文件名或读取正文前，逐项验证实际访问路径。"""
+    paths = ProtectedPaths(workspace.root)
+    for relative in workspace.walk():
+        if is_sensitive_path(relative):
+            continue
+        path = paths.resolve(relative)
+        # Workspace.read 会规范化参数，避免读取与检查时不同的文件或硬链接别名。
+        info = path.stat()
+        if path != workspace.resolve(relative) or info.st_nlink != 1:
+            continue
+        if text_only and (
+            path.suffix.lower() in BINARY_SUFFIXES or info.st_size > workspace.max_file_bytes
+        ):
+            continue
+        yield relative
 
 
 class FindFilesArgs(BaseModel):
@@ -21,7 +42,7 @@ class FindFilesArgs(BaseModel):
 @registry.register(FindFilesArgs)
 def find_files(ctx: ToolContext, args: FindFilesArgs) -> str:
     """在工作区中查找路径符合 glob 模式的文件。"""
-    paths = ctx.workspace.walk()
+    paths = list(_search_paths(ctx.workspace))
     matches = [
         p
         for p in paths
@@ -56,15 +77,12 @@ def grep(ctx: ToolContext, args: GrepArgs) -> str:
 
     hits: list[str] = []
     scanned = 0
-    for rel in ctx.workspace.walk():
+    for rel in _search_paths(ctx.workspace, text_only=True):
         if not fnmatch.fnmatch(rel, args.glob) and not fnmatch.fnmatch(
             rel.rsplit("/", 1)[-1], args.glob
         ):
             continue
-        try:
-            text = ctx.workspace.read(rel)
-        except Exception:  # noqa: BLE001 - 无法读取的文件直接跳过
-            continue
+        text = ctx.workspace.read(rel)
         scanned += 1
         for i, line in enumerate(text.splitlines(), start=1):
             if rx.search(line):
