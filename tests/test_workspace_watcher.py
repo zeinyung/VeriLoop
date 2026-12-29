@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
 import os
 import statistics
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -90,6 +93,24 @@ def test_tool_node_watcher_versions_pytest_write_and_failed_python(ctx: ToolCont
     )
     assert not result["last_results"][0].ok
     assert watcher.workspace_version == 2
+    assert records(watcher)[-1]["changed_paths"] == ["app.py"]
+
+    # 外部编辑器在两个只读调用之间替换内容，并保留大小和时间戳。
+    assert execute("read_file", {"path": "app.py"})["last_results"][0].ok
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os; from pathlib import Path; p = Path('app.py'); s = p.stat(); "
+            "p.write_bytes(b'x = 300'); os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))",
+        ],
+        cwd=ctx.workspace.root,
+        check=True,
+    )
+    read = execute("read_file", {"path": "app.py"})["last_results"][0]
+    assert read.ok and "x = 300" in read.content
+    assert read.metadata["workspace_version"] == 3
+    assert read.metadata["workspace_before"] != read.metadata["workspace_digest"]
     assert records(watcher)[-1]["changed_paths"] == ["app.py"]
 
 
@@ -302,3 +323,160 @@ def test_restore_checkpoint_preserves_version_or_marks_changed_content(
     ctx.workspace.write("app.py", "VALUE = 3\n")
     assert changed_while_stopped.restore_checkpoint(1, digest)
     assert changed_while_stopped.scan(full=True).workspace_version == 2
+
+
+def test_full_scan_matches_independent_content_digest(ctx: ToolContext) -> None:
+    root = ctx.workspace.root
+    files = {
+        "empty": b"",
+        "pkg/a": b"x" * (1024 * 1024),
+        "pkg/子目录/b": b"\x00\xff" * (1024 * 1024 + 1),
+        "pkg.txt": b"prefix",
+    }
+    for name, data in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    watcher = make_watcher(ctx)
+    for content in (b"prefix", b"PREFIX", b"prefix"):
+        files["pkg.txt"] = content
+        (root / "pkg.txt").write_bytes(content)
+        result = watcher.scan(full=True)
+        expected = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+        raw = b"".join(
+            name.encode() + b"\0" + expected[name].encode() + b"\0" for name in sorted(files)
+        )
+        assert result.snapshot.digests == expected
+        assert result.snapshot.workspace_digest == hashlib.sha256(raw).hexdigest()
+        assert result.cost.bytes_hashed == sum(map(len, files.values()))
+        assert result.cost.files_hashed == len(files)
+    assert watcher.workspace_version == 2
+
+
+def test_missing_and_malformed_checkpoint_do_not_publish(ctx: ToolContext) -> None:
+    watcher = make_watcher(ctx)
+    assert not watcher.restore_checkpoint(7, "")
+    for version, digest in [(-1, "missing"), (True, "missing"), (1, None)]:
+        with pytest.raises(ValueError, match="invalid checkpoint workspace"):
+            watcher.restore_checkpoint(version, digest)
+    assert watcher.workspace_version == 0
+    assert len(records(watcher)) == 1
+
+
+@pytest.mark.parametrize("fault", ["unreadable", "growing", "shrinking"])
+def test_scan_failure_leaves_last_published_snapshot(ctx, monkeypatch, fault):
+    source = ctx.workspace.root / "value"
+    source.write_bytes(b"before")
+    watcher = make_watcher(ctx)
+    published = watcher.snapshot
+    source.write_bytes(b"after")
+    original = Path.open
+
+    def open_after_inventory(path, *args, **kwargs):
+        if path == source and args == ("rb",):
+            if fault == "unreadable":
+                raise PermissionError("denied")
+            with original(path, "wb") as out:
+                out.write(b"longer" if fault == "growing" else b"")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", open_after_inventory)
+        with pytest.raises(ToolError, match="cannot hash|changed during scan"):
+            watcher.scan(full=True)
+    assert watcher.snapshot is published
+    assert watcher.workspace_version == 0
+    assert len(records(watcher)) == 1
+    assert watcher.scan(full=True).workspace_version == 1
+
+
+def _pause_after_write(tmp_path: Path) -> None:
+    from agent.graph.verification import CheckSpec
+    from agent.llm.base import LLMResponse
+    from agent.llm.scripted import ScriptedClient
+    from agent.loop import Agent
+    from agent.types import RunStatus, ToolCall
+
+    settings = Settings(_env_file=None, sandbox="local", trace_dir=tmp_path / "traces")
+    check = CheckSpec(
+        check_id="answer",
+        name="answer",
+        source="task_meta",
+        tool="run_command",
+        command_template=[
+            sys.executable,
+            "-c",
+            "from pathlib import Path; assert Path('answer').read_bytes() in (b'A', b'B')",
+        ],
+    )
+    client = ScriptedClient(
+        [
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(name="write_file", arguments={"path": "answer", "content": "A"})
+                ]
+            ),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        name="propose_goal_checks",
+                        arguments={
+                            "checks": [{"requirement": "review answer", "coverage": "value"}]
+                        },
+                    )
+                ]
+            ),
+        ]
+    )
+    result = Agent(settings=settings, llm=client).run(
+        "deliver",
+        run_id="restart",
+        workspace=tmp_path / "ws",
+        strategy="react",
+        task_checks=[check],
+    )
+    assert result.status == RunStatus.ACTING
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_new_process_restores_checkpoint_before_accepting(tmp_path, settings, changed):
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    from agent.llm.base import LLMResponse
+    from agent.llm.scripted import ScriptedClient
+    from agent.loop import Agent
+    from agent.types import ToolCall
+
+    worker = multiprocessing.get_context("spawn").Process(
+        target=_pause_after_write, args=(tmp_path,)
+    )
+    worker.start()
+    worker.join(timeout=60)
+    if worker.is_alive():
+        worker.terminate()
+        worker.join()
+        pytest.fail("checkpoint writer did not exit")
+    assert worker.exitcode == 0
+    path = tmp_path / "ws" / "answer"
+    if changed:
+        stamp = path.stat()
+        path.write_bytes(b"B")
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    submit = ToolCall(name="submit_result", arguments={"summary": "done", "artifacts": ["answer"]})
+    client = ScriptedClient([LLMResponse(tool_calls=[submit]), LLMResponse(text="done")])
+    result = Agent(settings=settings, llm=client).run(
+        "deliver",
+        run_id="restart",
+        workspace=path.parent,
+        resume={"approved": False},
+    )
+    assert result.completion_status == "verified", result.error
+    with SqliteSaver.from_conn_string(str(settings.trace_dir / "checkpoints.sqlite")) as saver:
+        state = saver.get({"configurable": {"thread_id": "restart"}})["channel_values"]
+    version = 1 + int(changed)
+    content = hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256(b"answer\0" + content.encode() + b"\0").hexdigest()
+    assert state["workspace_version"] == state["submission"]["snapshot_version"] == version
+    assert state["workspace_digest"] == state["submission"]["snapshot_digest"] == digest
+    assert state["evidence"][-1].workspace_version == version
+    assert state["evidence"][-1].files_digest == digest
