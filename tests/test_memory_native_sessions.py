@@ -11,19 +11,22 @@ import httpx
 import pytest
 import yaml
 
+from agent.llm.scripted import ScriptedClient
+from agent.memory.capture import CapturePipeline
+from agent.memory.inbox import MemoryInbox
+from agent.memory.manual import (
+    approve_candidate,
+    list_candidates,
+    remember_project_fact,
+    revise_project_fact,
+)
 from agent.memory.native_reader import native_id, parse_native_fact
 from agent.memory.native_session import NativeSessionCommitter, NativeSessionJobs, SessionMessage
-from agent.memory.capture import CapturePipeline
-from agent.memory.manual import (
-    approve_candidate, list_candidates, remember_project_fact, revise_project_fact,
-)
-from agent.memory.inbox import MemoryInbox
 from agent.memory.openviking_backend import FactScope
 from agent.memory.openviking_client import OpenVikingClient
-from agent.llm.scripted import ScriptedClient
 from agent.observability.events import EventBus, EventType
-from agent.tools.registry import ToolContext
 from agent.tools import registry
+from agent.tools.registry import ToolContext
 from agent.tools.sandbox import Workspace
 from agent.types import ToolCall
 from tests.ov_fakes import FakeOpenViking, make_settings, make_store
@@ -32,7 +35,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _client(handler) -> OpenVikingClient:
-    return OpenVikingClient("http://ov.test", api_key="test", transport=httpx.MockTransport(handler))
+    return OpenVikingClient(
+        "http://ov.test", api_key="test", transport=httpx.MockTransport(handler)
+    )
 
 
 def test_native_read_requests_raw_memory_fields() -> None:
@@ -94,7 +99,9 @@ def test_uncertain_append_is_never_retried_blindly(tmp_path: Path) -> None:
         nonlocal append_requests
         if request.url.path.endswith("/messages"):
             append_requests += 1
-            return httpx.Response(504, json={"status": "error", "error": {"code": "DEADLINE_EXCEEDED"}})
+            return httpx.Response(
+                504, json={"status": "error", "error": {"code": "DEADLINE_EXCEEDED"}}
+            )
         return fake.handler(request)
 
     jobs = NativeSessionJobs(tmp_path / "memory.sqlite3")
@@ -122,21 +129,33 @@ def test_completed_task_without_extraction_is_not_reported_as_success(tmp_path: 
     assert "did not call" in (failed.error or "")
 
 
-def test_native_fact_reader_requires_matching_peer_and_schema() -> None:
+@pytest.mark.parametrize(
+    ("kind", "source_kind"),
+    [
+        ("user", "user_message"),
+        ("feedback", "user_message"),
+        ("project", "tool_observation"),
+        ("reference", "document"),
+    ],
+)
+def test_native_fact_reader_requires_matching_peer_and_schema(kind: str, source_kind: str) -> None:
     scope = FactScope.project("example-project")
-    uri = f"viking://user/alice/peers/aca_{scope.key}/memories/project/testing.md"
+    uri = f"viking://user/alice/peers/aca_{scope.key}/memories/{kind}/testing.md"
     body = "Testing — command: pytest -q"
     fields = {
-        "memory_type": "project", "fact_key": "testing", "subject": "Testing",
+        "memory_type": kind, "fact_key": "testing", "subject": "Testing",
         "attribute": "command", "value": "pytest -q", "version": 2,
     }
     text = body + "\n\n<!-- MEMORY_FIELDS\n" + json.dumps(fields) + "\n-->"
     fact = parse_native_fact(text, uri=uri, scope=scope)
     assert fact.content == body
     assert fact.metadata.version == 2
-    assert fact.metadata.type == "project"
+    assert fact.metadata.type == kind
+    assert fact.metadata.source.kind == source_kind
     with pytest.raises(ValueError):
         parse_native_fact(text, uri=uri, scope=FactScope.project("other-project"))
+    with pytest.raises(ValueError):
+        parse_native_fact(text, uri=uri.replace(f"/{kind}/", "/unknown/"), scope=scope)
 
 
 def test_native_recall_reads_custom_schema_file(tmp_path: Path) -> None:
@@ -149,7 +168,9 @@ def test_native_recall_reads_custom_schema_file(tmp_path: Path) -> None:
         "memory_type": "project", "fact_key": "testing", "subject": "Testing",
         "attribute": "command", "value": "pytest -q", "version": 1,
     }
-    fake.files[uri] = "Testing command pytest -q\n\n<!-- MEMORY_FIELDS\n" + json.dumps(fields) + "\n-->"
+    fake.files[uri] = (
+        "Testing command pytest -q\n\n<!-- MEMORY_FIELDS\n" + json.dumps(fields) + "\n-->"
+    )
     outcome = store.recall_facts("pytest", scope=scope)
     assert outcome.status == "ok"
     assert [fact.metadata.type for fact in outcome.facts] == ["project"]
@@ -251,7 +272,9 @@ def test_native_revision_rejects_legacy_fact_until_migrated(tmp_path: Path) -> N
 
 def test_custom_schemas_are_upsert_and_have_atomic_fields() -> None:
     templates = ROOT / "docker" / "openviking" / "memory_templates"
-    schemas = [yaml.safe_load(path.read_text(encoding="utf-8")) for path in templates.glob("*.yaml")]
+    schemas = [
+        yaml.safe_load(path.read_text(encoding="utf-8")) for path in templates.glob("*.yaml")
+    ]
     assert {schema["memory_type"] for schema in schemas} == {
         "user", "feedback", "project", "reference"
     }
@@ -274,7 +297,12 @@ def test_guard_rejects_nonatomic_or_wrong_project_plan_before_write() -> None:
     )
     peer = "aca_" + "a" * 26
     uri = f"viking://user/alice/peers/{peer}/memories/project/testing.md"
-    fields = {"fact_key": "testing", "subject": "Testing", "attribute": "command", "value": "pytest -q"}
+    fields = {
+        "fact_key": "testing",
+        "subject": "Testing",
+        "attribute": "command",
+        "value": "pytest -q",
+    }
     operation = SimpleNamespace(
         memory_type="project", uris=[uri], memory_fields=fields,
         old_memory_file_content=None,

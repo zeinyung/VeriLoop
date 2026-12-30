@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aca"
 version = "0.4.0"
-description = "An autonomous coding agent with a plan-act-observe loop, OpenViking memory, and an eval harness"
+description = "VeriLoop: a coding agent with version-bound verification, failure recovery and tool approvals"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

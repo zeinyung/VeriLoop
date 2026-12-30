@@ -11,12 +11,12 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Literal
 
 from filelock import FileLock
 
@@ -209,7 +209,9 @@ class NativeSessionCommitter:
                         error=str(errors) if errors else None,
                     )
                 elif status in {"failed", "error", "cancelled"}:
-                    self.jobs.update(job_id, status="failed", error=str(task.get("error") or status))
+                    self.jobs.update(
+                        job_id, status="failed", error=str(task.get("error") or status)
+                    )
                 return self.jobs.get(job_id) or job
 
             if job.status == "queued":

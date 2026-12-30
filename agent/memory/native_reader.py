@@ -6,9 +6,16 @@ import hashlib
 import json
 import re
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from agent.memory.facts import FACT_TYPES, FactSchemaError, MemoryFact, build_fact
+from agent.memory.facts import (
+    FACT_TYPES,
+    FactSchemaError,
+    FactType,
+    MemoryFact,
+    SourceKind,
+    build_fact,
+)
 
 if TYPE_CHECKING:
     from agent.memory.openviking_backend import FactScope
@@ -52,8 +59,9 @@ def parse_native_fact(text: str, *, uri: str, scope: FactScope) -> MemoryFact:
     version = fields.get("version", 1)
     if not isinstance(version, int) or version < 1:
         raise FactSchemaError("native memory has invalid version")
-    kind = path.group(2)
-    source_kind = "user_message" if kind in {"user", "feedback"} else (
+    # _NATIVE_PATH restricts this capture to the four FactType literals.
+    kind = cast(FactType, path.group(2))
+    source_kind: SourceKind = "user_message" if kind in {"user", "feedback"} else (
         "document" if kind == "reference" else "tool_observation"
     )
     source_ref = str(fields.get("source_ref") or "native-session")[:400]

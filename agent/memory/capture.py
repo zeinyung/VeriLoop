@@ -149,7 +149,11 @@ class CapturePipeline:
             accepted,
             total_usage,
             job_id=last_job,
-            detail=("native session job queued" if queued_native else f"{accepted} candidate(s) in inbox"),
+            detail=(
+                "native session job queued"
+                if queued_native
+                else f"{accepted} candidate(s) in inbox"
+            ),
             issues=tuple(issues),
             consumed_event_ids=tuple(consumed),
         )

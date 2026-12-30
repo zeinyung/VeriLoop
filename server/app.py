@@ -589,8 +589,8 @@ def list_memory_audit(
     }
 
 
-@app.post("/api/memory", status_code=201)
-def add_memory(payload: MemoryRequest) -> dict[str, Any]:
+@app.post("/api/memory", status_code=201, response_model=dict[str, Any])
+def add_memory(payload: MemoryRequest) -> dict[str, Any] | JSONResponse:
     from agent.memory.manual import remember_project_fact
 
     try:
@@ -629,8 +629,10 @@ def add_memory(payload: MemoryRequest) -> dict[str, Any]:
     }
 
 
-@app.patch("/api/memory/{memory_id}")
-def update_memory(memory_id: str, payload: MemoryUpdateRequest) -> dict[str, Any]:
+@app.patch("/api/memory/{memory_id}", response_model=dict[str, Any])
+def update_memory(
+    memory_id: str, payload: MemoryUpdateRequest
+) -> dict[str, Any] | JSONResponse:
     """显式修改：必须带 expected_version，版本不符返回 409 而不是覆盖。"""
     from agent.memory.manual import revise_project_fact
 
@@ -758,10 +760,10 @@ def list_memory_candidates(
     return {"candidates": [candidate_view(record) for record in records]}
 
 
-@app.post("/api/memory/candidates/{candidate_id}/approve")
+@app.post("/api/memory/candidates/{candidate_id}/approve", response_model=dict[str, Any])
 def approve_memory_candidate(
     candidate_id: str, project: str | None = None
-) -> dict[str, Any]:
+) -> dict[str, Any] | JSONResponse:
     """逐条确认：重新核对 scope/job/证据 → 冲突裁决 → 写入 OpenViking。"""
     from agent.memory.manual import approve_candidate
 

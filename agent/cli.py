@@ -605,7 +605,11 @@ def memory_worker(once: bool = typer.Option(False, "--once")) -> None:
     """Submit queued sessions and poll their OpenViking extraction tasks."""
     import threading
 
-    from agent.memory.native_session import NativeSessionCommitter, NativeSessionJobs, run_native_worker
+    from agent.memory.native_session import (
+        NativeSessionCommitter,
+        NativeSessionJobs,
+        run_native_worker,
+    )
     from agent.memory.store import build_memory_store
 
     settings = get_settings()

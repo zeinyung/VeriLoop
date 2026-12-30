@@ -264,7 +264,9 @@ class OpenVikingMemoryBackend:
             if scope is not None and tombstone.scope_id != scope.scope_id:
                 continue
             checked += 1
-            uri = tombstone.uri or self._resolve_tombstone_uri(tombstone.scope_id, tombstone.memory_id)
+            uri = tombstone.uri or self._resolve_tombstone_uri(
+                tombstone.scope_id, tombstone.memory_id
+            )
             if uri is None:
                 unresolved.append(
                     {
@@ -691,7 +693,9 @@ class OpenVikingMemoryBackend:
                 if native_uri:
                     from agent.memory.native_reader import parse_native_fact
 
-                    current = parse_native_fact(self._client.read(uri, raw=True), uri=uri, scope=scope)
+                    current = parse_native_fact(
+                        self._client.read(uri, raw=True), uri=uri, scope=scope
+                    )
                 else:
                     current = parse_fact(self._client.read(uri), expected_uri=uri)
             except OpenVikingNotFound:
@@ -956,7 +960,9 @@ class OpenVikingMemoryBackend:
             )
             hits = retrieve(
                 query,
-                target_uri=[scope.facts_root, *native_roots(scope)] if native_enabled else [scope.facts_root],
+                target_uri=[scope.facts_root, *native_roots(scope)]
+                if native_enabled
+                else [scope.facts_root],
                 limit=max(k * 3, k),
                 context_type="memory",
                 level=2,
@@ -1003,7 +1009,9 @@ class OpenVikingMemoryBackend:
                 else:
                     from agent.memory.native_reader import parse_native_fact
 
-                    fact = parse_native_fact(self._client.read(hit.uri, raw=True), uri=hit.uri, scope=scope)
+                    fact = parse_native_fact(
+                        self._client.read(hit.uri, raw=True), uri=hit.uri, scope=scope
+                    )
             except (OpenVikingNotFound, OpenVikingError, FactSchemaError):
                 dropped += 1
                 continue

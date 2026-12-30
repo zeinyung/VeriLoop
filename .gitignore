@@ -10,7 +10,8 @@ venv/
 env/
 
 .env
-.env.local
+.env.*
+!.env.example
 
 .pytest_cache/
 .coverage
@@ -27,3 +28,16 @@ eval_reports/
 .DS_Store
 .idea/
 .vscode/
+
+# Local notes and generated artifacts
+/tmp/
+/.pytest-tmp/
+ov.conf
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.pem
+*.key
