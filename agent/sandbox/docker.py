@@ -1,7 +1,7 @@
 """DockerBackend：在容器内执行命令，`docker create` 一次 + 多次 `docker exec` 复用。
 
 设计约束（§3.3）：默认无网络；根文件系统只读，只把本次工作区 rw 挂到 `/workspace`；
-`/tmp` 用 64MB tmpfs；非 root（1000:1000）、`--cap-drop ALL`、`no-new-privileges`；
+`/tmp` 用 64MB tmpfs；非 root、`--cap-drop ALL`、`no-new-privileges`；
 内存/CPU/PID 受限；命令级 timeout 用 `docker kill` 收敛，避免挂起进程。
 
 Docker 不可用时构造/启动直接失败并提示，**不静默回退 LocalBackend**；`local` 只能由
@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -26,6 +27,7 @@ from agent.types import ExecutionResult
 log = logging.getLogger(__name__)
 
 DOCKER = "docker"
+DEFAULT_USER = "1000:1000"
 # 只有解释器相关变量允许进入容器；任何 *API_KEY/TOKEN/SECRET/PASSWORD 永不透传。
 ENV_ALLOWLIST = {
     "PYTHONPATH",
@@ -47,6 +49,16 @@ class SandboxUnavailable(ToolError):
             execution_attempted=False,
             counts_toward_streak=False,
         )
+
+
+def sandbox_user(workspace: Path) -> str:
+    """Linux bind mounts retain ownership, including atomic writes with mode 0600."""
+    if sys.platform == "linux":
+        uid, gid = os.geteuid(), os.getegid()
+        # Never select an identity supplied by a different workspace owner.
+        if uid >= 1000 and gid >= 1000 and workspace.stat().st_uid == uid:
+            return f"{uid}:{gid}"
+    return DEFAULT_USER
 
 
 def valid_image_id(value: object) -> bool:
@@ -134,7 +146,7 @@ class DockerBackend:
             "--tmpfs",
             "/tmp:rw,size=64m",
             "--user",
-            "1000:1000",
+            sandbox_user(self._root),
             "--cap-drop",
             "ALL",
             "--security-opt",
@@ -202,7 +214,7 @@ class DockerBackend:
             valid = (
                 info["Id"] == self._container
                 and info["Image"] == self.image
-                and info["Config"]["User"] == "1000:1000"
+                and info["Config"]["User"] == sandbox_user(self._root)
                 and host["NetworkMode"] == "none"
                 and host["ReadonlyRootfs"]
                 and not host["Privileged"]

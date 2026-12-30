@@ -1,6 +1,7 @@
 """Run-scoped Docker identity, fault recovery and dispatch boundaries."""
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -14,6 +15,7 @@ from agent.graph.verification import CheckSpec, CompletionGate, run_check
 from agent.llm.base import LLMResponse
 from agent.llm.scripted import ScriptedClient
 from agent.loop import Agent
+from agent.policy.approval import command_condition
 from agent.run_recovery import ResumeConflict, sandbox_blocker
 from agent.runtime_state import read_snapshots
 from agent.sandbox.base import ExecutionRequest
@@ -36,6 +38,50 @@ def docker_image():
 def _ping(backend):
     result = backend.execute(ExecutionRequest(argv=["python", "-c", "print(42)"]))
     assert result.exit_code == 0 and result.stdout.strip() == "42"
+
+
+@pytest.mark.parametrize(
+    "uid,gid,owner,expected",
+    [(1001, 1002, 1001, "1001:1002"), (1001, 1002, 2000, "1000:1000"),
+     (0, 1002, 0, "1000:1000"), (1001, 0, 1001, "1000:1000")],
+)
+def test_linux_bind_user_and_command_approval(ctx, monkeypatch, uid, gid, owner, expected):
+    root = ctx.workspace.root
+    ctx.settings = ctx.settings.model_copy(update={"sandbox": "docker"})
+    call = {"name": "run_python", "args": {"code": "pass"}, "id": "identity"}
+    backend = DockerBackend()
+    created = []
+
+    def capture(command):
+        if command[1] == "image":
+            return subprocess.CompletedProcess(command, 0, "sha256:" + "1" * 64)
+        assert command[1] == "create"
+        created.append(command[command.index("--user") + 1])
+        return subprocess.CompletedProcess(command, 1, "")
+
+    monkeypatch.setattr(backend, "_run", capture)
+    original_stat = type(root).stat
+
+    def stat(path, *args, **kwargs):
+        info = original_stat(path, *args, **kwargs)
+        if path == root:
+            fields = list(info)
+            fields[4] = owner
+            return os.stat_result(fields)
+        return info
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "linux")
+        patch.setattr(type(root), "stat", stat)
+        patch.setattr(os, "geteuid", lambda: uid, raising=False)
+        patch.setattr(os, "getegid", lambda: gid, raising=False)
+        with pytest.raises(SandboxUnavailable, match="docker create failed"):
+            backend.start(root)
+        approved = command_condition(ctx, call, "same-files")
+        patch.setattr(os, "geteuid", lambda: 0)
+        fallback = command_condition(ctx, call, "same-files")
+    assert created == [expected]
+    assert (approved == fallback) == (expected == "1000:1000")
 
 
 def test_shared_workspace_independent_lifetimes(tmp_path, docker_image):
@@ -244,7 +290,8 @@ def test_pause_before_dispatch_then_manual_resume(settings, docker_image, monkey
     assert [json.loads(x)["phase"] for x in log.read_text().splitlines()] == ["pre", "post"] * 2
 
 
-def test_mount_mismatch_fails_before_command(tmp_path, docker_image, monkeypatch):
+@pytest.mark.parametrize("mismatch", ["mount", "user"])
+def test_mount_mismatch_fails_before_command(tmp_path, docker_image, monkeypatch, mismatch):
     backend = DockerBackend()
     run = backend._run
 
@@ -252,8 +299,11 @@ def test_mount_mismatch_fails_before_command(tmp_path, docker_image, monkeypatch
         result = run(command)
         if command[1:3] == ["container", "inspect"]:
             data = json.loads(result.stdout)
-            mount = next(m for m in data[0]["Mounts"] if m["Destination"] == "/workspace")
-            mount["RW"] = False
+            if mismatch == "user":
+                data[0]["Config"]["User"] = "0:0"
+            else:
+                mount = next(m for m in data[0]["Mounts"] if m["Destination"] == "/workspace")
+                mount["RW"] = False
             result.stdout = json.dumps(data)
         return result
 

@@ -17,6 +17,7 @@ from langchain_core.messages.tool import ToolCall
 from agent.errors import ToolError
 from agent.policy.risk import Level, RiskPolicy, classify
 from agent.redaction import MAX_TRACE_VALUE, redact_text
+from agent.sandbox.docker import DEFAULT_USER, sandbox_user
 from agent.tool_failures import EXECUTION_TOOLS, attempt_digest
 from agent.tools.filesystem import prepare_file_change
 from agent.tools.registry import ToolContext
@@ -123,16 +124,19 @@ def command_condition(ctx: ToolContext, call: ToolCall, workspace_digest: str) -
         if argv and Path(argv[0]).name.lower() == "git"
         else None
     )
-    return attempt_digest(
-        "command",
-        {
-            "workspace": workspace_digest,
-            "sandbox": settings.sandbox,
-            "image": settings.sandbox_image if settings.sandbox == "docker" else None,
-            "timeout": call["args"].get("timeout") or settings.shell_timeout,
-            "git": git,
-        },
-    )
+    condition = {
+        "workspace": workspace_digest,
+        "sandbox": settings.sandbox,
+        "image": settings.sandbox_image if settings.sandbox == "docker" else None,
+        "timeout": call["args"].get("timeout") or settings.shell_timeout,
+        "git": git,
+    }
+    if settings.sandbox == "docker":
+        user = sandbox_user(ctx.workspace.root)
+        # Preserve existing approval digests only for the original Docker identity.
+        if user != DEFAULT_USER:
+            condition["docker_user"] = user
+    return attempt_digest("command", condition)
 
 
 def binding(ctx: ToolContext, call: ToolCall) -> str:
