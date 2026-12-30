@@ -8,6 +8,7 @@ import importlib
 import json
 import logging
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -76,7 +77,7 @@ READ_EVIDENCE_TOOLS = frozenset({
 
 def _set_descriptor_lock(descriptor: int, *, acquire: bool) -> None:
     """Apply the native advisory lock without importing Unix modules on Windows."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         import msvcrt
 
         os.lseek(descriptor, 0, os.SEEK_SET)

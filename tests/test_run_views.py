@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Interrupt
+from starlette.datastructures import State
 from starlette.websockets import WebSocketDisconnect
 
 from agent.context.storage import cleanup_run
@@ -99,10 +100,10 @@ def client(settings, monkeypatch):
     manager = RunManager(lambda: pytest.fail("query started Agent"))
     settings.api_token = "local"
     monkeypatch.setattr("server.app.get_settings", lambda: settings)
-    for key, value in dict(
+    state = State(dict(
         settings=settings, runs=manager, memory=None, retriever=SimpleNamespace(store=None)
-    ).items():
-        monkeypatch.setattr(app.state, key, value, raising=False)
+    ))
+    monkeypatch.setattr(app, "state", state)
     yield TestClient(app, headers={"Authorization": "Bearer local"})
     manager.shutdown()
 
